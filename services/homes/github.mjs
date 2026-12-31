@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
-import { assertSafeRepoPath, isManagedBackupFile } from "./markdown.mjs";
+import { assertSafeRepoPath, getBackupLineage, isManagedBackupFile, parseBackupMeta, parseBackupState } from "./markdown.mjs";
 
 const REPO_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/;
 const GIT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
@@ -38,6 +38,14 @@ export class BackupConflictError extends BackupError {
 		this.name = "BackupConflictError";
 		this.conflicts = conflicts;
 		this.rootReadmeConflict = rootReadmeConflict;
+	}
+}
+
+export class BackupSafetyError extends BackupError {
+	constructor(message, code = "SAFETY_GUARD", details = undefined) {
+		super(message, code);
+		this.name = "BackupSafetyError";
+		this.details = details;
 	}
 }
 
@@ -309,15 +317,81 @@ async function readBlobText(api, base, sha, signal) {
 	return undefined;
 }
 
+function verifyRemoteProgression(localLineage, remoteState) {
+	if (!localLineage?.state) {
+		throw new BackupSafetyError("当前备份缺少快照状态标记，已中止提交以免误覆盖远端备份", "INVALID_LOCAL_STATE");
+	}
+	const local = localLineage.state;
+	if (local.maxSeq < remoteState.maxSeq) {
+		throw new BackupSafetyError(
+			`当前快照最大序号（${local.maxSeq}）低于远端已备份序号（${remoteState.maxSeq}），疑似空库、旧库恢复或并发滞后，已拒绝覆盖和删除。`,
+			"STALE_SNAPSHOT",
+			{ localMaxSeq: local.maxSeq, remoteMaxSeq: remoteState.maxSeq },
+		);
+	}
+	if (local.maxSeq === remoteState.maxSeq) {
+		if (local.content !== remoteState.content) {
+			throw new BackupSafetyError(
+				`当前快照与远端备份序号相同（${local.maxSeq}）但内容不一致，疑似不同来源或历史分叉，已拒绝静默覆盖。`,
+				"DIVERGENT_SNAPSHOT",
+				{ localMaxSeq: local.maxSeq, remoteMaxSeq: remoteState.maxSeq },
+			);
+		}
+		for (const anchor of remoteState.anchors) {
+			if (!localLineage.entities.has(anchor)) {
+				throw new BackupSafetyError(
+					`当前快照与远端备份序号相同（${local.maxSeq}）但来源锚点不匹配，已拒绝覆盖。`,
+					"SOURCE_MISMATCH",
+					{ localMaxSeq: local.maxSeq, remoteMaxSeq: remoteState.maxSeq },
+				);
+			}
+		}
+		if (
+			remoteState.tip &&
+			!localLineage.forgottenEntities.has(remoteState.tip.e) &&
+			!localLineage.updateHashes.has(remoteState.tip.u)
+		) {
+			throw new BackupSafetyError(
+				`当前快照与远端备份序号相同（${local.maxSeq}）但前沿记录不匹配，已拒绝覆盖。`,
+				"SOURCE_MISMATCH",
+				{ localMaxSeq: local.maxSeq, remoteMaxSeq: remoteState.maxSeq },
+			);
+		}
+		return;
+	}
+	// local.maxSeq > remoteState.maxSeq：必须保留远端全部历史锚点，且未禁录的远端前沿记录必须延续存在。
+	for (const anchor of remoteState.anchors) {
+		if (!localLineage.entities.has(anchor)) {
+			throw new BackupSafetyError(
+				`当前快照（序号 ${local.maxSeq}）与远端备份（序号 ${remoteState.maxSeq}）来源不一致，缺少远端历史锚点，已拒绝覆盖和删除。`,
+				"SOURCE_MISMATCH",
+				{ localMaxSeq: local.maxSeq, remoteMaxSeq: remoteState.maxSeq },
+			);
+		}
+	}
+	if (
+		remoteState.tip &&
+		!localLineage.forgottenEntities.has(remoteState.tip.e) &&
+		!localLineage.updateHashes.has(remoteState.tip.u)
+	) {
+		throw new BackupSafetyError(
+			`当前快照（序号 ${local.maxSeq}）与远端备份（序号 ${remoteState.maxSeq}）不连续，疑似旧库恢复后分叉或来源不同，已拒绝覆盖和删除。`,
+			"SOURCE_MISMATCH",
+			{ localMaxSeq: local.maxSeq, remoteMaxSeq: remoteState.maxSeq },
+		);
+	}
+}
+
 /**
  * 将渲染好的备份文件单向、增量、原子地提交到单人 GitHub 私有仓库默认分支。
- * 不 force，不删除仓库原有文件，不覆盖非本程序托管文件（包含根 README.md 冲突检查），无变化不提交。
+ * 不 force，不清理仓库，不覆盖非本程序托管文件，并校验远端状态标记防止旧快照、空库或异源覆盖删除。
  */
 export async function pushBackup({ repo, files, api, commitMessage, signal }) {
 	validateRepo(repo);
 	if (!(files instanceof Map)) throw new BackupError("备份文件集合格式无效", "INVALID_FILES");
 	if (typeof api !== "function") throw new BackupError("缺少 GitHub API 调用器", "INVALID_API");
 
+	const localLineage = getBackupLineage(files);
 	const normalized = new Map();
 	const lowerSeen = new Set();
 	for (const [filePath, content] of files.entries()) {
@@ -374,14 +448,55 @@ export async function pushBackup({ repo, files, api, commitMessage, signal }) {
 	for (const remotePath of remoteEntries.keys()) {
 		remoteLowerMap.set(remotePath.toLowerCase(), remotePath);
 	}
-	const managedCache = new Map();
-	async function isRemoteManaged(remotePath, entry) {
-		if (!entry || entry.type !== "blob") return false;
-		if (managedCache.has(remotePath)) return managedCache.get(remotePath);
+	const blobTextCache = new Map();
+	async function getRemoteText(remotePath, entry) {
+		if (!entry || entry.type !== "blob") return undefined;
+		if (blobTextCache.has(remotePath)) return blobTextCache.get(remotePath);
 		const text = await readBlobText(api, base, entry.sha, signal);
+		blobTextCache.set(remotePath, text);
+		return text;
+	}
+	async function inspectRemoteFile(remotePath, entry) {
+		const text = await getRemoteText(remotePath, entry);
 		const managed = isManagedBackupFile(text);
-		managedCache.set(remotePath, managed);
-		return managed;
+		return { text, managed, meta: managed ? parseBackupMeta(text) : undefined };
+	}
+
+	// 优先校验根 README.md：核对托管归属与快照状态（最大 seq 与来源锚点），阻止旧快照、空库或异源覆盖删除。
+	const remoteRoot = remoteEntries.get("README.md");
+	const localRoot = normalized.get("README.md");
+	if (remoteRoot && remoteRoot.type === "blob") {
+		const localRootSha = localRoot !== undefined ? gitBlobSha1(localRoot) : undefined;
+		if (remoteRoot.sha !== localRootSha) {
+			const remoteRootText = await getRemoteText("README.md", remoteRoot);
+			if (isManagedBackupFile(remoteRootText)) {
+				const remoteState = parseBackupState(remoteRootText);
+				if (remoteState.kind === "invalid") {
+					throw new BackupSafetyError("远端根 README.md 的备份状态标记损坏，已中止以免误覆盖或误删。", "INVALID_REMOTE_STATE");
+				}
+				if (remoteState.kind === "valid") {
+					verifyRemoteProgression(localLineage, remoteState.state);
+				} else if (
+					(localLineage?.state?.maxSeq ?? 0) === 0 &&
+					[...remoteEntries.entries()].some(([p, e]) => e.type === "blob" && /^\d{4}\//.test(p))
+				) {
+					throw new BackupSafetyError("远端已有历史备份且当前快照为空，已拒绝覆盖或删除。", "STALE_SNAPSHOT", {
+						localMaxSeq: 0,
+					});
+				}
+			}
+		}
+	}
+
+	function canReplaceOrDeleteManaged(meta) {
+		if (!meta || !localLineage) return false;
+		if (meta.kind === "session") {
+			return localLineage.activeSessionEntities.has(meta.entity) || localLineage.forgottenEntities.has(meta.entity);
+		}
+		if (meta.kind === "topic") {
+			return localLineage.activeTopicEntities.has(meta.entity);
+		}
+		return false;
 	}
 
 	// 校验所有变更路径：无变化跳过；已有文件若非本程序托管（含大小写碰撞）则拒绝覆盖。
@@ -409,9 +524,12 @@ export async function pushBackup({ repo, files, api, commitMessage, signal }) {
 			const caseVariant = remoteLowerMap.get(filePath.toLowerCase());
 			if (caseVariant && caseVariant !== filePath) {
 				const variantEntry = remoteEntries.get(caseVariant);
-				// 根 README 大小写碰撞一律视为用户文件；备份目录内若为本程序旧托管文件，则允许随重命名清理替换。
-				const removableManagedVariant =
-					filePath !== "README.md" && /^\d{4}\//.test(caseVariant) && (await isRemoteManaged(caseVariant, variantEntry));
+				// 根 README 大小写碰撞一律视为用户文件；备份目录内仅当确认属于本快照活跃会话或任务的旧托管文件时，才允许随重命名替换。
+				let removableManagedVariant = false;
+				if (filePath !== "README.md" && /^\d{4}\//.test(caseVariant)) {
+					const inspected = await inspectRemoteFile(caseVariant, variantEntry);
+					removableManagedVariant = inspected.managed && canReplaceOrDeleteManaged(inspected.meta);
+				}
 				if (!removableManagedVariant) {
 					conflicts.push(caseVariant);
 					if (filePath === "README.md") rootReadmeConflict = true;
@@ -431,7 +549,8 @@ export async function pushBackup({ repo, files, api, commitMessage, signal }) {
 				unchanged++;
 				continue;
 			}
-			if (!(await isRemoteManaged(filePath, existing))) {
+			const inspected = await inspectRemoteFile(filePath, existing);
+			if (!inspected.managed) {
 				conflicts.push(filePath);
 				if (filePath === "README.md") rootReadmeConflict = true;
 				continue;
@@ -454,14 +573,35 @@ export async function pushBackup({ repo, files, api, commitMessage, signal }) {
 		throw new BackupConflictError(`以下路径已存在且不属于 Homes 备份，已中止提交以免覆盖：${unique.join("、")}`, unique, false);
 	}
 
-	// 仅清理备份目录（YYYY/）内已不再属于本次快照的本程序托管旧文件（例如会话改名或禁录清除），绝不删除用户文件。
+	// 仅清理确认属于本快照改名或禁录的本程序托管旧文件，绝不删除用户文件或其他来源的托管文件。
 	const toDelete = [];
+	const candidateIndexDeletes = [];
+	const preservedManagedPaths = [];
 	for (const [remotePath, entry] of [...remoteEntries.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
 		if (entry.type !== "blob" || !/^\d{4}\//.test(remotePath) || normalized.has(remotePath)) continue;
-		if (await isRemoteManaged(remotePath, entry)) {
+		const inspected = await inspectRemoteFile(remotePath, entry);
+		if (!inspected.managed) continue;
+		if (canReplaceOrDeleteManaged(inspected.meta)) {
 			toDelete.push(remotePath);
+		} else if (inspected.meta?.kind === "index" && remotePath.endsWith("/README.md")) {
+			candidateIndexDeletes.push(remotePath);
+		} else {
+			preservedManagedPaths.push(remotePath);
 		}
 	}
+
+	// 仅当存在明确禁录且对应年/月/日目录下已无任何保留的托管文件时，才清理已空的托管索引。
+	if (candidateIndexDeletes.length > 0 && (localLineage?.forgottenEntities?.size ?? 0) > 0) {
+		const activePaths = [...normalized.keys(), ...preservedManagedPaths];
+		for (const indexPath of candidateIndexDeletes) {
+			const dirPrefix = indexPath.slice(0, -"README.md".length);
+			const hasRemainingManaged = activePaths.some((p) => p.startsWith(dirPrefix));
+			if (!hasRemainingManaged) {
+				toDelete.push(indexPath);
+			}
+		}
+	}
+	toDelete.sort();
 
 	if (toUpload.length === 0 && toDelete.length === 0) {
 		return {

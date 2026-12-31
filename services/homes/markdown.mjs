@@ -4,6 +4,12 @@ import { archiveTime } from "../../packages/core/homes.ts";
 /** 本程序生成的备份文件统一在首行写入此标记，用于区分备份文件与仓库原有文件。 */
 export const MANAGED_MARKER = "<!-- pi-roam-homes-backup:v1 -->";
 
+const STATE_PREFIX = "<!-- pi-roam-homes-state:";
+const META_PREFIX = "<!-- pi-roam-homes-meta:";
+const COMMENT_SUFFIX = " -->";
+const SHORT_HEX = /^[0-9a-f]{16}$/;
+const backupLineageByFiles = new WeakMap();
+
 const VALID_DEVICE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
 const WINDOWS_RESERVED = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 const CONTROL_AND_BIDI = /(?!\n|\t)\p{Cc}|[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/gu;
@@ -74,6 +80,131 @@ export function sensitive(text) {
 export function isManagedBackupFile(content) {
 	if (typeof content !== "string") return false;
 	return content.startsWith(`${MANAGED_MARKER}\n`) || content.startsWith(`${MANAGED_MARKER}\r\n`);
+}
+
+function chronicleEntityHash(device, session) {
+	return sha256Hex(`chronicle\0${device}\0${session}`).slice(0, 16);
+}
+
+function topicEntityHash(topic) {
+	return sha256Hex(`topic\0${topic}`).slice(0, 16);
+}
+
+function courierEntityHash(id) {
+	return sha256Hex(`courier\0${id}`).slice(0, 16);
+}
+
+function updateHash(channel, id) {
+	return sha256Hex(`update\0${channel}\0${id}`).slice(0, 16);
+}
+
+function formatStateComment(state) {
+	return `${STATE_PREFIX}${JSON.stringify(state)}${COMMENT_SUFFIX}`;
+}
+
+function formatMetaComment(meta) {
+	return `${META_PREFIX}${JSON.stringify(meta)}${COMMENT_SUFFIX}`;
+}
+
+function secondLineOf(content) {
+	if (typeof content !== "string") return undefined;
+	const firstNl = content.indexOf("\n");
+	if (firstNl < 0) return undefined;
+	const rest = content.slice(firstNl + 1);
+	const secondNl = rest.indexOf("\n");
+	return (secondNl < 0 ? rest : rest.slice(0, secondNl)).replace(/\r$/, "");
+}
+
+/** 解析根 README.md 中的隐藏备份状态标记。 */
+export function parseBackupState(content) {
+	if (!isManagedBackupFile(content)) return { kind: "none" };
+	const line = secondLineOf(content);
+	if (!line || !line.startsWith(STATE_PREFIX)) return { kind: "none" };
+	if (!line.endsWith(COMMENT_SUFFIX)) return { kind: "invalid" };
+	try {
+		const raw = JSON.parse(line.slice(STATE_PREFIX.length, -COMMENT_SUFFIX.length));
+		if (!raw || typeof raw !== "object" || raw.v !== 1) return { kind: "invalid" };
+		if (!Number.isSafeInteger(raw.maxSeq) || raw.maxSeq < 0) return { kind: "invalid" };
+		if (typeof raw.content !== "string" || !SHORT_HEX.test(raw.content)) return { kind: "invalid" };
+		if (
+			!Array.isArray(raw.anchors) ||
+			raw.anchors.length > 8 ||
+			!raw.anchors.every((a) => typeof a === "string" && SHORT_HEX.test(a))
+		) {
+			return { kind: "invalid" };
+		}
+		let tip;
+		if (raw.tip !== undefined) {
+			if (
+				!raw.tip ||
+				typeof raw.tip !== "object" ||
+				typeof raw.tip.e !== "string" ||
+				!SHORT_HEX.test(raw.tip.e) ||
+				typeof raw.tip.u !== "string" ||
+				!SHORT_HEX.test(raw.tip.u)
+			) {
+				return { kind: "invalid" };
+			}
+			tip = { e: raw.tip.e, u: raw.tip.u };
+		}
+		return {
+			kind: "valid",
+			state: { v: 1, maxSeq: raw.maxSeq, content: raw.content, anchors: [...raw.anchors], ...(tip ? { tip } : {}) },
+		};
+	} catch {
+		return { kind: "invalid" };
+	}
+}
+
+/** 解析非根托管文件中的隐藏归属标记，用于安全判定改名与禁录清理范围。 */
+export function parseBackupMeta(content) {
+	if (!isManagedBackupFile(content)) return undefined;
+	const line = secondLineOf(content);
+	if (!line || !line.startsWith(META_PREFIX) || !line.endsWith(COMMENT_SUFFIX)) return undefined;
+	try {
+		const raw = JSON.parse(line.slice(META_PREFIX.length, -COMMENT_SUFFIX.length));
+		if (!raw || typeof raw !== "object") return undefined;
+		if ((raw.kind === "session" || raw.kind === "topic") && typeof raw.entity === "string" && SHORT_HEX.test(raw.entity)) {
+			return { kind: raw.kind, entity: raw.entity };
+		}
+		if (raw.kind === "inbox" || raw.kind === "index") {
+			return { kind: raw.kind };
+		}
+		return undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** 读取 renderBackup 附带的快照谱系信息；对手动构造或克隆的 Map 退化为保守解析。 */
+export function getBackupLineage(files) {
+	const cached = backupLineageByFiles.get(files);
+	if (cached) return cached;
+	const parsed = parseBackupState(files.get("README.md"));
+	if (parsed.kind !== "valid") return undefined;
+	const entities = new Set(parsed.state.anchors);
+	const updateHashes = new Set(parsed.state.tip ? [parsed.state.tip.u] : []);
+	const activeSessionEntities = new Set();
+	const activeTopicEntities = new Set();
+	for (const [filePath, content] of files.entries()) {
+		if (filePath === "README.md") continue;
+		const meta = parseBackupMeta(content);
+		if (!meta) continue;
+		if (meta.kind === "session") {
+			activeSessionEntities.add(meta.entity);
+			entities.add(meta.entity);
+		} else if (meta.kind === "topic") {
+			activeTopicEntities.add(meta.entity);
+		}
+	}
+	return {
+		state: parsed.state,
+		entities,
+		updateHashes,
+		activeSessionEntities,
+		forgottenEntities: new Set(),
+		activeTopicEntities,
+	};
 }
 
 function cleanText(text) {
@@ -445,7 +576,12 @@ function collectChronicle(updates, devices) {
 }
 
 function renderSessionDayFile(entry) {
-	const lines = [MANAGED_MARKER, `# ${escapeInlineMarkdown(entry.title)}`, ""];
+	const lines = [
+		MANAGED_MARKER,
+		formatMetaComment({ kind: "session", entity: chronicleEntityHash(entry.device, entry.session) }),
+		`# ${escapeInlineMarkdown(entry.title)}`,
+		"",
+	];
 	const nav = [`[返回当日索引](${relativeLink(entry.filePath, `${entry.day}/README.md`)})`];
 	if (entry.prev) {
 		nav.push(`前一日：[${formatDayLabel(entry.prev.day)}](${relativeLink(entry.filePath, entry.prev.filePath)})`);
@@ -697,7 +833,8 @@ function renderStepLines(step, devices, headingLevel = "####") {
 
 function renderLetterDayFile(entry, devices) {
 	const heading = entry.topic ? `任务通信：${escapeInlineMarkdown(entry.title)}` : "固定信箱通信";
-	const lines = [MANAGED_MARKER, `# ${heading}`, ""];
+	const meta = entry.topic ? { kind: "topic", entity: topicEntityHash(entry.topic) } : { kind: "inbox" };
+	const lines = [MANAGED_MARKER, formatMetaComment(meta), `# ${heading}`, ""];
 	const nav = [`[返回当日索引](${relativeLink(entry.filePath, `${entry.day}/README.md`)})`];
 	if (entry.prev) {
 		nav.push(`前一日：[${formatDayLabel(entry.prev.day)}](${relativeLink(entry.filePath, entry.prev.filePath)})`);
@@ -798,7 +935,7 @@ function renderLetterDayFile(entry, devices) {
 function renderDayIndex(day, sessions, letterEntries, devices, prevDay, nextDay) {
 	const filePath = `${day}/README.md`;
 	const [year, month] = day.split("/");
-	const lines = [MANAGED_MARKER, `# ${formatDayLabel(day)} 备份索引`, ""];
+	const lines = [MANAGED_MARKER, formatMetaComment({ kind: "index" }), `# ${formatDayLabel(day)} 备份索引`, ""];
 	const nav = [
 		`[返回总索引](${relativeLink(filePath, "README.md")})`,
 		`[${year} 年](${relativeLink(filePath, `${year}/README.md`)})`,
@@ -873,6 +1010,7 @@ function renderMonthIndex(year, month, dayStats) {
 	const filePath = `${year}/${month}/README.md`;
 	const lines = [
 		MANAGED_MARKER,
+		formatMetaComment({ kind: "index" }),
 		`# ${year} 年 ${month} 月备份索引`,
 		"",
 		`[返回总索引](${relativeLink(filePath, "README.md")}) · [${year} 年](${relativeLink(filePath, `${year}/README.md`)})`,
@@ -895,6 +1033,7 @@ function renderYearIndex(year, monthStats) {
 	const filePath = `${year}/README.md`;
 	const lines = [
 		MANAGED_MARKER,
+		formatMetaComment({ kind: "index" }),
 		`# ${year} 年备份索引`,
 		"",
 		`[返回总索引](${relativeLink(filePath, "README.md")})`,
@@ -912,8 +1051,8 @@ function renderYearIndex(year, monthStats) {
 	return `${lines.join("\n")}\n`;
 }
 
-function renderRootIndex(yearStats) {
-	const lines = [MANAGED_MARKER, "# Homes 对话与通信备份", "", `> ${READONLY_NOTICE}`, ""];
+function renderRootBody(yearStats) {
+	const lines = ["# Homes 对话与通信备份", "", `> ${READONLY_NOTICE}`, ""];
 	if (yearStats.length === 0) {
 		lines.push("暂无可备份的对话或通信记录。");
 		return `${lines.join("\n")}\n`;
@@ -926,6 +1065,90 @@ function renderRootIndex(yearStats) {
 		);
 	}
 	return `${lines.join("\n")}\n`;
+}
+
+function renderRootIndex(yearStats, state) {
+	return `${MANAGED_MARKER}\n${formatStateComment(state)}\n${renderRootBody(yearStats)}`;
+}
+
+function analyzeSnapshotLineage(snapshot) {
+	const events = [];
+	const entities = new Set();
+	const forgottenEntities = new Set();
+	const updateHashes = new Set();
+	let maxSeq = 0;
+
+	const recordSeq = (seq) => {
+		if (Number.isSafeInteger(seq) && seq > maxSeq) maxSeq = seq;
+	};
+
+	const chronicle = Array.isArray(snapshot.chronicle) ? snapshot.chronicle : [];
+	for (const update of chronicle) {
+		if (!update || typeof update !== "object") continue;
+		recordSeq(update.seq);
+		const seq = Number.isSafeInteger(update.seq) && update.seq >= 0 ? update.seq : 0;
+		const data = update.data;
+		if (typeof update.device !== "string" || !update.device || !data || typeof data !== "object") continue;
+		if ((data.kind === "page" || data.kind === "forget") && typeof data.session === "string" && data.session) {
+			const entity = chronicleEntityHash(update.device, data.session);
+			entities.add(entity);
+			if (data.kind === "forget") forgottenEntities.add(entity);
+			const id = typeof update.id === "string" && update.id ? update.id : "";
+			const uHash = id ? updateHash("chronicle", id) : undefined;
+			if (uHash) updateHashes.add(uHash);
+			events.push({ seq, channel: "chronicle", id, entity, uHash });
+		}
+	}
+
+	const courier = Array.isArray(snapshot.courier) ? snapshot.courier : [];
+	for (const update of courier) {
+		if (!update || typeof update !== "object") continue;
+		recordSeq(update.seq);
+		const seq = Number.isSafeInteger(update.seq) && update.seq >= 0 ? update.seq : 0;
+		if (typeof update.id !== "string" || !update.id) continue;
+		const entity = courierEntityHash(update.id);
+		const uHash = updateHash("courier", update.id);
+		entities.add(entity);
+		updateHashes.add(uHash);
+		events.push({ seq, channel: "courier", id: update.id, entity, uHash });
+	}
+
+	events.sort((a, b) => a.seq - b.seq || compareText(a.channel, b.channel) || compareText(a.id, b.id));
+
+	// 取最早与最晚各最多 4 个实体哈希作为不透明锚点：既锚定库起点，也锚定远端前沿以识别回滚分叉。
+	const entityStats = new Map();
+	for (const ev of events) {
+		const stat = entityStats.get(ev.entity);
+		if (!stat) entityStats.set(ev.entity, { entity: ev.entity, firstSeq: ev.seq, lastSeq: ev.seq });
+		else if (ev.seq > stat.lastSeq) stat.lastSeq = ev.seq;
+	}
+	const statsList = [...entityStats.values()];
+	const earliest = [...statsList]
+		.sort((a, b) => a.firstSeq - b.firstSeq || compareText(a.entity, b.entity))
+		.slice(0, 4)
+		.map((s) => s.entity);
+	const latest = [...statsList]
+		.sort((a, b) => b.lastSeq - a.lastSeq || compareText(b.entity, a.entity))
+		.slice(0, 4)
+		.map((s) => s.entity);
+	const anchors = [...new Set([...earliest, ...latest])].sort(compareText);
+
+	let tip;
+	const lastEvent = events.at(-1);
+	if (lastEvent && lastEvent.seq > 0 && lastEvent.uHash) {
+		tip = { e: lastEvent.entity, u: lastEvent.uHash };
+	}
+
+	return { maxSeq, anchors, tip, entities, forgottenEntities, updateHashes };
+}
+
+function computeContentDigest(rawFiles, rootBody) {
+	const hash = createHash("sha256");
+	hash.update(`README.md\0${rootBody}\0`);
+	for (const key of [...rawFiles.keys()].sort(compareText)) {
+		hash.update(`${key}\0${rawFiles.get(key)}\0`);
+	}
+	return hash.digest("hex").slice(0, 16);
 }
 
 /**
@@ -1024,12 +1247,32 @@ export function renderBackup(snapshot) {
 		});
 	}
 
-	put("README.md", renderRootIndex(yearStats));
+	const lineage = analyzeSnapshotLineage(safeSnapshot);
+	const rootBody = renderRootBody(yearStats);
+	const state = {
+		v: 1,
+		maxSeq: lineage.maxSeq,
+		content: computeContentDigest(rawFiles, rootBody),
+		anchors: lineage.anchors,
+		...(lineage.tip ? { tip: lineage.tip } : {}),
+	};
+	put("README.md", renderRootIndex(yearStats, state));
 
 	// 统一按路径排序输出，保证相同快照产生完全一致的条目顺序。
 	const sorted = new Map();
 	for (const key of [...rawFiles.keys()].sort(compareText)) {
 		sorted.set(key, rawFiles.get(key));
 	}
+
+	const activeSessionEntities = new Set(sessionDays.map((entry) => chronicleEntityHash(entry.device, entry.session)));
+	const activeTopicEntities = new Set(letterDays.filter((entry) => entry.topic).map((entry) => topicEntityHash(entry.topic)));
+	backupLineageByFiles.set(sorted, {
+		state,
+		entities: lineage.entities,
+		updateHashes: lineage.updateHashes,
+		activeSessionEntities,
+		forgottenEntities: lineage.forgottenEntities,
+		activeTopicEntities,
+	});
 	return sorted;
 }

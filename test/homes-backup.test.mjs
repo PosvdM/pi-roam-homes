@@ -7,10 +7,12 @@ import { pathToFileURL } from "node:url";
 import {
 	BackupConflictError,
 	BackupError,
+	BackupSafetyError,
 	createGhApi,
 	gitBlobSha1,
 	MANAGED_MARKER,
 	main,
+	parseBackupState,
 	pushBackup,
 	renderBackup,
 	runBackup,
@@ -1346,16 +1348,17 @@ test("会话重命名取最后可用非敏感标题并清理旧托管文件，�
 	assert.ok(fake.currentFiles().has(renamedDay1));
 	assert.ok(fake.currentFiles().has(renamedDay2));
 
-	// 第四轮：禁录该会话——原托管会话文件与空日/月/年索引全部清除，但用户文件毫发无损
+	// 第四轮：禁录该会话（模拟真实 readSnapshot：过滤禁录页，仅保留 forget 标记）——原托管文件与空索引全部清除，用户文件毫发无损
 	const snap3 = {
-		chronicle: [
-			...snap2.chronicle,
-			{ id: "desk/forget", key: "forget", device: "desk", seq: 5, data: { kind: "forget", session: s1 } },
-		],
+		chronicle: [{ id: "desk/forget", key: "forget", device: "desk", seq: 5, data: { kind: "forget", session: s1 } }],
 		courier: [],
 	};
 	const files3 = renderBackup(snap3);
 	assert.deepEqual([...files3.keys()], ["README.md"]);
+	const parsedForgetState = parseBackupState(files3.get("README.md"));
+	assert.equal(parsedForgetState.kind, "valid");
+	assert.equal(parsedForgetState.state.maxSeq, 5, "根 README 状态标记必须计入 forget 序号");
+	assert.ok(!files3.get("README.md").includes(s1), "根 README 状态标记不得暴露明文会话 UUID");
 	const r3 = await pushBackup({ repo: "alice/homes-backup", files: files3, api: fake.api });
 	assert.equal(r3.committed, true);
 	assert.ok(r3.deleted >= 6, "应清除两天的会话文件以及 2026 年/月/日已失效的托管索引");
@@ -1375,4 +1378,362 @@ test("会话重命名取最后可用非敏感标题并清理旧托管文件，�
 	const r4 = await pushBackup({ repo: "alice/homes-backup", files: files3, api: fake.api });
 	assert.equal(r4.committed, false);
 	assert.equal(r4.deleted, 0);
+});
+
+test("安全栏回归：阻止空库、旧库、同序号异源、高序号异源、回滚分叉与并发旧快照覆盖删除", async () => {
+	const s1 = "1111aaaa-1111-4111-8111-111111111111";
+	const s2 = "2222bbbb-2222-4222-8222-222222222222";
+	const alienSession = "9999ffff-9999-4999-8999-999999999999";
+
+	const basePages = [
+		{
+			id: "desk/1",
+			key: "1",
+			device: "desk",
+			seq: 1,
+			data: {
+				kind: "page",
+				session: s1,
+				conversation: "main",
+				title: "起点会话",
+				messages: [{ entry: 1, at: bjt("2026-12-01T10:00:00"), role: "user", text: "第一条记录" }],
+			},
+		},
+		{
+			id: "desk/5",
+			key: "5",
+			device: "desk",
+			seq: 5,
+			data: {
+				kind: "page",
+				session: s2,
+				conversation: "main",
+				title: "进展会话",
+				messages: [{ entry: 1, at: bjt("2026-12-02T10:00:00"), role: "user", text: "第五条记录" }],
+			},
+		},
+	];
+
+	const fake = createFakeGitHub({ initialFiles: { ".gitkeep": "" } });
+	const filesAt5 = renderBackup({ chronicle: basePages, courier: [] });
+	const initial = await pushBackup({ repo: "alice/homes-backup", files: filesAt5, api: fake.api });
+	assert.equal(initial.committed, true);
+	const savedSnapshot = new Map(fake.currentFiles());
+	const countWritesSince = (idx) => fake.calls.slice(idx).filter((c) => c.method !== "GET").length;
+
+	// 1. 服务端 SQLite 损坏重建为空（maxSeq = 0）：必须拒绝，零写入，不删远端任何备份
+	const mark1 = fake.calls.length;
+	const emptyFiles = renderBackup({ chronicle: [], courier: [] });
+	await assert.rejects(pushBackup({ repo: "alice/homes-backup", files: emptyFiles, api: fake.api }), (err) => {
+		assert.ok(err instanceof BackupSafetyError);
+		assert.equal(err.code, "STALE_SNAPSHOT");
+		return true;
+	});
+	assert.equal(countWritesSince(mark1), 0);
+	assert.deepEqual(fake.currentFiles(), savedSnapshot);
+
+	// 2. 从旧 SQLite 恢复（maxSeq = 1 < 5）：必须拒绝，不删除 12-02 的较新会话
+	const mark2 = fake.calls.length;
+	const oldFiles = renderBackup({ chronicle: [basePages[0]], courier: [] });
+	await assert.rejects(pushBackup({ repo: "alice/homes-backup", files: oldFiles, api: fake.api }), (err) => {
+		assert.ok(err instanceof BackupSafetyError);
+		assert.equal(err.code, "STALE_SNAPSHOT");
+		return true;
+	});
+	assert.equal(countWritesSince(mark2), 0);
+	assert.deepEqual(fake.currentFiles(), savedSnapshot);
+
+	// 3. 同序号（maxSeq = 5）但数据不同：禁止静默覆盖不相关来源或被篡改快照
+	const mark3 = fake.calls.length;
+	const sameSeqDifferent = renderBackup({
+		chronicle: [
+			basePages[0],
+			{
+				id: "desk/5",
+				key: "5",
+				device: "desk",
+				seq: 5,
+				data: {
+					kind: "page",
+					session: s2,
+					conversation: "main",
+					title: "进展会话",
+					messages: [{ entry: 1, at: bjt("2026-12-02T10:00:00"), role: "user", text: "被改写的同序号内容" }],
+				},
+			},
+		],
+		courier: [],
+	});
+	await assert.rejects(pushBackup({ repo: "alice/homes-backup", files: sameSeqDifferent, api: fake.api }), (err) => {
+		assert.ok(err instanceof BackupSafetyError);
+		assert.equal(err.code, "DIVERGENT_SNAPSHOT");
+		return true;
+	});
+	assert.equal(countWritesSince(mark3), 0);
+
+	// 4. 不相关来源即使序号更高（maxSeq = 20 > 5），也因缺少远端历史锚点而被拒绝
+	const mark4 = fake.calls.length;
+	const unrelatedHigher = renderBackup({
+		chronicle: [
+			{
+				id: "other/20",
+				key: "20",
+				device: "other",
+				seq: 20,
+				data: {
+					kind: "page",
+					session: alienSession,
+					conversation: "main",
+					title: "另一台无关服务端",
+					messages: [{ entry: 1, at: bjt("2026-12-05T10:00:00"), role: "user", text: "不相关来源数据" }],
+				},
+			},
+		],
+		courier: [],
+	});
+	await assert.rejects(pushBackup({ repo: "alice/homes-backup", files: unrelatedHigher, api: fake.api }), (err) => {
+		assert.ok(err instanceof BackupSafetyError);
+		assert.equal(err.code, "SOURCE_MISMATCH");
+		return true;
+	});
+	assert.equal(countWritesSince(mark4), 0);
+
+	// 5. 从 seq=1 旧库恢复后继续写入超过远端 seq=5（共享起点 s1，但丢失远端前沿 s2/desk/5）：必须被识别为回滚分叉并拒绝
+	const mark5 = fake.calls.length;
+	const restoredThenDiverged = renderBackup({
+		chronicle: [
+			basePages[0],
+			{
+				id: "desk/8",
+				key: "8",
+				device: "desk",
+				seq: 8,
+				data: {
+					kind: "page",
+					session: s1,
+					conversation: "main",
+					title: "起点会话",
+					messages: [{ entry: 2, at: bjt("2026-12-03T10:00:00"), role: "assistant", text: "旧库恢复后的分叉记录" }],
+				},
+			},
+		],
+		courier: [],
+	});
+	await assert.rejects(pushBackup({ repo: "alice/homes-backup", files: restoredThenDiverged, api: fake.api }), (err) => {
+		assert.ok(err instanceof BackupSafetyError);
+		assert.equal(err.code, "SOURCE_MISMATCH");
+		return true;
+	});
+	assert.equal(countWritesSince(mark5), 0);
+
+	// 6. 两个 cron 并发：Cron A（seq=6）与 Cron B（seq=8）同时基于 seq=5 推送；Cron B 先成功，Cron A 遇 422 重试时重验远端并拒绝，Cron C（seq=10）重试重验后成功
+	const filesAt6 = renderBackup({
+		chronicle: [
+			...basePages,
+			{
+				id: "desk/6",
+				key: "6",
+				device: "desk",
+				seq: 6,
+				data: {
+					kind: "page",
+					session: s2,
+					conversation: "main",
+					title: "进展会话",
+					messages: [{ entry: 2, at: bjt("2026-12-02T11:00:00"), role: "assistant", text: "Cron A 捕获的记录" }],
+				},
+			},
+		],
+		courier: [],
+	});
+	const filesAt8 = renderBackup({
+		chronicle: [
+			...basePages,
+			{
+				id: "desk/6",
+				key: "6",
+				device: "desk",
+				seq: 6,
+				data: {
+					kind: "page",
+					session: s2,
+					conversation: "main",
+					title: "进展会话",
+					messages: [{ entry: 2, at: bjt("2026-12-02T11:00:00"), role: "assistant", text: "Cron A 捕获的记录" }],
+				},
+			},
+			{
+				id: "desk/8",
+				key: "8",
+				device: "desk",
+				seq: 8,
+				data: {
+					kind: "page",
+					session: s2,
+					conversation: "main",
+					title: "进展会话",
+					messages: [{ entry: 3, at: bjt("2026-12-02T12:00:00"), role: "user", text: "Cron B 捕获的较新记录" }],
+				},
+			},
+		],
+		courier: [],
+	});
+
+	let preemptOnce = true;
+	const raceApiForCronA = async (method, endpoint, body, signal) => {
+		// 模拟 Cron A 在 PATCH ref 前被 Cron B 抢先提交
+		if (preemptOnce && method === "PATCH" && endpoint.includes("/git/refs/heads/")) {
+			preemptOnce = false;
+			const bRes = await pushBackup({ repo: "alice/homes-backup", files: filesAt8, api: fake.api });
+			assert.equal(bRes.committed, true);
+		}
+		return fake.api(method, endpoint, body, signal);
+	};
+	// Cron A 首次因并发推进返回 422
+	await assert.rejects(pushBackup({ repo: "alice/homes-backup", files: filesAt6, api: raceApiForCronA }), /422/);
+	// Cron A 用旧快照重试：重新核对远端 README（已到 seq=8），必须拒绝覆盖
+	const markRetryA = fake.calls.length;
+	await assert.rejects(pushBackup({ repo: "alice/homes-backup", files: filesAt6, api: fake.api }), (err) => {
+		assert.ok(err instanceof BackupSafetyError);
+		assert.equal(err.code, "STALE_SNAPSHOT");
+		return true;
+	});
+	assert.equal(countWritesSince(markRetryA), 0);
+
+	// 较新的 Cron C（seq=10，延续 seq=8）即使也遭遇并发 422，重试重验通过并正常提交
+	const filesAt10 = renderBackup({
+		chronicle: [
+			...basePages,
+			{
+				id: "desk/6",
+				key: "6",
+				device: "desk",
+				seq: 6,
+				data: {
+					kind: "page",
+					session: s2,
+					conversation: "main",
+					title: "进展会话",
+					messages: [{ entry: 2, at: bjt("2026-12-02T11:00:00"), role: "assistant", text: "Cron A 捕获的记录" }],
+				},
+			},
+			{
+				id: "desk/8",
+				key: "8",
+				device: "desk",
+				seq: 8,
+				data: {
+					kind: "page",
+					session: s2,
+					conversation: "main",
+					title: "进展会话",
+					messages: [{ entry: 3, at: bjt("2026-12-02T12:00:00"), role: "user", text: "Cron B 捕获的较新记录" }],
+				},
+			},
+			{
+				id: "desk/10",
+				key: "10",
+				device: "desk",
+				seq: 10,
+				data: {
+					kind: "page",
+					session: s2,
+					conversation: "main",
+					title: "进展会话",
+					messages: [{ entry: 4, at: bjt("2026-12-02T13:00:00"), role: "assistant", text: "Cron C 最新记录" }],
+				},
+			},
+		],
+		courier: [],
+	});
+	const resC = await pushBackup({ repo: "alice/homes-backup", files: filesAt10, api: fake.api });
+	assert.equal(resC.committed, true);
+	assert.equal(parseBackupState(fake.currentFiles().get("README.md")).state.maxSeq, 10);
+});
+
+test("其他来源的托管文件与损坏远端状态标记：不误删异源备份且状态损坏时安全中止", async () => {
+	const s1 = "3333cccc-3333-4333-8333-333333333333";
+	const alienSession = "4444dddd-4444-4444-8444-444444444444";
+
+	// 准备另一来源的托管文件（带 MANAGED_MARKER 与异源 meta），预置在 2025 年目录下
+	const alienFiles = renderBackup({
+		chronicle: [
+			{
+				id: "other/1",
+				key: "1",
+				device: "other",
+				seq: 1,
+				data: {
+					kind: "page",
+					session: alienSession,
+					conversation: "main",
+					title: "异源历史会话",
+					messages: [{ entry: 1, at: bjt("2025-05-01T09:00:00"), role: "user", text: "另一来源的归档" }],
+				},
+			},
+		],
+		courier: [],
+	});
+	const alienSessionPath = [...alienFiles.keys()].find((p) => p.startsWith("2025/05/01/other/"));
+	assert.ok(alienSessionPath);
+
+	const initialFiles = { ".gitkeep": "" };
+	for (const [k, v] of alienFiles.entries()) {
+		if (k !== "README.md") initialFiles[k] = v;
+	}
+	const fake = createFakeGitHub({ initialFiles });
+
+	// 本源先备份 s1（seq=1），再禁录 s1（seq=2）
+	const ownFiles1 = renderBackup({
+		chronicle: [
+			{
+				id: "desk/1",
+				key: "1",
+				device: "desk",
+				seq: 1,
+				data: {
+					kind: "page",
+					session: s1,
+					conversation: "main",
+					title: "本源会话",
+					messages: [{ entry: 1, at: bjt("2026-12-10T10:00:00"), role: "user", text: "本源消息" }],
+				},
+			},
+		],
+		courier: [],
+	});
+	const ownSessionPath = [...ownFiles1.keys()].find((p) => p.startsWith("2026/12/10/desk/"));
+	assert.ok(ownSessionPath);
+	await pushBackup({ repo: "alice/homes-backup", files: ownFiles1, api: fake.api });
+
+	const ownForgotten = renderBackup({
+		chronicle: [{ id: "desk/2", key: "2", device: "desk", seq: 2, data: { kind: "forget", session: s1 } }],
+		courier: [],
+	});
+	const res = await pushBackup({ repo: "alice/homes-backup", files: ownForgotten, api: fake.api });
+	assert.equal(res.committed, true);
+
+	const current = fake.currentFiles();
+	// 本源被禁录的会话及 2026 空索引被清理
+	assert.ok(!current.has(ownSessionPath));
+	assert.ok(!current.has("2026/12/10/README.md"));
+	assert.ok(!current.has("2026/README.md"));
+	// 其他来源的托管会话与 2025 索引全部保留，绝不误删
+	assert.ok(current.has(alienSessionPath), "不应误删其他来源的托管会话文件");
+	assert.ok(current.has("2025/05/01/README.md"), "不应误删仍含其他来源文件的托管日索引");
+	assert.ok(current.has("2025/05/README.md"));
+	assert.ok(current.has("2025/README.md"));
+
+	// 远端根 README 状态标记损坏时，安全中止
+	const brokenFake = createFakeGitHub({
+		initialFiles: {
+			"README.md": `${MANAGED_MARKER}\n<!-- pi-roam-homes-state:{broken-json -->\n# 损坏索引\n`,
+		},
+	});
+	await assert.rejects(pushBackup({ repo: "alice/homes-backup", files: ownFiles1, api: brokenFake.api }), (err) => {
+		assert.ok(err instanceof BackupSafetyError);
+		assert.equal(err.code, "INVALID_REMOTE_STATE");
+		return true;
+	});
+	assert.equal(brokenFake.calls.filter((c) => c.method !== "GET").length, 0);
 });

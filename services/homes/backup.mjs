@@ -1,10 +1,29 @@
 import { realpathSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { BackupConflictError, BackupError, createGhApi, gitBlobSha1, pushBackup, validateRepo } from "./github.mjs";
-import { MANAGED_MARKER, renderBackup } from "./markdown.mjs";
+import {
+	BackupConflictError,
+	BackupError,
+	BackupSafetyError,
+	createGhApi,
+	gitBlobSha1,
+	pushBackup,
+	validateRepo,
+} from "./github.mjs";
+import { MANAGED_MARKER, parseBackupState, renderBackup } from "./markdown.mjs";
 
-export { BackupConflictError, BackupError, createGhApi, gitBlobSha1, MANAGED_MARKER, pushBackup, renderBackup, validateRepo };
+export {
+	BackupConflictError,
+	BackupError,
+	BackupSafetyError,
+	createGhApi,
+	gitBlobSha1,
+	MANAGED_MARKER,
+	parseBackupState,
+	pushBackup,
+	renderBackup,
+	validateRepo,
+};
 
 const USAGE = "用法：node services/homes/backup.mjs <Homes 数据目录> <owner/repo>";
 
