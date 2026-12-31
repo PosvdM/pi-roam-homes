@@ -16,6 +16,10 @@ Homes 服务（`services/homes/server.mjs`）是 Pi Roam Homes 的常驻同步�
 
 运行 Homes 服务和备份脚本需要 Node.js 26.15.1 或更高版本；服务端运行时依赖为 Node.js 内置模块与 `ws`（`8.23.2`）。
 
+### 获取服务代码
+
+两个 npm 插件包不含服务端。在服务器上取得本仓库中与插件版本对应的提交，在仓库根目录运行 `npm ci --omit=dev --ignore-scripts`，只会安装 `ws`。服务和备份脚本直接引用 `packages/core/` 中的 TypeScript 源码，须保留仓库目录结构，不能只复制 `services/homes/`。以下命令都在仓库根目录运行。
+
 ### 服务与设备管理 CLI
 
 以下示例使用虚构数据目录 `/var/lib/pi-homes` 与虚构设备名 `desk`、`laptop`。请替换为实际路径与设备名。
@@ -33,6 +37,7 @@ node services/homes/server.mjs revoke /var/lib/pi-homes laptop
 
 - 设备名须符合 `packages/core/device.ts` 的规则：1 至 40 位小写字母、数字、短横线或下划线，且以字母或数字开头（`/^[a-z0-9][a-z0-9_-]{0,39}$/`）。
 - `add` 仅新建目标文件并设为 `0600` 权限，避免覆盖已有凭据。
+- 撤销后可用同一设备名重新登记来更换令牌。同名设备继承原有身份，能读取发给该设备名的旧信件，原有禁录也继续有效。只为同一台设备重新登记，其他设备使用新的设备名，不要重用旧身份。
 - 每个设备持有一份可撤销的 32 字节随机 base64url 令牌，同一设备上的 Chronicle 与 Courier 可复用该令牌。
 
 ### 模块导出接口

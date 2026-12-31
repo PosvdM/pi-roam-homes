@@ -5,6 +5,8 @@ coverage/
 *.key
 .env*
 *.sqlite*
+*.token
+homes.json*
 .tmp/
 device.json
 github.token

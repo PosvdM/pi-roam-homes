@@ -8,10 +8,10 @@
 - `packages/core`：内部公共源码目录，不是插件。其中 `homes.ts` 定义 Homes 服务、两个插件与备份脚本共用的纯 TypeScript 类型、路径常量（`homesPaths`）及北京时间换算函数 `archiveTime`；`hub.ts` 提供 Homes 客户端本地缓存与队列封装；其余模块实现旧模式配置、加密分块、GitHub 传输、本地目录传输与通用策略。修改公共代码后须检查两个插件包与 Homes 服务。
 - `services/homes`：独立运行的常驻 Homes 服务（`server.mjs`）和可读 Markdown 私有备份脚本（`backup.mjs`），运行环境为 Node.js 26.15.1 或更高版本，运行时只依赖 Node.js 与 `ws`（`8.23.2`）。服务端协议与安全运维见 [Homes 服务与备份](homes.md)。
 
-`scripts/build.mjs` 把每个插件引用的公共源码复制到各自的 `core/`，改写相对路径，生成包清单和 `setup.mjs`。插件以 TypeScript 源码交付，Roam 负责加载。`setup.mjs` 由 esbuild 独立打包，只依赖 Node.js。源目录不能直接安装。
+`scripts/build.mjs` 把每个插件引用的公共源码复制到各自的 `core/`，改写相对路径，附上 `configuration.md` 和 `homes.md`，生成包清单和 `setup.mjs`。插件以 TypeScript 源码交付，Roam 负责加载。`setup.mjs` 由 esbuild 独立打包，只依赖 Node.js。源目录不能直接安装。
 
 - `npm run check`：执行 TypeScript 类型检查、Biome 格式与规则检查、插件构建，并对两个构建目录分别运行 `pi-roam plugin check`。
-- `npm test`：覆盖采集、权限、加密、索引、Homes 服务与备份、离线队列、GitHub 模拟响应、同步和交接。端到端测试使用回环地址、临时目录、虚构数据、脚本模型与受控 `testHarness`，不调用真实外部服务或模型。
+- `npm test`：覆盖采集、权限、加密、索引、Homes 服务与备份、离线队列、GitHub 模拟响应、同步和交接。端到端测试使用回环地址、临时目录、虚构数据、脚本模型与受控 `testHarness`，不调用真实外部服务或模型。每个端到端测试文件会启动多个 Roam 实例，争用 CPU 时容易超时，因此测试文件逐个运行。
 - `npm run test:page`：通过临时 Chrome 和手机视口验证两个插件共装时的设置入口、未配置状态和重载后的启用状态。Windows 上测试不加载 SSH，`test/links.mjs` 只给测试和插件检查进程提供目录联接。
 - `npm run packages`：先运行检查，再执行 `npm pack`。验证包时，把两个压缩包中 `package/` 下的内容分别解压到同一临时目录中的 `chronicle/` 和 `courier/`，将 `HOMES_PACKED_DIR` 指向临时目录再执行 `npm test`。端到端测试会加载解压的插件。版本号取自各包的 `plugin.json`。发布前核对包内容、版本和目标仓库；这些脚本都不发布。
 
@@ -31,6 +31,8 @@ Homes 服务端实现、HTTP/WS 协议、载荷校验与备份格式见 [Homes �
 - `start(consume, signal)` 在开始联网前先同步回放本地缓存，再异步连接服务端；`consume` 只同步更新本地内存视图，不在其中发信。
 - `publish(input, commit)` 在同一事务中原子完成首次入队与 `commit`，消费函数同步收到本机 `seq = 0` 的更新；同键同内容重试直接返回原记录且不再执行 `commit`。重放和服务端拉回同 `id` 记录时均须保持幂等。
 - 队列与游标错误处理：`POST` 返回 `400`、`403`、`409` 时视为永久拒绝，客户端移出待发送队列并报告错误（仅 `409` 且响应体为 `{"error": "forgotten"}` 对应已禁录）；返回 `401` 时保留待发送队列并报告错误；`GET ?after=` 超过服务端最大 `seq` 返回 `409` 时暂停同步并报错，不得自行重置游标。
+- `publish` 会自动触发发送，业务代码不要再调用 `hub.sync()`。`hub.sync()` 只供设置页的“立即同步”使用，会清除以前的拒绝提示，保留待发送队列和未确认的禁录。
+- `onRejected(item, status)` 在本机记录被永久拒绝时运行，消费方按 `id` 撤回 `seq = 0` 的临时视图。被拒记录重启后不回放，同一 `key` 可重新入队。禁录被拒时仍在本机生效并继续重试，不触发此回调。交接步骤须收到 `seq > 0` 的同 `id` 更新才算确认。
 - `afterPull` 在拉取完成后运行，负责生成设备回执（如信使的 `received`）。`close()` 释放网络连接与数据库资源。
 
 两插件的设置契约 `Overview` 包含可选字段 `transport?: "homes" | "github" | "folder"` 和 `devices?: { device: string; online: boolean; lastSeen: number }[]`。处于 Homes 模式时，服务端返回 `transport: "homes"` 及来自 `hub.devices()` 的设备在线状态；旧模式不要求显式填充这两个字段。
