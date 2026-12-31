@@ -51,8 +51,12 @@ export type Submission<C extends Channel> = {
 	data: C extends "chronicle" ? ArchiveUpdate : MailUpdate;
 };
 export type StoredUpdate<C extends Channel> = Submission<C> & { id: string; device: string; seq: number };
-export type Changes<C extends Channel> = { items: StoredUpdate<C>[]; through: number; more: boolean };
-export type Receipt = { id: string; seq: number };
+/**
+ * anchor 是 through 或 seq 处事件的随机标识（32 位小写十六进制），through 为 0 时为空串。
+ * 客户端保存见过的最大编号及其 anchor，用来发现服务端还原旧备份后编号重新追平的情况。
+ */
+export type Changes<C extends Channel> = { items: StoredUpdate<C>[]; through: number; anchor: string; more: boolean };
+export type Receipt = { id: string; seq: number; anchor: string };
 export type DevicePresence = { device: string; online: boolean; lastSeen: number };
 
 /** 推送只需提示客户端拉取。断线期间的变化从本地已提交的 through 续读。 */

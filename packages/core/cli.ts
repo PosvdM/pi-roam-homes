@@ -2,18 +2,24 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { directory, init, load, pair, setAuth } from "./config.ts";
 import type { Service } from "./device.ts";
-import { configureHub, hubInfo } from "./hub.ts";
+import { configureHub, hubInfo, resumeHub } from "./hub.ts";
 
 declare const SERVICE: Service;
 async function main() {
 	const [cmd, root, ...args] = process.argv.slice(2);
 	const usage =
-		"用法：node setup.mjs homes <Roam 数据目录> <https://服务地址> <设备名> <令牌文件>，或 init <Roam 数据目录> <设备名> <owner/repo 或 file:绝对路径> [密钥文件]，或 auth <数据目录> gh|token，或 info <数据目录>，或 trust <数据目录> <设备名> <公钥>，或 revoke <数据目录> <设备名>";
+		"用法：node setup.mjs homes <Roam 数据目录> <https://服务地址> <设备名> <令牌文件>，或 resume <数据目录>，或 init <Roam 数据目录> <设备名> <owner/repo 或 file:绝对路径> [密钥文件]，或 auth <数据目录> gh|token，或 info <数据目录>，或 trust <数据目录> <设备名> <公钥>，或 revoke <数据目录> <设备名>";
 	if (!root) throw new Error(usage);
 	const dir = directory(SERVICE, root);
 	if (cmd === "homes" && args.length === 3) {
 		const [url, device, source] = args;
 		configureHub(dir, { url, device, token: readFileSync(resolve(source), "utf8").trim() });
+	} else if (cmd === "resume" && args.length === 0) {
+		await resumeHub(SERVICE, dir);
+		console.log(
+			"已核对 Homes 服务的历史记录，与本机一致，已解除暂停。如已停止实例，请重新启动；运行中的插件会在一分钟内恢复收发。",
+		);
+		return;
 	} else if (cmd === "init" && (args.length === 2 || args.length === 3)) {
 		const [device, dest, source] = args;
 		const target = dest.startsWith("file:") ? { folder: dest.slice(5) } : { repo: dest };
@@ -59,6 +65,6 @@ try {
 	await main();
 } catch (error) {
 	const message = error instanceof Error ? error.message : "";
-	console.error(/^[\u4e00-\u9fff]/u.test(message) ? message : "配置失败，请核对目录、密钥、权限和已有配置。");
+	console.error(/^(?:Homes |[\u4e00-\u9fff])/u.test(message) ? message : "配置失败，请核对目录、密钥、权限和已有配置。");
 	process.exitCode = 1;
 }

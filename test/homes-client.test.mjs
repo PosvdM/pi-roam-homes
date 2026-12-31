@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { WebSocketServer } from "ws";
 import { directory } from "../packages/core/config.ts";
-import { configureHub, hubInfo, openHub } from "../packages/core/hub.ts";
+import { configureHub, hubInfo, openHub, resumeHub } from "../packages/core/hub.ts";
 
 const tokenOf = (n) => Buffer.alloc(32, n).toString("base64url");
 const token = tokenOf(1);
@@ -42,43 +44,79 @@ async function until(check, message = "等待超时") {
 	assert.fail(message);
 }
 
-/** 只实现测试需要的 Homes 协议。hook 可替换某次响应。 */
-async function fake(t, { device = "desk", port = 0, items = [], push = true } = {}) {
-	const state = { items, posts: [], requests: [], frames: [], sockets: new Set(), hook: undefined, limit: 2, device };
+const blocked = new Set([
+	1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+]);
+const codes = {
+	400: "invalid",
+	401: "unauthorized",
+	403: "forbidden",
+	409: "conflict",
+	428: "checkpoint_required",
+	429: "busy",
+	503: "unavailable",
+};
+/** 复制服务端的历史，相当于做一次备份。 */
+const snapshot = ({ items, anchors }) => ({ items: [...items], anchors: new Map(anchors) });
+
+/**
+ * 只实现测试需要的 Homes 协议。history 用于重启或还原备份。
+ * hook 可替换某次响应：reply 以 Homes 服务的身份答复，raw 模拟反向代理。
+ */
+async function fake(t, { device = "desk", port = 0, history = { items: [], anchors: new Map() }, push = true } = {}) {
+	const state = { ...history, posts: [], requests: [], frames: [], sockets: new Set(), hook: undefined, limit: 2, device };
 	const server = createServer(async (request, response) => {
 		const chunks = [];
 		for await (const chunk of request) chunks.push(chunk);
 		const text = Buffer.concat(chunks).toString();
 		const { pathname, searchParams } = new URL(request.url, "http://localhost");
 		state.requests.push({ method: request.method, url: request.url, headers: request.headers });
-		const reply = (status, value, headers = {}) => {
-			response.writeHead(status, { "content-type": "application/json", ...headers });
-			response.end(value === undefined ? "" : JSON.stringify(value));
+		const raw = (status, text = "", headers = {}) => {
+			response.writeHead(status, headers);
+			response.end(text);
 		};
+		// strip 模拟去掉水位标头的反向代理，可以是 request、response 或替换后的回传值。
+		const checkpoint = state.strip === "request" ? undefined : request.headers["x-homes-checkpoint"];
+		const echo = state.strip === "response" ? undefined : (state.strip ?? checkpoint);
+		const reply = (status, value = { error: codes[status] }) =>
+			raw(status, JSON.stringify(value), {
+				...(echo && echo !== "request" ? { "x-homes-checkpoint": echo } : {}),
+				"content-type": "application/json",
+				...(status === 200 ? {} : { "x-homes-protocol": "1" }),
+			});
 		const body = text && JSON.parse(text);
 		if (body) state.posts.push(body);
-		if (await state.hook?.({ request, response, pathname, body, reply })) return;
+		if (await state.hook?.({ request, response, pathname, body, reply, raw })) return;
 		if (request.headers.authorization !== `Bearer ${token}`) return reply(401);
 		if (pathname === "/v1/devices")
 			return reply(200, [
 				{ device: state.device, online: true, lastSeen: 5 },
 				{ device: "laptop", online: true, lastSeen: 6 },
 			]);
+		const last = state.items.at(-1)?.seq ?? 0;
+		const after = Number(searchParams.get("after"));
+		if (checkpoint === undefined) return reply(428);
+		const [seq, anchor = ""] = checkpoint.split(":");
+		if (seq === "0" && after) return reply(400);
+		if (anchorAt(Number(seq)) !== anchor || after > last) return reply(409, { error: "history_changed" });
 		if (body) {
 			const id = `${state.device}/${body.key}`;
 			let item = state.items.find((known) => known.id === id);
 			if (!item) item = state.add(state.device, body.key, body.data);
-			return reply(200, { id, seq: item.seq });
+			return reply(200, { id, seq: item.seq, anchor: anchorAt(item.seq) });
 		}
-		const after = Number(searchParams.get("after"));
 		const rest = state.items.filter((item) => item.seq > after);
 		const found = rest.slice(0, state.limit);
-		reply(200, { items: found, through: found.at(-1)?.seq ?? after, more: rest.length > found.length });
+		const more = rest.length > found.length;
+		const through = more ? found.at(-1).seq : last;
+		reply(200, { items: found, through, anchor: anchorAt(through), more });
 	});
+	const anchorAt = (seq) => (seq ? state.anchors.get(seq) : "");
 	state.add = (from, key, data) => {
 		// 两个频道共用编号，因此一个频道内会有间隙。
 		const item = { id: `${from}/${key}`, key, device: from, seq: (state.items.at(-1)?.seq ?? 0) + 3, data };
 		state.items.push(item);
+		state.anchors.set(item.seq, randomBytes(16).toString("hex"));
 		return item;
 	};
 	const wss = new WebSocketServer({ noServer: true });
@@ -106,7 +144,13 @@ async function fake(t, { device = "desk", port = 0, items = [], push = true } = 
 		server.closeAllConnections();
 		await new Promise((done) => server.close(done));
 	};
-	await new Promise((done) => server.listen(port, "127.0.0.1", done));
+	const listen = () => new Promise((done) => server.listen(port, "127.0.0.1", done));
+	await listen();
+	// 系统可能分配到 fetch 禁止访问的端口，此时换一个。
+	while (blocked.has(server.address().port)) {
+		await new Promise((done) => server.close(done));
+		await listen();
+	}
 	state.port = server.address().port;
 	state.url = `http://127.0.0.1:${state.port}`;
 	t.after(() => server.listening && state.close());
@@ -342,11 +386,11 @@ test("commit 或 consume 抛错时整体回滚，atomic 可以嵌套", async (t)
 test("永久拒绝会撤回并显示，不阻塞其他内容，重启后不回放", async (t) => {
 	const dir = await sandbox(t);
 	const server = await fake(t);
-	const statuses = { bad: 400, denied: 403, conflict: 409, large: 413 };
+	const statuses = { bad: 400, denied: 403, conflict: 409 };
 	let strict = true;
 	server.hook = ({ body, reply }) => {
 		const status = strict && body && statuses[body.key];
-		if (status) reply(status, { error: "conflict" });
+		if (status) reply(status);
 		return !!status;
 	};
 	configureHub(dir, { url: server.url, device: "desk", token });
@@ -355,27 +399,27 @@ test("永久拒绝会撤回并显示，不阻塞其他内容，重启后不回�
 	const take = { kind: "step", action: "take", to: "laptop", at: 2, text: "接手", letter: "laptop/x", parent: "laptop/y" };
 	for (const key of Object.keys(statuses)) first.hub.publish({ key, data: take });
 	first.hub.publish({ key: "good", data: mail("你好") });
-	await until(() => first.rejected.length === 4 && !first.hub.status().pending);
+	await until(() => first.rejected.length === 3 && !first.hub.status().pending);
 	assert.deepEqual(first.rejected, Object.entries(statuses));
 	assert.deepEqual(
 		first.seen.filter(({ seq }) => seq > 0).map(({ key }) => key),
 		["good"],
 	);
 	await until(() => first.hub.status().status === "error");
-	assert.match(first.hub.status().problem, /4 项内容被 Homes 服务拒绝/);
+	assert.match(first.hub.status().problem, /3 项内容被 Homes 服务拒绝/);
 	await first.hub.close();
 
 	const second = open(dir, "courier");
 	await second.start();
 	assert.deepEqual(brief(second.seen), [["desk/good", 3]]);
-	assert.match(second.hub.status().problem, /4 项/);
+	assert.match(second.hub.status().problem, /3 项/);
 	strict = false;
 	// 被拒的键可以重新入队，commit 会再次执行。
 	let commits = 0;
 	for (const key of Object.keys(statuses)) second.hub.publish({ key, data: { ...take, text: "重试" } }, () => commits++);
 	await until(() => second.hub.status().status === "ready" && !second.hub.status().pending);
-	assert.equal(commits, 4);
-	assert.equal(server.items.length, 5);
+	assert.equal(commits, 3);
+	assert.equal(server.items.length, 4);
 	assert.equal(second.hub.status().problem, "");
 });
 
@@ -407,7 +451,7 @@ test("拒绝提示在自动同步和重启后保留，手动同步时清除", as
 	await second.hub.sync();
 	assert.deepEqual([total(), second.hub.status().pending], [0, 1]);
 	assert.match(second.hub.status().problem, /无法连接/);
-	await fake(t, { port: server.port, items: server.items });
+	await fake(t, { port: server.port, history: server });
 	await until(() => second.hub.status().status === "ready");
 	assert.deepEqual([second.hub.status().pending, second.hub.status().problem], [0, ""]);
 	assert.equal(second.rejected.length, 0);
@@ -572,7 +616,7 @@ test("推送触发拉取，断线后重新连接，凭据不进入 URL", async (
 
 	await server.close();
 	await until(() => hub.status().status === "error" && !hub.devices().some(({ online }) => online));
-	const next = await fake(t, { port: server.port, items: server.items });
+	const next = await fake(t, { port: server.port, history: server });
 	next.add("laptop", "b", { ...mail("二"), to: "desk" });
 	await until(() => seen.length === 2 && next.frames.length === 1);
 	await until(() => hub.status().status === "ready");
@@ -610,14 +654,15 @@ test("WSS 不可用时每 30 秒拉取一次", async (t) => {
 test("令牌错配、失效、重定向和旧数据都会停止收发，错误中不含令牌", async (t) => {
 	const target = await fake(t);
 	const always = (...reply) => ({ hook: (call) => call.reply(...reply) ?? true });
+	const proxy = (...reply) => ({ hook: (call) => call.raw(...reply) ?? true });
 	const cases = [
 		[{ device: "laptop" }, /另一台设备/],
 		[always(401), /无效或已撤销/],
-		[always(307, undefined, { location: `${target.url}/v1/devices` }), /重定向/],
+		[proxy(401, "<html>"), /反向代理/],
+		[proxy(307, "", { location: `${target.url}/v1/devices` }), /重定向/],
 		[always(503, { error: token }), /503/],
 		[always(429), /过于频繁/],
 		[always(200, "x"), /格式不正确/],
-		[{ hook: ({ request, reply }) => request.url.includes("after") && (reply(409) ?? true) }, /已暂停同步/],
 	];
 	for (const [change, problem] of cases) {
 		const dir = await sandbox(t);
@@ -649,4 +694,329 @@ test("复制到其他目录的缓存不能用于另一台设备", async (t) => {
 	configureHub(to, { url: down.url, device: "laptop", token: tokenOf(2) });
 	await copyFile(join(from, "homes.sqlite"), join(to, "homes.sqlite"));
 	assert.throws(() => openHub("chronicle", to), /另一台设备/);
+});
+
+const requestsOf = (server) => server.requests.filter(({ url }) => url !== "/v1/watch").length;
+
+test("服务端还原旧备份后，即使编号追平也持久暂停，核对一致后自动补发", async (t) => {
+	for (const channel of ["chronicle", "courier"]) {
+		const dir = await sandbox(t);
+		const server = await fake(t);
+		const make = (text) => (channel === "chronicle" ? page(text) : mail(text));
+		configureHub(dir, { url: server.url, device: "desk", token });
+		const first = open(dir, channel);
+		await first.start();
+		first.hub.publish({ key: "old", data: make("备份之前") });
+		await until(() => first.hub.status().status === "ready" && !first.hub.status().pending);
+		const backup = snapshot(server);
+		first.hub.publish({ key: "lost", data: make("备份之后") });
+		await until(() => first.hub.status().status === "ready" && !first.hub.status().pending);
+		const intact = snapshot(server);
+		await first.hub.close();
+		await server.close();
+
+		// 其他设备继续写入，旧备份的编号追平并超过本机。
+		const forked = await fake(t, { port: server.port, history: backup });
+		for (let i = 0; i < 4; i++)
+			forked.add("laptop", `m${i}`, channel === "chronicle" ? page(`${i}`) : { ...mail(`${i}`), to: "desk" });
+		const second = open(dir, channel);
+		await second.start();
+		// 禁录在拉取前发送，因此同时验证 POST。
+		const waiting = channel === "chronicle" ? { kind: "forget", session: other } : mail("待发");
+		second.hub.publish({ key: "wait", data: waiting });
+		await until(() => second.hub.status().status === "error");
+		assert.match(second.hub.status().problem, /已暂停收发/);
+		assert.deepEqual([second.hub.status().pending, second.rejected.length, second.seen.length], [1, 0, 3]);
+		assert.ok(!forked.items.some(({ key }) => key === "wait"));
+		await until(() => forked.sockets.size === 0);
+
+		// 手动同步、重启和重新配置令牌都不解除，也不再联网。
+		const before = requestsOf(forked);
+		await second.hub.sync();
+		await second.hub.close();
+		configureHub(dir, { url: server.url, device: "desk", token });
+		const third = open(dir, channel);
+		await third.start();
+		await third.hub.sync();
+		assert.match(third.hub.status().problem, /已暂停收发/);
+		assert.equal(requestsOf(forked), before);
+
+		await assert.rejects(resumeHub(channel, dir), /历史记录与本机不一致/);
+		await third.hub.sync();
+		assert.match(third.hub.status().problem, /已暂停收发/);
+		await forked.close();
+		await assert.rejects(resumeHub(channel, dir), /无法连接/);
+
+		const fixed = await fake(t, { port: server.port, history: intact });
+		await resumeHub(channel, dir);
+		assert.ok(!fixed.items.some(({ key }) => key === "wait"), "核对时不发送");
+		await third.hub.sync();
+		assert.deepEqual([third.hub.status().status, third.hub.status().problem, third.hub.status().pending], ["ready", "", 0]);
+		assert.equal(fixed.items.filter(({ key }) => key === "wait").length, 1);
+	}
+});
+
+test("水位取回执和游标中的最大编号，旧回执不能降低水位", async (t) => {
+	const dir = await sandbox(t);
+	const server = await fake(t);
+	configureHub(dir, { url: server.url, device: "desk", token });
+	const { hub, start } = open(dir, "courier");
+	let block = false;
+	server.hook = ({ request, body, raw }) => {
+		if (!block || body || !request.url.includes("after")) return false;
+		raw(502);
+		return true;
+	};
+	const state = () => ({ ...hub.db.prepare("SELECT through,mark,anchor FROM hub_state").get() });
+	await start();
+	await until(() => hub.status().status === "ready");
+	assert.deepEqual(state(), { through: 0, mark: 0, anchor: "" });
+	assert.equal(server.requests.find(({ url }) => url === "/v1/courier?after=0").headers["x-homes-checkpoint"], "0");
+	// 服务端已有旧提交和更新的事件，重试旧提交得到较小的编号。
+	server.add("desk", "retry", mail("重试"));
+	const top = server.add("desk", "top", mail("最新"));
+	hub.publish({ key: "top", data: mail("最新") });
+	hub.publish({ key: "retry", data: mail("重试") });
+	const from = server.requests.length;
+	await until(() => !hub.status().pending && hub.status().status === "ready");
+	assert.deepEqual(state(), { through: top.seq, mark: top.seq, anchor: server.anchors.get(top.seq) });
+	await hub.sync();
+	const sent = server.requests.slice(from).filter(({ url }) => url.startsWith("/v1/courier"));
+	assert.equal(sent.at(-1).headers["x-homes-checkpoint"], `${top.seq}:${server.anchors.get(top.seq)}`);
+	for (const { url, headers } of server.requests)
+		if (!url.startsWith("/v1/courier")) assert.equal(headers["x-homes-checkpoint"], undefined);
+	await hub.close();
+
+	// 编年史先发送禁录再拉取。拉取失败时，水位来自回执并高于游标。
+	const second = await sandbox(t);
+	const receipts = await fake(t, { history: snapshot(server) });
+	receipts.add("desk", "f1", { kind: "forget", session });
+	const newest = receipts.add("desk", "f2", { kind: "forget", session: other });
+	block = true;
+	receipts.hook = server.hook;
+	configureHub(second, { url: receipts.url, device: "desk", token });
+	const next = open(second);
+	await next.start();
+	next.hub.publish({ key: "f2", data: { kind: "forget", session: other } });
+	next.hub.publish({ key: "f1", data: { kind: "forget", session } });
+	await until(() => !next.hub.status().pending && next.hub.status().status === "error");
+	assert.deepEqual(
+		{ ...next.hub.db.prepare("SELECT through,mark,anchor FROM hub_state").get() },
+		{ through: 0, mark: newest.seq, anchor: receipts.anchors.get(newest.seq) },
+	);
+	await next.hub.close();
+	const reopened = open(second);
+	await reopened.start();
+	await reopened.hub.sync();
+	assert.equal(
+		receipts.requests.findLast(({ url }) => url.includes("after=0")).headers["x-homes-checkpoint"],
+		`${newest.seq}:${receipts.anchors.get(newest.seq)}`,
+	);
+});
+
+test("反向代理去掉水位标头时，不采信结果，也不解除暂停", async (t) => {
+	const dir = await sandbox(t);
+	const server = await fake(t);
+	configureHub(dir, { url: server.url, device: "desk", token });
+	const first = open(dir);
+	await first.start();
+	await until(() => first.hub.status().status === "ready");
+	const backup = snapshot(server);
+	first.hub.publish({ key: "a", data: page("一") });
+	await until(() => first.hub.status().status === "ready" && !first.hub.status().pending);
+	const intact = snapshot(server);
+	const saved = () => ({ ...first.hub.db.prepare("SELECT through,mark,anchor FROM hub_state").get() });
+	const before = saved();
+	await server.close();
+
+	const forked = await fake(t, { port: server.port, history: backup });
+	for (let i = 0; i < 4; i++) forked.add("laptop", `m${i}`, page(`${i}`));
+	first.hub.publish({ key: "q", data: page("待发", { session: other }) });
+	const total = forked.items.length;
+	for (const strip of ["request", "response", "0", `9:${"0".repeat(32)}`]) {
+		forked.strip = strip;
+		// 服务刚重启，旧连接上的首次请求可能失败。
+		await until(async () => {
+			await first.hub.sync();
+			return /没有确认同步水位/.test(first.hub.status().problem);
+		}, strip);
+		assert.deepEqual([saved(), first.hub.status().pending], [before, 1]);
+		assert.equal(first.hub.db.prepare("SELECT paused FROM hub_state").get().paused, 0);
+		assert.ok(!first.seen.some(({ device }) => device === "laptop"));
+		assert.equal(forked.items.length, total, "没有写入分叉的库");
+	}
+	forked.strip = "response";
+	first.hub.db.exec("UPDATE hub_state SET paused=1");
+	await assert.rejects(resumeHub("chronicle", dir), /没有确认同步水位/);
+	assert.equal(first.hub.db.prepare("SELECT paused FROM hub_state").get().paused, 1);
+	forked.strip = undefined;
+	await assert.rejects(resumeHub("chronicle", dir), /历史记录与本机不一致/);
+	await forked.close();
+
+	const fixed = await fake(t, { port: server.port, history: intact });
+	// 同一进程中的旧连接已断开，首次请求可能失败。
+	await until(() =>
+		resumeHub("chronicle", dir).then(
+			() => true,
+			() => false,
+		),
+	);
+	await first.hub.sync();
+	assert.deepEqual([first.hub.status().status, first.hub.status().pending], ["ready", 0]);
+	assert.ok(fixed.items.some(({ key }) => key === "q"));
+});
+
+test("反向代理的错误页不会丢弃内容，恢复后自动补发", async (t) => {
+	const secret = "PRIVATE-BODY-MARKER";
+	const json = { "content-type": "application/json" };
+	const protocol = { "x-homes-protocol": "1" };
+	const html = `<html>${secret} ${token}</html>`;
+	const cases = [
+		...[400, 403, 409, 413].map((status) => [status, html, { "content-type": "text/html" }]),
+		[409, JSON.stringify({ error: "conflict", message: secret }), json],
+		[409, JSON.stringify({ error: "forgotten" }), json],
+		[409, JSON.stringify({ error: "history_changed" }), json],
+		[400, JSON.stringify({ error: "conflict" }), { ...json, ...protocol }],
+		[403, JSON.stringify({ error: secret }), { ...json, ...protocol }],
+		[409, "null", { ...json, ...protocol }],
+		[409, html, protocol],
+		[413, JSON.stringify({ error: "invalid" }), { ...json, ...protocol }],
+		// 服务端的真实答复，但没有回传水位。
+		...["invalid 400", "forbidden 403", "conflict 409", "forgotten 409", "history_changed 409", "checkpoint_required 428"].map(
+			(text) => {
+				const [error, status] = text.split(" ");
+				return [Number(status), JSON.stringify({ error }), { ...json, ...protocol }];
+			},
+		),
+	];
+	const logged = [];
+	for (const name of ["log", "warn", "error"]) t.mock.method(console, name, (...args) => logged.push(args));
+	for (const answer of cases) {
+		const dir = await sandbox(t);
+		const server = await fake(t);
+		let broken = true;
+		server.hook = ({ body, raw }) => {
+			if (!broken || !body) return false;
+			raw(...answer);
+			return true;
+		};
+		configureHub(dir, { url: server.url, device: "desk", token });
+		const { hub, rejected, start } = open(dir);
+		await start();
+		hub.publish({ key: "a", data: page(secret) });
+		await until(() => hub.status().status === "error", String(answer));
+		assert.deepEqual([hub.status().pending, rejected.length], [1, 0], String(answer));
+		assert.match(hub.status().problem, /仍保留/);
+		assert.ok(!hub.status().problem.includes(secret) && !hub.status().problem.includes(token));
+		assert.equal(hub.db.prepare("SELECT paused FROM hub_state").get().paused, 0);
+		assert.equal(hub.db.prepare("SELECT count(*) AS total FROM hub_rejected").get().total, 0);
+		broken = false;
+		await until(() => hub.status().status === "ready" && !hub.status().pending);
+		assert.deepEqual(
+			server.items.map(({ key }) => key),
+			["a"],
+		);
+		await hub.close();
+	}
+	assert.deepEqual(logged, []);
+});
+
+test("同一编号的标识不同时暂停，标识格式错误只重试", async (t) => {
+	for (const [anchor, paused] of [
+		["f".repeat(32), 1],
+		["", 0],
+		["F".repeat(32), 0],
+		[undefined, 0],
+	]) {
+		const dir = await sandbox(t);
+		const server = await fake(t);
+		const item = server.add("laptop", "a", { ...mail("一"), to: "desk" });
+		configureHub(dir, { url: server.url, device: "desk", token });
+		const { hub, seen, start } = open(dir, "courier");
+		await start();
+		await until(() => hub.status().status === "ready");
+		server.hook = ({ request, reply }) => {
+			if (!request.url.includes("after")) return false;
+			reply(200, { items: [], through: item.seq, anchor, more: false });
+			return true;
+		};
+		await hub.sync();
+		assert.equal(hub.status().status, "error");
+		assert.equal(hub.db.prepare("SELECT paused FROM hub_state").get().paused, paused);
+		assert.equal(hub.db.prepare("SELECT mark FROM hub_state").get().mark, item.seq);
+		assert.equal(seen.length, 1);
+	}
+});
+
+test("没有有效水位的缓存拒绝打开，不改动内容", async (t) => {
+	const dir = await sandbox(t);
+	const server = await fake(t);
+	server.add("laptop", "a", page("一"));
+	configureHub(dir, { url: server.url, device: "desk", token });
+	const { hub, start } = open(dir);
+	await start();
+	await until(() => hub.status().status === "ready");
+	await hub.close();
+	const edit = (sql) => {
+		const db = new DatabaseSync(join(dir, "homes.sqlite"));
+		db.exec(sql);
+		db.close();
+	};
+	for (const sql of [
+		"UPDATE hub_state SET anchor=''",
+		"UPDATE hub_state SET mark=0,anchor=''",
+		"ALTER TABLE hub_state DROP COLUMN anchor",
+	]) {
+		edit(sql);
+		assert.throws(() => openHub("chronicle", dir), /没有有效的同步水位/, sql);
+	}
+	const db = new DatabaseSync(join(dir, "homes.sqlite"), { readOnly: true });
+	assert.equal(db.prepare("SELECT count(*) AS total FROM hub_updates").get().total, 1);
+	db.close();
+});
+
+test("resume 命令只在服务端历史一致时解除暂停", async (t) => {
+	const home = await sandbox(t);
+	const data = join(home, "data");
+	await mkdir(data);
+	const dir = directory("courier", data, home);
+	const server = await fake(t);
+	const run = () =>
+		new Promise((done) => {
+			const env = { ...process.env, HOME: home, USERPROFILE: home };
+			execFile(
+				process.execPath,
+				[resolve("dist", "courier", "setup.mjs"), "resume", data],
+				{ env, timeout: 10_000 },
+				(error, stdout, stderr) => {
+					assert.ok(!(stdout + stderr).includes(token));
+					done({ status: error ? error.code : 0, stdout, stderr });
+				},
+			);
+		});
+	assert.match((await run()).stderr, /请先配置 Homes/);
+	configureHub(dir, { url: server.url, device: "desk", token });
+	const hub = openHub("courier", dir);
+	opened.get(home).push(hub);
+	await hub.start(() => {});
+	hub.publish({ key: "a", data: mail("一") });
+	await until(() => hub.status().status === "ready" && !hub.status().pending);
+	let changed = true;
+	server.hook = ({ request, reply }) => {
+		if (!changed || !request.url.startsWith("/v1/courier")) return false;
+		reply(409, { error: "history_changed" });
+		return true;
+	};
+	hub.publish({ key: "b", data: mail("二") });
+	await until(() => /已暂停收发/.test(hub.status().problem));
+	const refused = await run();
+	assert.equal(refused.status, 1);
+	assert.match(refused.stderr, /历史记录与本机不一致/);
+	changed = false;
+	const accepted = await run();
+	assert.equal(accepted.status, 0, accepted.stderr);
+	assert.match(accepted.stdout, /与本机一致/);
+	// 运行中的插件自行发现暂停已解除。
+	await until(() => hub.status().status === "ready" && !hub.status().pending);
+	assert.equal(server.items.length, 2);
 });

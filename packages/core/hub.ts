@@ -26,20 +26,32 @@ const maxRequestBytes = 512 * 1024;
 const maxChangesBytes = 64 * 1024 * 1024;
 const maxReplyBytes = 1024 * 1024;
 const keyPattern = /^[A-Za-z0-9_-]{1,64}$/;
-/** 重试也不会成功的状态码。其他失败属于整个连接，保留队列等下一轮。 */
-const rejections: Record<number, string> = {
-	400: "内容格式或大小不符合要求",
-	403: "本设备无权提交该内容",
-	409: "编号已用于其他内容，或交接状态不符",
-	413: "内容超过大小上限",
+const anchorPattern = /^[0-9a-f]{32}$/;
+/** 反向代理也会返回 400、403 或 409。只有带协议标头且错误码与状态码相符的响应，才算服务端的答复。 */
+const codes: Record<number, string[]> = {
+	400: ["invalid"],
+	401: ["unauthorized"],
+	403: ["forbidden"],
+	409: ["conflict", "forgotten", "history_changed"],
+	428: ["checkpoint_required"],
 };
+/** 重试也不会成功的错误码。其他失败属于整个连接，保留队列等下一轮。 */
+const rejections: Record<string, string> = {
+	invalid: "内容格式或大小不符合要求",
+	forbidden: "本设备无权提交该内容",
+	conflict: "编号已用于其他内容，或交接状态不符",
+	forgotten: "会话已禁录",
+};
+const pausedText =
+	"Homes 服务的历史记录与本机不一致，可能还原过旧备份，已暂停收发，待发内容仍保留。请联系管理员恢复服务数据，再运行 node setup.mjs resume <数据目录>。";
+const unacknowledged = "Homes 服务没有确认同步水位，待发内容仍保留。请检查反向代理是否双向保留 X-Homes-Checkpoint 标头。";
 
 /** 只带固定文字。底层错误可能含有请求头中的令牌，不能附在 cause 里。 */
 class HubIssue extends Error {
-	readonly offline: boolean;
-	constructor(message: string, offline = false) {
+	readonly disconnect: boolean;
+	constructor(message: string, disconnect = false) {
 		super(message);
-		this.offline = offline;
+		this.disconnect = disconnect;
 	}
 }
 
@@ -119,8 +131,22 @@ export function openHub<C extends Channel>(channel: C, dir: string): Hub<C> | un
 	return config && new Client(channel, dir, config);
 }
 
+/** 解除因历史不一致造成的暂停。服务端确认本机水位后才解除，不修改水位、游标和队列。运行中的插件在下一轮检查时恢复收发。 */
+export async function resumeHub(channel: Channel, dir: string): Promise<void> {
+	const config = readConfig(dir);
+	if (!config) throw new Error("请先配置 Homes 服务");
+	const client = new Client(channel, dir, config);
+	try {
+		await client.resume();
+	} finally {
+		await client.close();
+	}
+}
+
 type Row = { id: string; key: string; device: string; seq: number; data: string };
-type Reply = { status: number; value?: unknown };
+/** code 只在确认是服务端的答复时才有值。响应中的其他文字一律丢弃，以免显示正文或凭据。 */
+type Reply = { status: number; value?: unknown; code?: string };
+type State = { through: number; mark: number; anchor: string; paused: number };
 const columns = "id,key,device,seq,data";
 
 function sessionOf(data: unknown): string | null {
@@ -165,13 +191,19 @@ class Client<C extends Channel> implements Hub<C> {
 			// 缓存是明文。禁录后须覆盖已删除的内容。
 			this.db.exec("PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;");
 			this.atomic(() => {
-				this.db.exec(`CREATE TABLE IF NOT EXISTS hub_state(slot INTEGER PRIMARY KEY CHECK(slot=1),url TEXT NOT NULL,device TEXT NOT NULL,channel TEXT NOT NULL,through INTEGER NOT NULL,last INTEGER NOT NULL,devices TEXT NOT NULL) STRICT;
+				this.db.exec(`CREATE TABLE IF NOT EXISTS hub_state(slot INTEGER PRIMARY KEY CHECK(slot=1),url TEXT NOT NULL,device TEXT NOT NULL,channel TEXT NOT NULL,through INTEGER NOT NULL,mark INTEGER NOT NULL,anchor TEXT NOT NULL,paused INTEGER NOT NULL,last INTEGER NOT NULL,devices TEXT NOT NULL) STRICT;
 CREATE TABLE IF NOT EXISTS hub_updates(id TEXT PRIMARY KEY,key TEXT NOT NULL,device TEXT NOT NULL,seq INTEGER NOT NULL,kind TEXT NOT NULL,session TEXT,data TEXT NOT NULL) STRICT;
 CREATE INDEX IF NOT EXISTS hub_order ON hub_updates(seq);
 CREATE INDEX IF NOT EXISTS hub_session ON hub_updates(device,session) WHERE session IS NOT NULL;
 CREATE TABLE IF NOT EXISTS hub_rejected(id TEXT PRIMARY KEY,session TEXT,data TEXT NOT NULL,problem TEXT NOT NULL) STRICT;`);
 				assertBound(this.db, config, channel);
-				this.db.prepare("INSERT OR IGNORE INTO hub_state VALUES(1,?,?,?,0,0,'[]')").run(config.url, config.device, channel);
+				const anchored = this.db.prepare("SELECT 1 FROM pragma_table_info('hub_state') WHERE name='anchor'").get();
+				if (anchored)
+					this.db
+						.prepare("INSERT OR IGNORE INTO hub_state VALUES(1,?,?,?,0,0,'',0,0,'[]')")
+						.run(config.url, config.device, channel);
+				if (!anchored || !this.#consistent())
+					throw new Error("本机缓存没有有效的同步水位，无法核对服务端历史，请先移走配置目录下的 homes.json 和 homes.sqlite");
 			});
 			const state = this.db.prepare("SELECT last,devices FROM hub_state").get();
 			this.#last = Number(state?.last);
@@ -190,7 +222,7 @@ CREATE TABLE IF NOT EXISTS hub_rejected(id TEXT PRIMARY KEY,session TEXT,data TE
 
 	status() {
 		const pending = Number(this.db.prepare("SELECT count(*) AS total FROM hub_updates WHERE seq=0").get()?.total);
-		const problem = this.#problem || this.#localProblem();
+		const problem = this.#problem + this.#localProblem();
 		return {
 			device: this.device,
 			pending,
@@ -200,13 +232,44 @@ CREATE TABLE IF NOT EXISTS hub_rejected(id TEXT PRIMARY KEY,session TEXT,data TE
 		};
 	}
 	#localProblem() {
+		let text = "";
 		const held = [...this.#held].filter((id) => this.#find(id)?.seq === 0).length;
-		if (held) return `有 ${held} 项禁录未被 Homes 服务接受，本机已生效，将自动重试。`;
+		if (held) text += `有 ${held} 项禁录未被 Homes 服务接受，本机已生效，将自动重试。`;
 		const rejected = this.db.prepare("SELECT count(*) AS total,problem,max(rowid) FROM hub_rejected").get();
 		if (rejected?.total)
-			return `有 ${rejected.total} 项内容被 Homes 服务拒绝，未送达。最近一项：${rejected.problem}。点击“立即同步”可清除此提示。`;
-		if (this.#invalid.size) return `有 ${this.#invalid.size} 项内容格式不正确，已跳过。`;
-		return "";
+			text += `有 ${rejected.total} 项内容被 Homes 服务拒绝，未送达。最近一项：${rejected.problem}。点击“立即同步”可清除此提示。`;
+		if (this.#invalid.size) text += `有 ${this.#invalid.size} 项内容格式不正确，已跳过。`;
+		return text;
+	}
+
+	#state() {
+		return this.db.prepare("SELECT through,mark,anchor,paused FROM hub_state").get() as State;
+	}
+	/** 水位不低于游标和任何已确认的记录，并且带有标识。 */
+	#consistent() {
+		const { through, mark, anchor } = this.#state();
+		const seq = Number(this.db.prepare("SELECT max(seq) AS last FROM hub_updates").get()?.last ?? 0);
+		return mark >= through && mark >= seq && (mark === 0 ? anchor === "" : anchorPattern.test(anchor));
+	}
+	/** 持久暂停。重启和手动同步都不解除，只有 resume 可以。 */
+	#pause(): never {
+		this.db.exec("UPDATE hub_state SET paused=1");
+		throw new HubIssue(pausedText, true);
+	}
+	/** 同一编号的标识不同，说明服务端历史已经分叉。 */
+	#compare(seq: number, anchor: string) {
+		const state = this.#state();
+		if (seq === state.mark && anchor !== state.anchor) this.#pause();
+	}
+	/** 水位只升不降。重试得到的旧回执编号较小，不能覆盖更高的水位。 */
+	#raise(seq: number, anchor: string) {
+		this.db.prepare("UPDATE hub_state SET mark=?,anchor=? WHERE mark<?").run(seq, anchor, seq);
+	}
+
+	async resume() {
+		await this.#identify();
+		await this.#changes(this.#state().through);
+		this.db.exec("UPDATE hub_state SET paused=0");
 	}
 
 	/** 可以嵌套，内层并入外层事务。 */
@@ -353,12 +416,14 @@ CREATE TABLE IF NOT EXISTS hub_rejected(id TEXT PRIMARY KEY,session TEXT,data TE
 			this.#online = false;
 			this.#problem = error instanceof HubIssue ? error.message : "同步未完成，请检查本机缓存和磁盘空间。将自动重试。";
 			// 网络中断后旧连接可能一直不报错。关闭它，恢复后重新建立。
-			if (error instanceof HubIssue && error.offline) this.#disconnect();
+			if (error instanceof HubIssue && error.disconnect) this.#disconnect();
 			this.#schedule(Math.min(maxBackoffMs, 1000 * 2 ** (this.#failures - 1)) * (0.5 + Math.random() / 2));
 		}
 	}
 
 	async #round() {
+		// resume 由另一个进程执行，因此每轮都重新读取。暂停期间不联网。
+		if (this.#state().paused) throw new HubIssue(pausedText, true);
 		await this.#identify();
 		// 禁录先于拉取和其他内容发送。
 		await this.#push(true);
@@ -378,22 +443,23 @@ CREATE TABLE IF NOT EXISTS hub_rejected(id TEXT PRIMARY KEY,session TEXT,data TE
 
 	/** 收发之前先核对令牌对应的设备，防止误用其他设备的凭据。 */
 	async #identify() {
-		const list = expect(await this.#request(homesPaths.devices, maxReplyBytes));
+		const list = this.#expect(await this.#request(homesPaths.devices, maxReplyBytes));
 		if (!Array.isArray(list) || !list.every(validPresence)) throw new HubIssue("Homes 服务的响应格式不正确。");
 		if (list[0]?.device !== this.device) throw new HubIssue("Homes 令牌属于另一台设备，未收发任何内容。请重新配置。");
 		this.#devices = list.map(({ device, online, lastSeen }) => ({ device, online, lastSeen }));
 		this.#online = true;
 	}
 
+	async #changes(after: number): Promise<Changes<C>> {
+		const page = this.#expect(await this.#request(`${homesPaths[this.channel]}?after=${after}`, maxChangesBytes)) as Changes<C>;
+		if (!validChanges(page, after)) throw new HubIssue("Homes 服务的响应格式不正确。");
+		this.#compare(page.through, page.anchor);
+		return page;
+	}
+
 	async #pull() {
 		for (;;) {
-			const after = Number(this.db.prepare("SELECT through FROM hub_state").get()?.through);
-			const reply = await this.#request(`${homesPaths[this.channel]}?after=${after}`, maxChangesBytes);
-			const page = (reply.status === 409 ? undefined : expect(reply)) as Changes<C>;
-			// 服务端没有本机已收到的编号。自动重置游标可能把旧内容传给另一份数据，只能由使用者处理。
-			if (reply.status === 409 || (Number.isSafeInteger(page?.through) && page.through < after))
-				throw new HubIssue("Homes 服务的数据比本机缓存旧，可能已重置或恢复过旧数据，已暂停同步。");
-			if (!validChanges(page, after)) throw new HubIssue("Homes 服务的响应格式不正确。");
+			const page = await this.#changes(this.#state().through);
 			const fresh: StoredUpdate<C>[] = [];
 			const replaced: StoredUpdate<C>[] = [];
 			this.atomic(() => {
@@ -403,7 +469,7 @@ CREATE TABLE IF NOT EXISTS hub_rejected(id TEXT PRIMARY KEY,session TEXT,data TE
 					if (prior?.seq === seq) continue;
 					if (data.kind !== "forget" && this.#forgotten(device, sessionOf(data))) continue;
 					if (prior?.seq === 0 && !same(prior.data, data)) {
-						this.#refuse(prior, rejections[409]);
+						this.#refuse(prior, rejections.conflict);
 						replaced.push(prior);
 					}
 					const update = { id, key, device, seq, data } as StoredUpdate<C>;
@@ -411,6 +477,7 @@ CREATE TABLE IF NOT EXISTS hub_rejected(id TEXT PRIMARY KEY,session TEXT,data TE
 					fresh.push(update);
 				}
 				this.db.prepare("UPDATE hub_state SET through=?").run(page.through);
+				this.#raise(page.through, page.anchor);
 			});
 			for (const update of replaced) this.#retract(update, 409);
 			for (const update of fresh) this.#deliver(update);
@@ -434,24 +501,30 @@ CREATE TABLE IF NOT EXISTS hub_rejected(id TEXT PRIMARY KEY,session TEXT,data TE
 			if (!row) return;
 			const { id, key } = row;
 			const reply = await this.#request(homesPaths[this.channel], maxReplyBytes, body(key, row.data));
-			const problem = rejections[reply.status];
+			const problem = reply.code && rejections[reply.code];
 			if (problem) {
 				// 等待响应期间，记录可能已因禁录被删除。
 				const update = this.#find(id);
 				if (update?.data.kind === "forget") this.#held.add(id);
 				else if (update) {
 					// 会话已在服务端禁录时只移除该页，不留正文，也不作为错误显示。
-					if (isForgotten(reply)) this.db.prepare("DELETE FROM hub_updates WHERE id=?").run(id);
+					if (reply.code === "forgotten") this.db.prepare("DELETE FROM hub_updates WHERE id=?").run(id);
 					else this.atomic(() => this.#refuse(update, problem));
 					this.#retract(update, reply.status);
 				}
 				continue;
 			}
-			const receipt = expect(reply) as Receipt;
-			if (receipt?.id !== id || !Number.isSafeInteger(receipt.seq) || receipt.seq < 1)
+			const receipt = this.#expect(reply) as Receipt;
+			if (receipt?.id !== id || receipt.seq === 0 || !validPosition(receipt.seq, receipt.anchor))
 				throw new HubIssue("Homes 服务的响应格式不正确。");
-			const saved = this.db.prepare("UPDATE hub_updates SET seq=? WHERE id=? AND seq=0").run(receipt.seq, id);
-			if (saved.changes) this.#deliver(this.#decode({ ...row, seq: receipt.seq }));
+			this.#compare(receipt.seq, receipt.anchor);
+			let confirmed = false;
+			this.atomic(() => {
+				// 即使记录已因禁录被删除，也要记下服务端给出的编号。
+				this.#raise(receipt.seq, receipt.anchor);
+				confirmed = !!this.db.prepare("UPDATE hub_updates SET seq=? WHERE id=? AND seq=0").run(receipt.seq, id).changes;
+			});
+			if (confirmed) this.#deliver(this.#decode({ ...row, seq: receipt.seq }));
 		}
 	}
 
@@ -501,12 +574,30 @@ CREATE TABLE IF NOT EXISTS hub_rejected(id TEXT PRIMARY KEY,session TEXT,data TE
 		}
 	}
 
+	/** 返回成功响应的内容。只有服务端明确答复历史不一致时才持久暂停，其他失败都会重试。 */
+	#expect({ status, value, code }: Reply): unknown {
+		if (status === 200) return value;
+		if (code === "history_changed") this.#pause();
+		if (code === "unauthorized") throw new HubIssue("Homes 令牌无效或已撤销，请重新配置。");
+		if (status === 429) throw new HubIssue("Homes 请求过于频繁，将自动重试。");
+		if (status >= 300 && status < 400) throw new HubIssue("Homes 地址发生重定向，未跟随。请检查地址。");
+		if (status === 413) throw new HubIssue("反向代理拒绝了较大的请求，待发内容仍保留。请将请求大小上限设为至少 512 KiB。");
+		if (!code && codes[status])
+			throw new HubIssue(`收到 HTTP ${status}，但无法确认来自 Homes 服务，待发内容仍保留。请检查反向代理。`);
+		throw new HubIssue(`Homes 服务返回 ${status}，将自动重试。`);
+	}
+
 	async #request(path: string, limit: number, content?: string): Promise<Reply> {
 		const timeout = AbortSignal.timeout(timeoutMs);
 		const headers: Record<string, string> = { authorization: `Bearer ${this.#token}` };
+		const { mark, anchor } = this.#state();
+		// 没有历史时也要写明 0。服务端拒绝缺少水位的频道请求，防止代理去掉标头后写入分叉的库。
+		const checkpoint = path === homesPaths.devices ? undefined : mark ? `${mark}:${anchor}` : "0";
+		if (checkpoint) headers["x-homes-checkpoint"] = checkpoint;
 		if (content !== undefined) headers["content-type"] = "application/json";
 		let text: string;
 		let status: number;
+		let acknowledged: boolean;
 		try {
 			const response = await fetch(this.#url + path, {
 				method: content === undefined ? "GET" : "POST",
@@ -516,9 +607,15 @@ CREATE TABLE IF NOT EXISTS hub_rejected(id TEXT PRIMARY KEY,session TEXT,data TE
 				signal: AbortSignal.any([this.#stop.signal, timeout]),
 			});
 			status = response.status;
-			if (status !== 200 && status !== 409) {
+			if (status !== 200 && response.headers.get("x-homes-protocol") !== "1") {
 				await response.body?.cancel();
 				return { status };
+			}
+			// 服务端收到水位后原样回传，成功和拒绝都是如此。回传不一致时，无法确认这次结果已核对历史。
+			acknowledged = !checkpoint || response.headers.get("x-homes-checkpoint") === checkpoint;
+			if (status === 200 && !acknowledged) {
+				await response.body?.cancel();
+				throw new HubIssue(unacknowledged);
 			}
 			const chunks: Uint8Array[] = [];
 			let size = 0;
@@ -533,12 +630,19 @@ CREATE TABLE IF NOT EXISTS hub_rejected(id TEXT PRIMARY KEY,session TEXT,data TE
 			if (error instanceof HubIssue) throw error;
 			throw new HubIssue(timeout.aborted ? "Homes 请求超时，将自动重试。" : "无法连接 Homes 服务，将自动重试。", true);
 		}
+		let value: unknown;
 		try {
-			return { status, value: JSON.parse(text) };
+			value = JSON.parse(text);
 		} catch {
 			if (status !== 200) return { status };
 			throw new HubIssue("Homes 服务的响应格式不正确。");
 		}
+		if (status === 200) return { status, value };
+		const { error } = (value ?? {}) as { error?: unknown };
+		const code = codes[status]?.find((code) => code === error);
+		// 未核对历史时，不能据此移除待发内容或暂停。认证先于水位核对，因此 401 不回传。
+		if ((code && code !== "unauthorized" && !acknowledged) || code === "checkpoint_required") throw new HubIssue(unacknowledged);
+		return { status, code };
 	}
 
 	/** 推送只触发拉取。连不上时不影响定时同步，下一轮成功后再尝试。 */
@@ -581,17 +685,10 @@ function same(first: ArchiveUpdate | MailUpdate, second: ArchiveUpdate | MailUpd
 
 const body = (key: string, data: string) => `{"key":${JSON.stringify(key)},"data":${data}}`;
 
-function expect({ status, value }: Reply): unknown {
-	if (status === 200) return value;
-	if (status === 401) throw new HubIssue("Homes 令牌无效或已撤销，请重新配置。");
-	if (status === 403) throw new HubIssue("Homes 服务拒绝访问，请检查设备权限和反向代理。");
-	if (status === 429) throw new HubIssue("Homes 请求过于频繁，将自动重试。");
-	if (status >= 300 && status < 400) throw new HubIssue("Homes 地址发生重定向，未跟随。请检查地址。");
-	throw new HubIssue(`Homes 服务返回 ${status}，将自动重试。`);
-}
-
-function isForgotten({ status, value }: Reply) {
-	return status === 409 && (value as { error?: unknown } | undefined)?.error === "forgotten";
+function validPosition(seq: number, anchor: string) {
+	return (
+		Number.isSafeInteger(seq) && seq >= 0 && (seq === 0 ? anchor === "" : typeof anchor === "string" && anchorPattern.test(anchor))
+	);
 }
 
 function validPresence(value: unknown): value is DevicePresence {
@@ -605,7 +702,9 @@ function validPresence(value: unknown): value is DevicePresence {
 }
 
 function validChanges(page: Changes<Channel>, after: number) {
-	if (!page || !Array.isArray(page.items) || typeof page.more !== "boolean" || !Number.isSafeInteger(page.through)) return false;
+	if (!page || !Array.isArray(page.items) || typeof page.more !== "boolean" || !validPosition(page.through, page.anchor))
+		return false;
+	if (page.through < after) return false;
 	if (page.more && page.through === after) return false;
 	let last = after;
 	for (const item of page.items) {
