@@ -7,9 +7,20 @@
 
 安装任意一个即可使用它的全部功能，不需要公共插件。两者都适用于同一人控制的设备。请为它们分别准备仓库和密钥，先用虚构数据验证，再决定开放哪些会话。详见[配置与恢复](docs/configuration.md)。
 
+## 安装
+
+需要 Pi Roam 1.12.0 或兼容的 1.x 版本，以及 Node.js 26.15.1 或更高版本。只运行需要的安装命令：
+
+```sh
+pi-roam plugin install npm:pi-roam-chronicle
+pi-roam plugin install npm:pi-roam-courier
+```
+
+安装后还需运行对应插件的 `setup.mjs`。如找不到脚本，或 Pi Roam 无法调用 npm，可按[配置与恢复](docs/configuration.md)下载并解压安装包。未初始化时，插件不联网。
+
 ## 从源码安装
 
-需要 Node.js 26.15.1 或更高版本、npm 和 Pi Roam 1.12.0。以下命令在仓库根目录运行。构建产物在 `dist/`，重新构建会替换这两个目录。长期安装时，请把需要的目录复制到固定位置，按对应插件的 README 操作。
+在仓库根目录执行以下命令。把需要的 `dist/chronicle/` 或 `dist/courier/` 复制到固定位置，再进入复制后的目录运行 `pi-roam plugin install .`。重新构建会替换这两个构建目录。
 
 ```sh
 npm ci --ignore-scripts

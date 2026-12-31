@@ -6,6 +6,7 @@ const timeoutMs = 30_000;
 const maxJsonBytes = 64 * 1024 * 1024;
 const json = "application/vnd.github+json";
 const raw = "application/vnd.github.raw+json";
+const gitObject = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const filePath = /^v1\/([0-9a-f]{2})\/(\1[0-9a-f]{62})\.bin$/;
 const reasons: Record<number, string> = {
 	301: "仓库已改名或迁移",
@@ -78,7 +79,9 @@ export function github(
 	}
 
 	async function read(path: string, signal?: AbortSignal) {
-		const { bytes } = expect(200, await send(base + path, json, maxJsonBytes, signal));
+		return parse(expect(200, await send(base + path, json, maxJsonBytes, signal)));
+	}
+	function parse({ bytes }: Reply) {
 		try {
 			return JSON.parse(bytes.toString());
 		} catch {
@@ -98,7 +101,7 @@ export function github(
 	}
 
 	async function tree(sha: string, recursive: boolean, signal?: AbortSignal): Promise<Tree> {
-		if (!/^([0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) throw new RemoteIssue("GitHub 响应格式不正确");
+		if (!gitObject.test(sha)) throw new RemoteIssue("GitHub 响应格式不正确");
 		const found = await read(`/git/trees/${sha}${recursive ? "?recursive=1" : ""}`, signal);
 		if (!Array.isArray(found?.tree) || typeof found.truncated !== "boolean") throw new RemoteIssue("GitHub 响应格式不正确");
 		if (found.truncated && !recursive) throw new RemoteIssue("GitHub 文件列表不完整");
@@ -106,7 +109,7 @@ export function github(
 	}
 
 	/** 完整文件树被截断时，逐级读取密文目录。 */
-	async function walk(root: string, signal?: AbortSignal): Promise<string[]> {
+	async function walk(root: string, files: Map<string, string>, signal?: AbortSignal) {
 		let folders = [{ path: "", sha: root }];
 		for (const name of [new RegExp(`^${service}$`), /^v1$/, /^[0-9a-f]{2}$/]) {
 			const next: typeof folders = [];
@@ -115,13 +118,14 @@ export function github(
 					if (entry.type === "tree" && name.test(entry.path)) next.push({ path: `${folder.path}${entry.path}/`, sha: entry.sha });
 			folders = next;
 		}
-		const found: string[] = [];
-		for (const folder of folders) found.push(...ids(service, (await tree(folder.sha, false, signal)).tree, folder.path));
-		return found;
+		for (const folder of folders) collect(files, service, (await tree(folder.sha, false, signal)).tree, folder.path);
 	}
 
-	async function get(id: string, signal?: AbortSignal): Promise<Uint8Array> {
-		const { bytes } = expect(200, await send(base + contents(service, id), raw, maxBlobBytes, signal));
+	// Contents 可能把没有空字节的短密文当成文本转码。按 Git 对象读取原始字节，再独立校验密文摘要。
+	let blobs = new Map<string, string>();
+	async function blob(id: string, sha: unknown, signal?: AbortSignal) {
+		if (typeof sha !== "string" || !gitObject.test(sha)) throw new RemoteIssue("GitHub 文件对象编号不正确");
+		const { bytes } = expect(200, await send(`${base}/git/blobs/${sha}`, raw, maxBlobBytes, signal));
 		if (hash(bytes) !== id) throw new InvalidBlob("GitHub 密文与 id 不符");
 		return bytes;
 	}
@@ -132,9 +136,16 @@ export function github(
 			const head = await read(`/branches/${encodeURIComponent(branch)}`, signal);
 			const root = String(head?.commit?.commit?.tree?.sha);
 			const all = await tree(root, true, signal);
-			return all.truncated ? walk(root, signal) : ids(service, all.tree);
+			const files = new Map<string, string>();
+			if (all.truncated) await walk(root, files, signal);
+			else collect(files, service, all.tree);
+			blobs = files;
+			return [...files.keys()];
 		},
-		get,
+		async get(id, signal) {
+			const sha = blobs.get(id) ?? (await read(contents(service, id), signal))?.sha;
+			return blob(id, sha, signal);
+		},
 		async put(id, bytes, signal) {
 			const path = contents(service, id);
 			if (bytes.byteLength > maxBlobBytes) throw new RemoteIssue("密文超过大小上限");
@@ -145,9 +156,10 @@ export function github(
 			// 请求不带 sha，GitHub 不会覆盖已有文件，而是返回 422。
 			const reply = await send(base + path, json, maxJsonBytes, signal, body);
 			if (reply.status === 422) {
-				const old = await send(base + path, raw, maxBlobBytes, signal);
+				// 对照写入分支上的当前对象，不能仅依赖上一次列出的清单。
+				const old = await send(base + path, json, maxJsonBytes, signal);
 				if (old.status === 200) {
-					if (hash(old.bytes) !== id) throw new RemoteIssue("GitHub 密文与 id 不符");
+					await blob(id, parse(old)?.sha, signal);
 					return;
 				}
 			}
@@ -161,12 +173,12 @@ function contents(service: string, id: string): string {
 	return `/contents/${service}/v1/${id.slice(0, 2)}/${id}.bin`;
 }
 
-function ids(service: string, entries: Tree["tree"], folder = ""): string[] {
-	return entries.flatMap((entry) => {
+function collect(files: Map<string, string>, service: string, entries: Tree["tree"], folder = "") {
+	for (const entry of entries) {
 		const path = folder + entry.path;
 		const id = entry.type === "blob" && path.startsWith(`${service}/`) && filePath.exec(path.slice(service.length + 1))?.[2];
-		return id ? [id] : [];
-	});
+		if (id) files.set(id, entry.sha);
+	}
 }
 
 function hash(bytes: Uint8Array): string {

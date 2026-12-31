@@ -1,0 +1,39 @@
+name: 发布到 npm
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "^26.15.1"
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: 按标签选择插件并核对版本号
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          [[ "$TAG" =~ ^(chronicle|courier)-v([0-9]+\.[0-9]+\.[0-9]+)$ ]] || exit 1
+          plugin="${BASH_REMATCH[1]}"
+          version="${BASH_REMATCH[2]}"
+          test "$(node -p "require('./packages/$plugin/plugin.json').version")" = "$version"
+          echo "ARCHIVE=./dist/pi-roam-$plugin-$version.tgz" >> "$GITHUB_ENV"
+      - run: npm install -g npm@11.21.3
+      - run: npm ci --ignore-scripts
+      - run: npm run packages
+      - run: npm test
+      - run: npm publish "$ARCHIVE" --access public --provenance --ignore-scripts

@@ -2,6 +2,12 @@
 
 两个插件分别运行自己的 `setup.mjs`。以下示例中的 `DATA` 是该实例**已有的 Pi Roam 数据目录**，不是源码目录、项目目录或插件目录。请把示例参数替换为实际值。用运行 Pi Roam 的同一系统账户执行命令。初始化和更改设备信任后重启对应实例。
 
+## 获取配置脚本
+
+`setup.mjs` 和本文都在各自的 npm 包中。找不到已安装的插件目录时，可在空目录运行 `npm pack pi-roam-chronicle` 或 `npm pack pi-roam-courier`，解压生成的 `.tgz`，进入 `package/`。已通过 npm 安装插件时，只需使用与安装版本一致的配置脚本，不要再次安装。可在包名后加 `@版本号` 指定版本。
+
+如果 Pi Roam 提示找不到 npm 或在 Windows 上创建符号链接失败，可手动安装。把解压后的 `package/` 目录放到 `~/.config/pi/plugins/` 下，改名为对应的包名。例如，编年史的清单应位于 `~/.config/pi/plugins/pi-roam-chronicle/plugin.json`。该目录会被同一用户的多个实例加载。手动更新前，将旧版移到插件目录之外。配置完成后重启实例。
+
 ## 两台设备配对
 
 1. 为这个插件准备一个专用的 GitHub 私有仓库，如 `owner/example`。创建时添加 README，确保已有默认分支。使用普通私库，不使用 fork 或组织内部可见仓库。默认分支需要允许直接写入。

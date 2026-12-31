@@ -16,7 +16,9 @@ for (const service of ["chronicle", "courier"]) {
 		const content = await readFile(join(src, file), "utf8");
 		await writeFile(
 			join(out, file),
-			content.replaceAll("../core/", "./core/").replaceAll("../../docs/configuration.md", "./configuration.md"),
+			content
+				.replaceAll("../core/", "./core/")
+				.replaceAll("../../docs/configuration.md", "https://github.com/PosvdM/pi-roam-homes/blob/main/docs/configuration.md"),
 		);
 	}
 	await copyFile(join(root, "docs", "configuration.md"), join(out, "configuration.md"));
@@ -44,6 +46,9 @@ for (const service of ["chronicle", "courier"]) {
 		version,
 		description,
 		keywords: ["pi-roam-plugin", "pi-roam", service],
+		repository: { type: "git", url: "git+https://github.com/PosvdM/pi-roam-homes.git", directory: `packages/${service}` },
+		homepage: `https://github.com/PosvdM/pi-roam-homes/tree/main/packages/${service}#readme`,
+		bugs: { url: "https://github.com/PosvdM/pi-roam-homes/issues" },
 		license: "AGPL-3.0-or-later",
 		type: "module",
 		exports: { "./contract": "./contract.ts" },

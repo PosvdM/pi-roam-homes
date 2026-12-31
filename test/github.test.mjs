@@ -94,7 +94,7 @@ test("文件树被截断时逐级读取", async () => {
 
 test("下载时检查大小和内容", async () => {
 	const key = `GET /contents/${file(id)}`;
-	const get = (body) => fake({ [key]: () => new Response(body) }).remote.get(id);
+	const get = (body) => fake({ [key]: { sha: sha("c") }, [`GET /git/blobs/${sha("c")}`]: () => new Response(body) }).remote.get(id);
 	assert.deepEqual(Buffer.from(await get(bytes)), bytes);
 	await assert.rejects(get("已损坏"), /与 id 不符/);
 	await assert.rejects(get(Buffer.alloc(maxBlobBytes + 1)), /大小上限/);
@@ -110,7 +110,11 @@ test("上传密文，重复上传时核对已有内容", async () => {
 	assert.equal("sha" in body, false);
 
 	const again = (old) =>
-		fake({ [`PUT ${path}`]: () => new Response(null, { status: 422 }), [`GET ${path}`]: old }).remote.put(id, bytes);
+		fake({
+			[`PUT ${path}`]: () => new Response(null, { status: 422 }),
+			[`GET ${path}`]: old ? { sha: sha("c") } : undefined,
+			[`GET /git/blobs/${sha("c")}`]: old,
+		}).remote.put(id, bytes);
 	await again(() => new Response(bytes));
 	await assert.rejects(
 		again(() => new Response("其他内容")),
@@ -174,4 +178,24 @@ test("请求超时", async (t) => {
 	const work = github("me/store", () => new Promise(() => {})).get(id, new AbortController().signal);
 	control.abort();
 	await assert.rejects(work, /超时/);
+});
+
+test("短密文从 Git Blob 读取，重复上传也不依赖文件接口的文本转换", async () => {
+	const binary = Buffer.from(Array.from({ length: 288 }, (_, i) => (i % 255) + 1));
+	const block = hash(binary);
+	const path = `/contents/${file(block)}`;
+	const blob = sha("d");
+	const { remote, calls } = fake({
+		"GET /branches/sync%2Fmain": { commit: { commit: { tree: { sha: sha("a") } } } },
+		[`GET /git/trees/${sha("a")}?recursive=1`]: { truncated: false, tree: [{ type: "blob", path: file(block), sha: blob }] },
+		[`GET ${path}`]: { sha: blob, size: binary.length, content: Buffer.from(binary.toString()).toString("base64") },
+		[`GET /git/blobs/${blob}`]: () => new Response(binary),
+		[`PUT ${path}`]: () => new Response(null, { status: 422 }),
+	});
+	assert.deepEqual(await remote.list(), [block]);
+	assert.deepEqual(await remote.get(block), binary);
+	assert.equal(calls.at(-1).key, `GET /git/blobs/${blob}`);
+	assert.ok(!calls.some(({ key }) => key === `GET ${path}`));
+	await remote.put(block, binary);
+	assert.equal(calls.at(-1).key, `GET /git/blobs/${blob}`);
 });

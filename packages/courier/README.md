@@ -4,7 +4,13 @@
 
 ## 安装与启用
 
-需要 Pi Roam 1.12.0 和 Node.js 26.15.1 或更高版本。在解压后的插件目录运行 `pi-roam plugin install .`，然后按[配置与恢复](../../docs/configuration.md)初始化设备并配对。未初始化时不联网。
+需要 Pi Roam 1.12.0 或兼容的 1.x 版本，以及 Node.js 26.15.1 或更高版本。
+
+```sh
+pi-roam plugin install npm:pi-roam-courier
+```
+
+按[配置与恢复](../../docs/configuration.md)取得插件自带的 `setup.mjs`，初始化设备并配对。未初始化时不联网。
 
 在全局设置里找到 Courier。每台设备只绑定一个会话。绑定后，这个会话的主代理能读写本机全部信件并处理交接。更换绑定也会开放旧信件。清空绑定可以停用代理收发，不会清空信箱或取消待同步的信件。
 
