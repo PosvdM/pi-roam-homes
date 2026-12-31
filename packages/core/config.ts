@@ -1,12 +1,13 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
+import { credentials, type Gh, locateGh } from "./auth.ts";
 import { Codec, checkDevice, digest, type Identity, identity, type Service } from "./device.ts";
 import { folderRemote } from "./folder.ts";
 import { github } from "./github.ts";
 import type { Remote } from "./remote.ts";
 
-export type Config = Identity & { target: { repo: string } | { folder: string } };
+export type Config = Identity & { target: { repo: string; auth?: Gh } | { folder: string } };
 export function directory(service: Service, dataDir: string, home = homedir()) {
 	return join(home, ".pi-homes", service, digest(realpathSync.native(dataDir)).slice(0, 24));
 }
@@ -41,21 +42,22 @@ export function pair(service: Service, dir: string, peer: string, key?: string) 
 	new Codec(service, config);
 	write(dir, config, true);
 }
+export async function setAuth(service: Service, dir: string, mode: "gh" | "token") {
+	const config = load(service, dir)?.config;
+	if (!config) throw new Error("请先初始化");
+	if (!("repo" in config.target)) throw new Error("本地文件夹模式不需要 GitHub 认证");
+	if (mode === "gh") {
+		const auth = locateGh();
+		await credentials(dir, auth)();
+		config.target.auth = auth;
+	} else delete config.target.auth;
+	write(dir, config, true);
+}
 function setup(service: Service, dir: string, config: Config) {
 	const codec = new Codec(service, config);
 	const target = config.target;
 	let remote: Remote;
-	if ("repo" in target)
-		remote = github(
-			target.repo,
-			async () => {
-				const token = readFileSync(join(dir, "github.token"), "utf8").trim();
-				if (!token) throw new Error("未配置 GitHub 令牌");
-				return token;
-			},
-			fetch,
-			service,
-		);
+	if ("repo" in target) remote = github(target.repo, credentials(dir, target.auth), fetch, service);
 	else {
 		if (!isAbsolute(target.folder)) throw new Error("请指定绝对路径");
 		remote = folderRemote(join(target.folder, service));
