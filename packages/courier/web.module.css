@@ -1,0 +1,101 @@
+.letters {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+}
+
+.letter {
+	min-inline-size: 0;
+	border-block-end: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
+}
+
+.trigger {
+	display: flex;
+	align-items: center;
+	gap: var(--semantic-dimension-space-gap-small);
+	box-sizing: border-box;
+	inline-size: 100%;
+	min-block-size: var(--semantic-dimension-size-x-large);
+	padding: var(--semantic-dimension-space-padding-small);
+	border: 0;
+	background: none;
+	color: var(--semantic-color-text-primary);
+	text-align: start;
+	cursor: pointer;
+}
+
+.trigger:focus-visible {
+	outline: var(--semantic-dimension-border-width-focus-halo) solid var(--semantic-color-focus-halo);
+	outline-offset: calc(-1 * var(--semantic-dimension-border-width-focus-halo));
+}
+
+.summary {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+	min-inline-size: 0;
+}
+
+.meta {
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-secondary);
+	overflow-wrap: anywhere;
+}
+
+.preview {
+	overflow: hidden;
+	font: var(--semantic-typography-ui-primary);
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.chevron {
+	flex: none;
+}
+
+/* 展开后下方显示全文，隐藏摘要，箭头朝上。 */
+.trigger[data-panel-open] .preview {
+	display: none;
+}
+
+.trigger[data-panel-open] .chevron {
+	rotate: 180deg;
+}
+
+.detail:not([hidden]) {
+	display: flex;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-small);
+	padding-block-end: var(--semantic-dimension-space-padding-small);
+	padding-inline: var(--semantic-dimension-space-padding-small);
+}
+
+.step {
+	padding-inline-start: var(--semantic-dimension-space-padding-small);
+	border-inline-start: var(--semantic-dimension-border-width-default) solid var(--semantic-color-border-secondary);
+}
+
+.text,
+.checklist {
+	margin: 0;
+	font: var(--semantic-typography-ui-primary);
+	overflow-wrap: anywhere;
+	white-space: pre-wrap;
+	-webkit-user-select: text;
+	user-select: text;
+}
+
+.checklist > div {
+	display: flex;
+	gap: var(--semantic-dimension-space-gap-small);
+}
+
+.checklist dt {
+	flex: none;
+	color: var(--semantic-color-text-secondary);
+}
+
+.checklist dd {
+	min-inline-size: 0;
+	margin: 0;
+}
