@@ -264,6 +264,40 @@ test("全局归档：默认关闭、跨工作区历史补录、排除与恢复�
 	await assert.rejects(() => a.call("manage", "inherit", { session: fresh.session }));
 });
 
+test("父项目或根工作区有未兑换的邀请时，继承权限的会话不归档也不能检索，私有会话不受影响", async (t) => {
+	const { a } = await two(t, "chronicle", Archive);
+	const store = await thingsStore(a.server.host, ctx);
+	const by = { kind: "person", person: (await owner(a.server, ctx)).person };
+	const invite = (workspace) => store.createInvite({ workspace, role: "viewer", by }, ctx);
+	const project = await makeProject(a, "invited-project");
+	const inherited = await workspaceSession(a, project, ["项目继承回复", "项目后续回复"]);
+	const sealed = await workspaceSession(a, project, ["项目私有回复", "私有后续回复"], { shared: false });
+	const outside = await sessionWorker(a, ["项目外回复", "项目外后续回复"]);
+	await inherited.ask("项目继承的灯塔");
+	await sealed.ask("项目私有的灯塔");
+	await outside.ask("项目外的灯塔");
+	await invite(project);
+
+	const texts = async () => (await find(a, "灯塔")).map(({ text }) => text).toSorted();
+	await a.call("manage", "defaults", { archive: true, read: true });
+	const { progress } = await waitSweep(a);
+	assert.deepEqual(progress, { total: 2, done: 2, failed: 0, running: false });
+	assert.deepEqual(await texts(), ["项目外的灯塔", "项目私有的灯塔"].toSorted());
+
+	const reader = await a.harness();
+	assert.equal((await agentSearch(reader, "灯塔")).isError, false);
+	await invite(store.pi);
+	assert.match((await agentSearch(reader, "灯塔", "邀请后的提问")).text, /没有检索档案|forbidden/);
+	await inherited.ask("项目后续的灯塔");
+	await outside.ask("项目外后续的灯塔");
+	await sealed.ask("私有后续的灯塔");
+	await eventually(
+		() => texts(),
+		(found) => found.includes("私有后续的灯塔"),
+	);
+	assert.deepEqual(await texts(), ["项目外的灯塔", "项目私有的灯塔", "私有后续的灯塔"].toSorted());
+});
+
 test("全局检索独立开关、显式拒绝与恢复继承、邀请及非单人实例 Guest 拒绝", async (t) => {
 	const { a } = await two(t, "chronicle", Archive);
 	const store = await thingsStore(a.server.host, ctx);

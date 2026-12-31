@@ -45,7 +45,8 @@ export interface Store {
 	start(signal?: AbortSignal): Promise<void>;
 	status(): Omit<Overview, "filtered" | "grants" | "defaults" | "progress">;
 	atomic(fn: () => void): void;
-	page(page: Page, save: () => void): void;
+	/** Homes 模式向 `save` 传入这一页的编号，用于跟踪服务端是否接受。 */
+	page(page: Page, save: (id?: string) => void): void;
 	forget(session: string, clear: () => void): void;
 	sync(): Promise<void>;
 	close(): Promise<void>;
@@ -100,19 +101,34 @@ export function journalStore(journal: Journal): Store {
 type Views = {
 	/** 校验一条归档并返回更新检索索引的函数，格式不符时抛出错误。 */
 	receive(device: string, data: unknown): () => void;
-	/** 从检索索引中撤回没有归档成功的消息。 */
-	withdraw(device: string, page: Page): void;
+	/** 服务端已保存本机提交的页面。 */
+	accepted(id: string): void;
+	/** 服务端拒绝或未能写入本机的页面，须从检索索引中撤回。 */
+	refused(id: string, page: Page): void;
+	/** 回放结束。`queued` 是仍在等待发送的页面，其余未获接受的页面都已被拒绝。 */
+	replayed(queued: ReadonlySet<string>): void;
 };
 /** Homes 模式。格式不符的归档由 Hub 跳过并报告。 */
-export function hubStore(hub: Hub<"chronicle">, { receive, withdraw }: Views): Store {
+export function hubStore(hub: Hub<"chronicle">, views: Views): Store {
 	// 409 也可能是编号冲突，因此只撤回这一页。收到禁录标记时才移除整个会话。
-	hub.onRejected = ({ device, data }: StoredUpdate<"chronicle">) => {
-		if (data.kind === "page") withdraw(device, data);
+	hub.onRejected = ({ id, data }: StoredUpdate<"chronicle">) => {
+		if (data.kind === "page") views.refused(id, data);
 	};
 	return {
 		db: hub.db,
 		device: hub.device,
-		start: (signal) => hub.start(({ device, data }) => receive(device, data)(), signal),
+		async start(signal) {
+			const queued = new Set<string>();
+			let replaying = true;
+			await hub.start(({ id, device, data, seq }) => {
+				views.receive(device, data)();
+				if (device !== hub.device) return;
+				if (seq > 0) views.accepted(id);
+				else if (replaying) queued.add(id);
+			}, signal);
+			replaying = false;
+			views.replayed(queued);
+		},
 		status() {
 			const homes = { transport: "homes" as const, devices: hub.devices() };
 			return { ...hub.status(), ...homes };
@@ -121,7 +137,8 @@ export function hubStore(hub: Hub<"chronicle">, { receive, withdraw }: Views): S
 		sync: () => hub.sync(),
 		close: () => hub.close(),
 		page(page, save) {
-			hub.publish({ key: randomUUID(), data: page }, save);
+			const key = randomUUID();
+			hub.publish({ key, data: page }, () => save(`${hub.device}/${key}`));
 		},
 		forget(session, clear) {
 			hub.publish({ key: `forget-${session}`, data: { kind: "forget", session } }, clear);

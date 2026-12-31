@@ -7,7 +7,9 @@ import { SessionControl } from "@earendil-works/pi-roam/v1/sessions";
 import { Archive } from "../packages/chronicle/contract.ts";
 import { SearchIndex } from "../packages/chronicle/index.ts";
 import { Library } from "../packages/chronicle/library.ts";
+import { Sweep } from "../packages/chronicle/sweep.ts";
 import { configureHub, openHub } from "../packages/core/hub.ts";
+import { renderBackup } from "../services/homes/backup.mjs";
 import { readSnapshot, registerDevice, startHomes } from "../services/homes/server.mjs";
 import { ctx, eventually, sessionWorker, two } from "./roam.mjs";
 
@@ -199,26 +201,148 @@ test("永久禁录清除待发送的正文，重启、重新授权和重建设�
 	assert.equal(service.pages().length, 1);
 });
 
-test("服务端拒绝的页面从检索中撤回，不阻塞后续消息，重新扫描可以再次提交", async (t) => {
+/** 公元 10000 年无法写入备份路径，服务端返回 400。 */
+const broken = { at: 253402300800000 };
+/** 等到队列清空。被拒绝的内容不再等待发送。 */
+const settled = (item) => eventually(() => item.library.status().status !== "syncing" && item.library.status().pending === 0);
+/** 模拟工作进程按游标重新上报全部消息。`all` 是会话中的消息。 */
+function sessionsOf(item, all) {
+	const calls = [];
+	return {
+		calls,
+		list: async () => Object.keys(all),
+		personal: async () => true,
+		running: async () => new Set(),
+		collect: async (s) => {
+			calls.push(s);
+			const { library } = item;
+			const after = library.cursor(s, conversation, true);
+			if (after === null) return false;
+			const messages = all[s].filter(({ entry }) => entry > after);
+			if (messages.length) library.append(s, { conversation, after, through: messages.at(-1).entry, messages }, me);
+			return true;
+		},
+	};
+}
+
+test("服务端拒绝的页面从检索中撤回，不阻塞后续消息，重新扫描后恢复且不重复", async (t) => {
+	const service = await homes(t);
+	const desk = await service.open("desk");
+	const manual = id(2);
+	const excluded = id(3);
+	const forgotten = id(4);
+	const fresh = id(5);
+	const { library } = desk;
+	library.setDefaults({ archive: true, read: false });
+	library.grant({ session: manual, archive: "all", read: false });
+	library.grant({ session: fresh, archive: "new", read: false }, 1);
+	const submit = (s, options) => {
+		const start = library.cursor(s, conversation, true) + 1;
+		library.append(s, page(start, options), me);
+		library.append(s, page(start + 1, { text: `${demo} ${s}` }), me);
+	};
+	for (const s of [session, manual, excluded, forgotten, fresh]) submit(s, broken);
+	await settled(desk);
+	assert.match(library.status().problem, /拒绝/);
+	const kept = library.search({ query: "灯塔", limit: 30 }).messages;
+	assert.equal(kept.length, 5);
+	assert.equal(service.pages().length, 5);
+
+	// 两个手动授权的会话和三个全局授权的会话各有一页未送达，计为可以重试。
+	assert.deepEqual(library.status().progress, { total: 5, done: 0, failed: 5, running: false });
+	library.grant({ session: excluded, archive: "off", read: false });
+	library.forget(forgotten);
+	assert.equal(library.status().progress.failed, 3);
+	// 清除拒绝提示不影响重试。
+	await library.sync();
+	await desk.restart();
+	assert.equal(desk.library.status().progress.failed, 3);
+
+	const good = (s) => [message(1), message(2, { text: `${demo} ${s}` }), message(3, { text: `${demo} ${s}` })];
+	const all = Object.fromEntries([session, manual, excluded, forgotten, fresh].map((s) => [s, good(s)]));
+	const sessions = sessionsOf(desk, all);
+	const rescan = async () => {
+		sessions.calls.length = 0;
+		const sweep = new Sweep(desk.library, sessions, ctx);
+		desk.library.rescan();
+		sweep.restart();
+		await sweep.settled();
+		await settled(desk);
+		return sessions.calls.toSorted();
+	};
+	assert.deepEqual(await rescan(), [session, manual, fresh]);
+	assert.deepEqual(desk.library.status().progress, { total: 3, done: 3, failed: 0, running: false });
+	const stored = (s) =>
+		service
+			.pages()
+			.filter(({ data }) => data.session === s)
+			.flatMap(({ data }) => data.messages.map((m) => m.entry))
+			.sort((a, b) => a - b);
+	assert.deepEqual(stored(session), [1, 2, 3]);
+	assert.deepEqual(stored(manual), [1, 2, 3]);
+	// 仅新消息模式从编号 1 之后开始，重新扫描不能带入更早的消息。
+	assert.deepEqual(stored(fresh), [2, 3]);
+	assert.deepEqual(stored(excluded), [2]);
+	assert.deepEqual(stored(forgotten), []);
+	assert.equal(desk.library.cursor(forgotten, conversation, true), null);
+
+	// 已恢复的手动授权会话不再扫描，重复扫描不再提交。
+	const before = service.pages().length;
+	assert.deepEqual(await rescan(), [session]);
+	assert.equal(service.pages().length, before);
+});
+
+test("重新扫描后仍被拒绝、中途失败或进程退出时，保留重试机会", async (t) => {
 	const service = await homes(t);
 	const desk = await service.open("desk");
 	desk.library.grant({ session, archive: "all", read: false });
-	// 公元 10000 年无法写入备份路径，服务端返回 400。
-	desk.library.append(session, page(1, { at: 253402300800000 }));
-	desk.library.append(session, page(2));
-	await eventually(async () => {
-		await desk.library.sync();
-		return desk.library.status().pending === 0;
-	});
-	assert.match(desk.library.status().problem, /拒绝/);
-	assert.deepEqual(entries(desk.library), [2]);
+	desk.library.append(session, page(1, broken));
+	await settled(desk);
+	const all = { [session]: [message(1, broken)] };
+	const sessions = sessionsOf(desk, all);
+	const run = async (library) => {
+		const sweep = new Sweep(library, sessions, ctx);
+		sweep.restart();
+		await sweep.settled();
+		await settled(desk);
+	};
+	desk.library.rescan();
+	await run(desk.library);
+	assert.equal(desk.library.status().progress.failed, 1);
+
+	// 工作进程启动失败，重启后不必再次点击即可继续。
+	desk.library.rescan();
+	const { collect } = sessions;
+	sessions.collect = async () => {
+		throw new Error("启动失败");
+	};
+	await run(desk.library);
+	assert.equal(desk.library.status().progress.failed, 1);
+	sessions.collect = collect;
+	all[session] = [message(1)];
 	await desk.restart();
-	assert.deepEqual(entries(desk.library), [2]);
-	desk.library.grant({ session, archive: "off", read: false });
-	desk.library.grant({ session, archive: "all", read: false });
-	desk.library.append(session, { conversation, after: 0, through: 2, messages: [message(1), message(2)] });
-	await eventually(() => service.pages().length === 2);
-	assert.deepEqual(entries(desk.library), [1, 2]);
+	await run(desk.library);
+	assert.deepEqual(entries(desk.library), [1]);
+	assert.equal(desk.library.retrying().size, 0);
+	assert.equal(service.pages().length, 1);
+
+	// 页面被拒绝后，进程在记录状态前退出。
+	desk.library.append(session, page(2, broken));
+	await settled(desk);
+	desk.hub.db.exec("UPDATE submitted SET state='sent'");
+	await desk.restart();
+	assert.equal(desk.library.status().progress.failed, 1);
+
+	// 改为仅新消息后，被拒绝的旧消息不再提交。
+	all[session] = [message(1), message(2), message(3)];
+	desk.library.grant({ session, archive: "new", read: false }, 2);
+	desk.library.rescan();
+	await run(desk.library);
+	assert.deepEqual(entries(desk.library), [1, 3]);
+	assert.deepEqual(
+		service.pages().flatMap(({ data }) => data.messages.map((m) => m.entry)),
+		[1, 3],
+	);
 });
 
 test("本机事务失败时，消息、游标、授权和禁录都不生效，可以重试", async (t) => {
@@ -278,6 +402,29 @@ test("标题不取自插件、其他代理、其他人或含凭据的输入", as
 	library.append(id(2), page(1, { author: "guest", openings: [{ text: "访客的消息", author: "guest" }] }), undefined, "访客的消息");
 	const last = hub.db.prepare("SELECT data FROM hub_updates ORDER BY rowid DESC LIMIT 1").get();
 	assert.equal(JSON.parse(last.data).title, "访客的消息");
+});
+
+test("仅新消息模式不提交标题，服务端和 Markdown 备份都不含授权前的内容", async (t) => {
+	const service = await homes(t);
+	const desk = await service.open("desk");
+	const old = "授权前的首条输入：虚构的体检结果";
+	const openings = [{ text: old, author: me }];
+	desk.library.grant({ session, archive: "new", read: false }, 100);
+	assert.equal(desk.library.append(session, page(101, { openings }), undefined, old), 101);
+	assert.equal(desk.library.append(session, page(102, { openings }), undefined, "改过的名称"), 102);
+	await synced(desk);
+	const snapshot = readSnapshot(service.data);
+	const backup = () => JSON.stringify([...renderBackup(readSnapshot(service.data))]);
+	assert.equal(snapshot.chronicle.length, 2);
+	assert.ok(snapshot.chronicle.every(({ data }) => !("title" in data)));
+	assert.match(backup(), /虚构港口的灯塔/);
+	assert.doesNotMatch(backup() + JSON.stringify(snapshot), /授权前|体检|改过的名称/);
+
+	// 所有者改为归档全部历史后，可以提交标题。
+	desk.library.grant({ session, archive: "all", read: false });
+	desk.library.append(session, { ...page(1, { openings }), through: 103, messages: [message(103)] }, undefined, old);
+	await synced(desk);
+	assert.equal(service.pages().at(-1).data.title, old);
 });
 
 test("索引经过多次独立事务后，更新、撤回和禁录都不受内部编号超过 2^53 的影响", () => {

@@ -28,14 +28,26 @@ export class Library {
 		} else {
 			this.#store = hubStore(source, {
 				receive: (device, data) => this.#consume(device, data),
-				withdraw: (device, page) => this.#index.drop(rowsOf(device, page)),
+				accepted: (id) => this.#store.db.prepare("DELETE FROM submitted WHERE id=?").run(id),
+				refused: (id, page) => {
+					this.#index.drop(rowsOf(source.device, page));
+					this.#store.db.prepare("UPDATE submitted SET state='refused' WHERE id=? AND state='sent'").run(id);
+				},
+				replayed: (queued) => {
+					// 进程可能在页面被拒绝后、更新状态前退出。
+					const db = this.#store.db;
+					const refuse = db.prepare("UPDATE submitted SET state='refused' WHERE id=?");
+					for (const { id } of db.prepare("SELECT id FROM submitted WHERE state='sent'").all())
+						if (!queued.has(String(id))) refuse.run(id);
+				},
 			});
 		}
 		this.#store.db.exec(`CREATE TABLE IF NOT EXISTS grants(session TEXT PRIMARY KEY,archive TEXT NOT NULL,read INTEGER NOT NULL,since INTEGER NOT NULL) STRICT;
    CREATE TABLE IF NOT EXISTS filtered (session TEXT,conversation TEXT,entry INTEGER,PRIMARY KEY(session,conversation,entry)) STRICT;
  CREATE TABLE IF NOT EXISTS cursors(session TEXT,conversation TEXT,through INTEGER NOT NULL,PRIMARY KEY(session,conversation)) STRICT;
  CREATE TABLE IF NOT EXISTS defaults(slot INTEGER PRIMARY KEY CHECK(slot=1),archive INTEGER NOT NULL,read INTEGER NOT NULL) STRICT;
- CREATE TABLE IF NOT EXISTS scanned(session TEXT PRIMARY KEY) STRICT;`);
+ CREATE TABLE IF NOT EXISTS scanned(session TEXT PRIMARY KEY) STRICT;
+ CREATE TABLE IF NOT EXISTS submitted(id TEXT PRIMARY KEY,session TEXT NOT NULL,conversation TEXT NOT NULL,after INTEGER NOT NULL,state TEXT NOT NULL CHECK(state IN ('sent','refused','retrying'))) STRICT;`);
 	}
 	/** 是否使用 Homes 服务。 */
 	get homes() {
@@ -72,8 +84,36 @@ export class Library {
 			// 用原设备名重新配置后，收到服务端的禁录标记时可能已有新的授权。
 			grants: rows.filter((row) => !this.#removedHere(row.session)).map((row) => ({ ...row, read: !!row.read })),
 			defaults: this.defaults,
-			progress: { ...this.progress },
+			progress: this.#progress(),
 		};
+	}
+	/** 有页面被服务端拒绝的会话计为失败，可以重试。 */
+	#progress(): Progress {
+		const progress = { ...this.progress };
+		if (progress.running) return progress;
+		for (const session of this.#sessions("refused")) {
+			const covered = this.covers(session, "archive");
+			if (!covered && !this.#granted(session)) continue;
+			if (covered && progress.done > 0 && this.scanned(session)) progress.done--;
+			else progress.total++;
+			progress.failed++;
+		}
+		return progress;
+	}
+	#sessions(state: "refused" | "retrying") {
+		const rows = this.#store.db.prepare("SELECT DISTINCT session FROM submitted WHERE state=?").all(state);
+		return rows.map(({ session }) => String(session));
+	}
+	/** 会话有手动授权，且正在归档。 */
+	#granted(session: string) {
+		return (
+			!this.#removedHere(session) &&
+			!!this.#store.db.prepare("SELECT 1 FROM grants WHERE session=? AND archive<>'off'").get(session)
+		);
+	}
+	/** 等待重新提交被拒内容的手动授权会话。全局授权的会话由补录统一检查。 */
+	retrying(): ReadonlySet<string> {
+		return new Set(this.#sessions("retrying").filter((session) => this.#granted(session)));
 	}
 	get defaults(): Defaults {
 		const row = this.#store.db.prepare("SELECT archive,read FROM defaults").get();
@@ -110,21 +150,42 @@ export class Library {
 				db.prepare("DELETE FROM grants WHERE session=?").run(session);
 				db.prepare("DELETE FROM scanned WHERE session=?").run(session);
 				// 没有手动授权的会话，其游标必须代表完整历史。仅新消息模式的游标跳过了旧消息，不能沿用。
-				if (previous.archive !== "all") db.prepare("DELETE FROM cursors WHERE session=?").run(session);
+				if (previous.archive !== "all") this.#restart(session);
 			});
 		}
 		return this.status();
+	}
+	/** 从头扫描会话，因此也不必再单独重试被拒的页面。须在事务中调用。 */
+	#restart(session: string) {
+		const db = this.#store.db;
+		db.prepare("DELETE FROM cursors WHERE session=?").run(session);
+		db.prepare("DELETE FROM submitted WHERE session=? AND state<>'sent'").run(session);
 	}
 	scanned(session: string) {
 		return !!this.#store.db.prepare("SELECT 1 FROM scanned WHERE session=?").get(session);
 	}
 	markScanned(session: string) {
-		this.#store.db.prepare("INSERT OR IGNORE INTO scanned VALUES(?)").run(session);
+		const db = this.#store.db;
+		this.#store.atomic(() => {
+			db.prepare("INSERT OR IGNORE INTO scanned VALUES(?)").run(session);
+			db.prepare("DELETE FROM submitted WHERE session=? AND state='retrying'").run(session);
+		});
 	}
-	/** 上次补录全部完成后再次扫描时，重新检查所有会话，找回编年史停用期间的消息。否则只重试未完成的会话。 */
+	/**
+	 * 上次补录全部完成后再次扫描时，重新检查所有会话，找回编年史停用期间的消息。否则只重试未完成的会话。
+	 * 被服务端拒绝的页面从该页之前重新扫描，已收录的消息不会重复提交。仅新消息模式的起点另存在授权中，不受游标回退影响。
+	 */
 	rescan() {
-		const { running, failed, done, total } = this.progress;
-		if (!running && failed === 0 && done === total) this.#store.db.prepare("DELETE FROM scanned").run();
+		const { running, failed, done, total } = this.#progress();
+		const db = this.#store.db;
+		this.#store.atomic(() => {
+			if (!running && failed === 0 && done === total) db.prepare("DELETE FROM scanned").run();
+			db.prepare("DELETE FROM scanned WHERE session IN (SELECT session FROM submitted WHERE state='refused')").run();
+			db.prepare(`UPDATE cursors SET through=min(through,refused.after) FROM
+ (SELECT session,conversation,min(after) AS after FROM submitted WHERE state='refused' GROUP BY session,conversation) AS refused
+ WHERE cursors.session=refused.session AND cursors.conversation=refused.conversation`).run();
+			db.prepare("UPDATE submitted SET state='retrying' WHERE state='refused'").run();
+		});
 	}
 	changesMode({ session, archive }: Grant) {
 		return this.#store.db.prepare("SELECT archive FROM grants WHERE session=?").get(session)?.archive !== archive;
@@ -137,7 +198,7 @@ export class Library {
 		const since = archive === "new" ? (changed ? boundary : Number(previous.since)) : 0;
 		if (since === undefined) throw invalid("args", "未取得新消息的起始编号");
 		this.#store.atomic(() => {
-			if (changed && archive === "all") db.prepare("DELETE FROM cursors WHERE session=?").run(session);
+			if (changed && archive === "all") this.#restart(session);
 			db.prepare("INSERT OR REPLACE INTO grants VALUES(?,?,?,?)").run(session, archive, Number(read), since);
 		});
 		return this.status();
@@ -152,6 +213,7 @@ export class Library {
 			db.prepare("DELETE FROM filtered WHERE session=?").run(session);
 			db.prepare("DELETE FROM cursors WHERE session=?").run(session);
 			db.prepare("DELETE FROM scanned WHERE session=?").run(session);
+			db.prepare("DELETE FROM submitted WHERE session=?").run(session);
 		};
 		try {
 			this.#store.forget(session, clear);
@@ -175,9 +237,10 @@ export class Library {
 	}
 	/**
 	 * 会话名称可用作标题时返回标题。Roam 默认用第一条输入的开头命名，输入可能来自插件、其他代理或其他人，也可能含有凭据。
-	 * 名称取自这类输入时不提交标题。
+	 * 名称取自这类输入时不提交标题。仅新消息模式不提交标题，因为名称通常来自授权前的消息。
 	 */
-	#title(name: string, { openings = [] }: Batch, owner?: string) {
+	#title(session: string, name: string, { openings = [] }: Batch, owner?: string) {
+		if (this.#store.db.prepare("SELECT 1 FROM grants WHERE session=? AND archive='new'").get(session)) return undefined;
 		const title = oneLine(name).slice(0, maxTitle).toWellFormed();
 		if (!title || sensitive(title)) return undefined;
 		const withheld = openings.some(
@@ -205,7 +268,8 @@ export class Library {
 				!m.text.includes("\0") &&
 				!(this.homes && this.#index.has({ device: this.#store.device, session, conversation, ...m })),
 		);
-		const save = () => {
+		const save = (id?: string) => {
+			if (id) db.prepare("INSERT INTO submitted VALUES(?,?,?,?,'sent')").run(id, session, conversation, after);
 			db.prepare("DELETE FROM filtered WHERE session=? AND conversation=? AND entry>? AND entry<=?").run(
 				session,
 				conversation,
@@ -215,9 +279,9 @@ export class Library {
 			for (const m of blocked) db.prepare("INSERT OR IGNORE INTO filtered VALUES(?,?,?)").run(session, conversation, m.entry);
 			db.prepare("INSERT OR REPLACE INTO cursors VALUES(?,?,?)").run(session, conversation, through);
 		};
-		const title = this.homes ? this.#title(name, batch, own ? undefined : owner) : undefined;
+		const title = this.homes ? this.#title(session, name, batch, own ? undefined : owner) : undefined;
 		if (messages.length) this.#store.page({ kind: "page", session, conversation, ...(title && { title }), messages }, save);
-		else this.#store.atomic(save);
+		else this.#store.atomic(() => save());
 		return through;
 	}
 	#check(agent?: string, personal = false) {

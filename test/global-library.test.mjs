@@ -216,6 +216,46 @@ test("补录有限并发，跳过共享、手动授权和禁录的会话，失�
 	assert.deepEqual(await rescan(), fake.all.slice(3));
 });
 
+test("补录启动的进程一直被使用时，有限等待后结束，不结束进程，也不超出上限，之后可以重试", async (t) => {
+	const { library } = await open(t);
+	const fake = fakes(8);
+	const collect = fake.collect;
+	const released = [];
+	// 前 4 个会话在采集后被用户打开，进程不退出。
+	fake.collect = async (s, release, context) => {
+		released.push([s, release]);
+		await collect(s, false, context);
+		if (release && !fake.busy.has(s)) fake.alive.delete(s);
+		return true;
+	};
+	fake.busy = new Set(fake.all.slice(0, 4));
+	const sweep = new Sweep(library, fake, ctx, 300);
+	t.after(() => sweep.stop());
+	library.setDefaults({ archive: true, read: false });
+	sweep.restart();
+	await sweep.settled();
+	assert.deepEqual(library.status().progress, { total: 8, done: 4, failed: 4, running: false });
+	assert.deepEqual([...fake.alive], fake.all.slice(0, 4));
+
+	// 用户自己打开的会话已有进程，不占用名额。其余会话继续等待重试。
+	fake.alive.add(id(8));
+	fake.calls = [];
+	library.rescan();
+	sweep.restart();
+	await sweep.settled();
+	assert.deepEqual(fake.calls, [id(8)]);
+	assert.deepEqual(released.at(-1), [id(8), false]);
+	assert.deepEqual(library.status().progress, { total: 8, done: 5, failed: 3, running: false });
+	assert.equal(fake.mostAlive, 5);
+
+	fake.alive.delete(id(1));
+	library.rescan();
+	sweep.restart();
+	await sweep.settled();
+	assert.deepEqual(library.status().progress, { total: 8, done: 8, failed: 0, running: false });
+	assert.ok(fake.alive.has(id(2)) && fake.alive.has(id(3)) && fake.alive.has(id(4)));
+});
+
 test("关闭全局归档会中止补录，重新开启后检查全部会话", async (t) => {
 	const { library } = await open(t);
 	const fake = fakes(5);

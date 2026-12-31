@@ -24,6 +24,8 @@ const AT_ONCE = 2;
 // 由补录启动、尚未退出的工作进程上限。
 const MAX_WORKERS = 4;
 const SESSION_MS = 120_000;
+// 采集端最多用约 30 秒确认空闲并退出。超过此时间仍未退出的进程通常正由用户使用。
+const SLOT_MS = 60_000;
 
 /** 补录所需的 Roam 操作，测试时可替换。 */
 export type Sessions = {
@@ -75,19 +77,23 @@ export class Sweep {
 	readonly #context: Context;
 	readonly #woken = new Set<string>();
 	readonly #collecting = new Set<string>();
+	readonly #slotMs: number;
+	/** 开始采集，或最近一次占用名额的采集结束的时间。等待名额的时限由此算起。 */
+	#moved = 0;
 	#cancel = () => {};
 	#task: Promise<void> = Promise.resolve();
-	constructor(library: Library, sessions: Sessions, context: Context) {
+	constructor(library: Library, sessions: Sessions, context: Context, slotMs = SLOT_MS) {
 		this.#library = library;
 		this.#sessions = sessions;
 		this.#context = context;
+		this.#slotMs = slotMs;
 	}
-	/** 中止当前的补录。全局归档开启时重新开始。 */
+	/** 中止当前的补录。全局归档开启，或有被拒内容等待重新提交时重新开始。 */
 	restart() {
 		this.#cancel();
 		const { context, cancel } = withCancel(this.#context);
 		this.#cancel = cancel;
-		const on = this.#library.defaults.archive;
+		const on = this.#library.defaults.archive || this.#library.retrying().size > 0;
 		this.#library.progress = { total: 0, done: 0, failed: 0, running: on };
 		const progress = this.#library.progress;
 		const previous = this.#task;
@@ -117,12 +123,17 @@ export class Sweep {
 	async #run(progress: Library["progress"], context: Context) {
 		const library = this.#library;
 		const queue: string[] = [];
+		const retrying = library.retrying();
+		// 排队期间授权或共享状态可能已变，采集前会再次检查。手动授权的会话由所有者决定，不要求未共享。
+		const eligible = async (session: string) =>
+			retrying.has(session)
+				? library.retrying().has(session)
+				: library.covers(session, "archive") && (await this.#sessions.personal(session, context));
 		for (const session of await this.#sessions.list(context)) {
 			if (stopped(context)) return;
-			if (!library.covers(session, "archive")) continue;
 			try {
-				if (!(await this.#sessions.personal(session, context))) continue;
-				if (library.scanned(session)) progress.done++;
+				if (!(await eligible(session))) continue;
+				if (!retrying.has(session) && library.scanned(session)) progress.done++;
 				else queue.push(session);
 			} catch {
 				if (stopped(context)) return;
@@ -130,15 +141,11 @@ export class Sweep {
 			}
 			progress.total++;
 		}
+		this.#moved = performance.now();
 		const lane = async () => {
 			for (let session = queue.shift(); session !== undefined && !stopped(context); session = queue.shift()) {
 				try {
-					// 排队期间授权或共享状态可能已变。
-					if (
-						library.covers(session, "archive") &&
-						(await this.#sessions.personal(session, context)) &&
-						(await this.#collect(session, context))
-					) {
+					if ((await eligible(session)) && (await this.#collect(session, context))) {
 						if (stopped(context)) return;
 						library.markScanned(session);
 						progress.done++;
@@ -159,6 +166,8 @@ export class Sweep {
 			// 用户正在使用的会话已有工作进程，不受上限约束，也不提前退出。
 			if (running.has(session)) return this.#sessions.collect(session, this.#woken.has(session), context);
 			if (this.#woken.size < MAX_WORKERS) break;
+			// 不结束用户正在使用的进程，也不超出上限启动新进程。其余会话计为失败，留待重试。
+			if (this.#collecting.size === 0 && performance.now() - this.#moved > this.#slotMs) throw new Error("没有空闲的进程名额");
 			await sleep(500, context);
 		}
 		this.#woken.add(session);
@@ -167,6 +176,7 @@ export class Sweep {
 			return await this.#sessions.collect(session, true, context);
 		} finally {
 			this.#collecting.delete(session);
+			this.#moved = performance.now();
 		}
 	}
 }
