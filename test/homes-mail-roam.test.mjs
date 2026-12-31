@@ -41,10 +41,11 @@ test("信使实例：不启动已共享的会话，其他提醒照常；Homes �
 	const post = async (key, data) => {
 		const response = await fetch(`${homes.url}/v1/courier`, {
 			method: "POST",
-			headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+			headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "x-homes-checkpoint": "0" },
 			body: JSON.stringify({ key, data: { at: Date.now(), to: "laptop", kind: "message", ...data } }),
 		});
 		assert.equal(response.status, 200);
+		assert.equal(response.headers.get("x-homes-checkpoint"), "0");
 		return `phone/${key}`;
 	};
 	const status = () => b.call("manage", "status");
