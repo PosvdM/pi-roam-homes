@@ -24,6 +24,10 @@ export const Defaults = obj({ archive: bool(), read: bool() });
 export type Defaults = Static<typeof Defaults>;
 export const Progress = obj({ total: epoch, done: epoch, failed: epoch, running: bool() });
 export type Progress = Static<typeof Progress>;
+export const Transport = oneOf("homes", "github", "folder");
+export type Transport = Static<typeof Transport>;
+export const DevicePresence = obj({ device, online: bool(), lastSeen: epoch });
+export type DevicePresence = Static<typeof DevicePresence>;
 export const Overview = obj({
 	device: str(),
 	status: oneOf("disabled", "ready", "syncing", "error"),
@@ -34,6 +38,8 @@ export const Overview = obj({
 	grants: arr(Grant),
 	defaults: Defaults,
 	progress: Progress,
+	transport: opt(Transport),
+	devices: opt(arr(DevicePresence)),
 });
 export type Grant = Static<typeof Grant>;
 export type Overview = Static<typeof Overview>;

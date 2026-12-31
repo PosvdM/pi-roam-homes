@@ -54,6 +54,10 @@ export type Link = Static<typeof Link>;
 export const Topic = obj({ id, title, session });
 export type Topic = Static<typeof Topic>;
 export const Route = obj({ topics: opt(bool()), session: str({ max: 36 }), notify: bool() });
+export const Transport = oneOf("homes", "github", "folder");
+export type Transport = Static<typeof Transport>;
+export const DevicePresence = obj({ device, online: bool(), lastSeen: at });
+export type DevicePresence = Static<typeof DevicePresence>;
 export const Overview = obj({
 	device: str(),
 	peers: arr(device),
@@ -63,6 +67,8 @@ export const Overview = obj({
 	lastSync: at,
 	problem: str(),
 	route: Route,
+	transport: opt(Transport),
+	devices: opt(arr(DevicePresence)),
 });
 export type Letter = Static<typeof Letter>;
 export type Route = Static<typeof Route>;

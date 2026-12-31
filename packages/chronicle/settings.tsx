@@ -24,7 +24,7 @@ import {
 } from "@earendil-works/pi-roam/v1/web";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { sessionOf } from "../core/session.ts";
-import type { Archive, Defaults, Grant, Overview, Progress, Results } from "./contract.ts";
+import type { Archive, Defaults, DevicePresence, Grant, Overview, Progress, Results, Transport } from "./contract.ts";
 import { chronicle } from "./plugin.ts";
 import styles from "./web.module.css";
 
@@ -42,14 +42,41 @@ export const words = chronicle.messages(
 			syncing: "Syncing",
 			error: "Needs attention",
 			setup: "Follow the README to set up the archive, then restart Pi Roam.",
+			transportLabel: "Sync mode",
+			transportHomes: "Homes service",
+			transportGithub: "GitHub (legacy)",
+			transportFolder: "Local folder (legacy)",
+			homesOnlineNote: "Live connection online",
+			homesOfflineNote: "Offline; using local cache",
+			homesSyncingNote: "Syncing with Homes service",
+			homesErrorNote: "Connection unavailable; using local cache",
+			homesDefaultNote: "Synced via Homes service with local cache",
 			device: "This device",
 			noDevice: "Not set",
 			pending: "Waiting to sync",
+			queue: "Offline queue",
+			queueEmpty: "Empty",
+			queueCount: (count: number) => `${formatNumber(count)}`,
+			queuePendingNote: "Queued locally; sent automatically on reconnect.",
+			queueEmptyNote: "All local changes sent.",
 			filtered: "Possible credentials skipped here",
 			count: (count: number) => formatNumber(count),
 			lastSync: "Last synced",
 			never: "Never",
 			at: (at: number) => formatTime(at, WHEN),
+			lagNone: "Waiting for first sync",
+			lagUnderMinute: "Sync lag < 1 min",
+			lagMinutes: (minutes: number) => `Sync lag ~${formatNumber(minutes)} min`,
+			lagHours: (hours: number) => `Sync lag ~${formatNumber(hours)} hr`,
+			lagDays: (days: number) => `Sync lag ~${formatNumber(days)} d`,
+			devicesHeading: "Devices",
+			devicesSummary: (online: number, total: number) => `${formatNumber(online)} of ${formatNumber(total)} devices online`,
+			noDevices: "No device status yet.",
+			selfTag: "This device",
+			online: "Online",
+			offline: "Offline",
+			lastSeenAt: (at: number) => `Last seen: ${formatTime(at, WHEN)}`,
+			neverSeen: "Never seen",
 			refresh: "Refresh",
 			sync: "Sync now",
 			defaultsHeading: "Global defaults",
@@ -57,13 +84,13 @@ export const words = chronicle.messages(
 				"Applies to a single-user Pi used only by you, including regular main sessions with inherited access across workspaces. Sessions shared with other people, groups, or active invites, as well as archived, deleted, and permanently excluded sessions, are not included. Listed sessions below override these defaults.",
 			globalArchive: "Archive by default",
 			globalArchiveWhat:
-				"Archives existing history and new messages of eligible sessions; off archives nothing by default. Turning on starts their session workers without sending messages.",
+				"Archives existing history and new messages of eligible sessions; independent of default search. Turning on starts their session workers without sending messages.",
 			globalRead: "Search the whole archive by default",
 			globalReadWhat:
-				"Lets eligible sessions' main agents search archived messages of all sessions on all devices. Independent of default archiving.",
+				"Lets eligible sessions' main agents search archived messages of all sessions on all devices; independent of default archiving.",
 			globalArchiveTitle: "Enable default archiving?",
 			globalArchiveConfirm:
-				"Eligible sessions will sync past and future messages. Exclude sensitive sessions first: filters can miss secrets, and copies and Git history cannot be recalled. Their session workers will start without sending messages. Archived content can be read by sessions with search access and sent to their models.",
+				"Eligible sessions will start their workers (without sending messages) to archive existing history and future messages. Archived content is stored and backed up as readable plaintext; filters can miss secrets, and existing copies and Git history cannot be erased. Exclude sensitive sessions below first (you can exclude them before turning this on). Default archiving and default search are independent.",
 			globalReadTitle: "Enable default archive search?",
 			globalReadConfirm:
 				"Warning: on this single-user Pi, the main agent of every eligible main session not listed below (including sessions with inherited access) will be able to search all archived messages across all sessions and devices. What it finds is sent to the model each session uses.",
@@ -85,7 +112,7 @@ export const words = chronicle.messages(
 			rescan: "Rescan",
 			grants: "Session access",
 			grantsNote:
-				"Sessions not listed are not archived and cannot search. Granting archive access starts the session worker without sending any message.",
+				"Sessions not listed are not archived and cannot search. You can also exclude sensitive sessions below before turning on global defaults. Granting archive access starts the session worker without sending any message.",
 			grantsDefaultsNote:
 				"Sessions listed here override global defaults. Set archiving to Paused and search off to exclude a session. Open a session to restore defaults or never archive it.",
 			noGrants: "No sessions listed.",
@@ -106,11 +133,11 @@ export const words = chronicle.messages(
 			inherit: "Use global defaults",
 			inheritTitle: (name: string) => `Use global defaults for ${name}?`,
 			inheritArchive:
-				"This session will follow global defaults: its existing history and new messages will be archived and synced, starting its session worker without sending messages.",
+				"This session will follow global defaults: its existing history and new messages will be archived and synced as readable plaintext (existing copies and Git history cannot be erased), starting its session worker without sending messages.",
 			inheritAct: "Use defaults",
 			add: "Add a session",
 			addDefaultsNote:
-				"Before enabling defaults, exclude sensitive sessions by ID or link. Set archiving to Paused and turn off search. Excluding a session does not remove earlier copies.",
+				"You can exclude sensitive sessions even before enabling global defaults: paste a session ID or link, keep Archiving paused and search off, then choose Exclude session. Excluding does not remove earlier copies.",
 			session: "Session ID",
 			sessionWhat: "A session UUID, or a link containing /w/…/UUID",
 			sessionNamed: (name: string) => `Session: ${name}`,
@@ -121,14 +148,15 @@ export const words = chronicle.messages(
 			notSession: "This link is to a workspace. Open the session and copy its link.",
 			listed: "This session is already listed. Change it in the list above.",
 			confirmTitle: (name: string) => `Change access for ${name}?`,
-			confirmAll: "The session's existing history will be archived and synced, not just new messages.",
+			confirmAll:
+				"The session's existing history will also be archived and synced as readable plaintext. Existing copies and Git history cannot be erased.",
 			confirmRead:
 				"Warning: the main agent of this session will be able to search every archived message of all sessions and devices. What it finds is sent to the model it uses. Allow this only for a session you trust.",
 			confirm: "Allow",
 			forget: "Never archive this session…",
 			forgetTitle: (name: string) => `Never archive ${name}?`,
 			forgetText:
-				"This device will permanently stop archiving this session, even when global defaults are enabled. Its messages are removed from the search index, and synced devices are told to do the same. Git history is not erased.",
+				"This device will permanently stop archiving this session, even when global defaults are enabled. Its messages are removed from the search index, and synced devices are told to clear them. Existing Git backup history cannot be erased.",
 			forgetAct: "Never archive",
 			search: "Search the archive",
 			searchNote:
@@ -158,26 +186,53 @@ export const words = chronicle.messages(
 			syncing: "正在同步",
 			error: "出现问题",
 			setup: "请按 README 完成初始化，然后重启 Pi Roam。",
+			transportLabel: "同步方式",
+			transportHomes: "Homes 服务",
+			transportGithub: "GitHub（旧模式）",
+			transportFolder: "本地目录（旧模式）",
+			homesOnlineNote: "实时连接在线",
+			homesOfflineNote: "当前离线，使用本机缓存",
+			homesSyncingNote: "正在与 Homes 服务同步",
+			homesErrorNote: "连接异常，使用本机缓存",
+			homesDefaultNote: "经 Homes 服务同步并缓存在本机",
 			device: "本机设备",
 			noDevice: "未设置",
 			pending: "待同步",
+			queue: "离线队列",
+			queueEmpty: "已清空",
+			queueCount: (count: number) => `${formatNumber(count)} 条`,
+			queuePendingNote: "暂存本机，恢复连接后自动补发",
+			queueEmptyNote: "本机改动已全部发出",
 			filtered: "跳过疑似含凭据的消息（本机）",
 			count: (count: number) => formatNumber(count),
 			lastSync: "上次同步",
 			never: "从未同步",
 			at: (at: number) => formatTime(at, WHEN),
+			lagNone: "等待首次同步",
+			lagUnderMinute: "同步延迟 < 1 分钟",
+			lagMinutes: (minutes: number) => `同步延迟约 ${formatNumber(minutes)} 分钟`,
+			lagHours: (hours: number) => `同步延迟约 ${formatNumber(hours)} 小时`,
+			lagDays: (days: number) => `同步延迟约 ${formatNumber(days)} 天`,
+			devicesHeading: "设备状态",
+			devicesSummary: (online: number, total: number) => `共 ${formatNumber(total)} 台设备，${formatNumber(online)} 台在线`,
+			noDevices: "暂未获取到设备状态。",
+			selfTag: "本机",
+			online: "在线",
+			offline: "离线",
+			lastSeenAt: (at: number) => `最近在线：${formatTime(at, WHEN)}`,
+			neverSeen: "从未在线",
 			refresh: "刷新",
 			sync: "立即同步",
 			defaultsHeading: "全局默认授权",
 			defaultsNote:
 				"适用于仅自己使用的单人实例，包含所有工作区中默认继承权限的普通主会话；不含已授权给他人或群组、有有效邀请、已归档、已删除及永久禁录的会话。下方单独列出的会话优先于全局默认。",
 			globalArchive: "默认归档",
-			globalArchiveWhat: "归档符合条件会话的历史和后续消息；关闭则默认不归档。开启时会启动这些会话的工作进程，不会发送消息。",
+			globalArchiveWhat: "归档符合条件会话的历史和后续消息；与默认检索相互独立。开启时会启动会话进程，不会发送消息。",
 			globalRead: "默认检索全部档案",
-			globalReadWhat: "允许符合条件会话的主代理检索所有设备、所有会话的归档消息，与默认归档相互独立。",
+			globalReadWhat: "允许符合条件会话的主代理检索所有设备、所有会话的归档消息；与默认归档相互独立。",
 			globalArchiveTitle: "开启全局默认归档？",
 			globalArchiveConfirm:
-				"将启动符合条件的会话进程，补录历史并同步后续消息，不会向模型提问。敏感信息可能漏过过滤；已有副本和 Git 历史无法撤回。请先在下方排除敏感会话。获准检索的代理可把原文发给模型。",
+				"将启动符合条件的会话进程，补录历史并同步后续消息，不会向模型提问。归档内容会以可读明文保存与备份，过滤可能遗漏敏感信息，已有副本和 Git 历史无法抹除。请先在下方排除敏感会话（全局未开时也可先排除）。默认归档与默认检索相互独立，不会自动开放检索。",
 			globalReadTitle: "开启全局默认检索？",
 			globalReadConfirm:
 				"所有符合条件的主会话（含今后新建的会话）都能检索各设备的全部档案，结果会发送给各自使用的模型。下方单独设置的权限优先。",
@@ -197,7 +252,8 @@ export const words = chronicle.messages(
 			retryScan: "重试未完成会话",
 			rescan: "重新扫描",
 			grants: "会话授权",
-			grantsNote: "未列出的会话不会归档，也不能检索。开启归档时会启动会话进程，不会发送消息。",
+			grantsNote:
+				"未列出的会话不会归档，也不能检索。开启全局默认前，也可在下方先添加并排除敏感会话。开启归档时会启动会话进程，不会发送消息。",
 			grantsDefaultsNote:
 				"下方列出的会话优先于全局默认。设为“暂停”且关闭检索即可排除该会话；点开会话可恢复继承全局默认或永久禁录。",
 			noGrants: "尚未授权任何会话。",
@@ -217,10 +273,12 @@ export const words = chronicle.messages(
 			readWhat: "允许该会话的主代理读取所有设备、所有会话的归档消息。",
 			inherit: "恢复继承全局默认",
 			inheritTitle: (name: string) => `恢复“${name}”继承全局默认？`,
-			inheritArchive: "恢复后将按全局默认归档该会话的全部历史和后续消息，并启动会话工作进程，不会向模型发送消息。",
+			inheritArchive:
+				"恢复后将按全局默认以可读明文归档并同步该会话的全部历史和后续消息（已有副本和 Git 历史无法抹除），并启动会话工作进程，不会向模型发送消息。",
 			inheritAct: "恢复继承",
 			add: "添加会话",
-			addDefaultsNote: "开启全局默认前，可先粘贴会话链接或 ID，选“暂停”并关闭检索，排除敏感会话。排除不会删除已有档案。",
+			addDefaultsNote:
+				"全局默认未开启时也可先排除敏感会话：粘贴会话链接或 ID，保持“暂停”并关闭检索后点击“排除此会话”。排除不会删除已有档案。",
 			session: "会话 ID",
 			sessionWhat: "会话 UUID，或包含 /w/…/UUID 的链接",
 			sessionNamed: (name: string) => `会话：${name}`,
@@ -231,14 +289,14 @@ export const words = chronicle.messages(
 			notSession: "此链接指向工作区。请打开会话后复制链接。",
 			listed: "此会话已在列表中，请在上方列表修改。",
 			confirmTitle: (name: string) => `更改“${name}”的授权？`,
-			confirmAll: "该会话已有的全部历史也会归档并同步，包括授权之前的消息。",
+			confirmAll: "该会话已有的全部历史也会以可读明文归档并同步，已有副本和 Git 历史无法抹除。",
 			confirmRead:
 				"警告：该会话的主代理将可以检索所有设备、所有会话的全部归档消息，检索到的内容会发送给它使用的模型。请仅授权给信任的会话。",
 			confirm: "允许",
 			forget: "永久禁录此会话…",
 			forgetTitle: (name: string) => `永久禁录“${name}”？`,
 			forgetText:
-				"本机将永久停止归档此会话，开启全局默认也不会再归档它；同时从查询索引中清除它的消息，并通知同步设备清除。Git 历史不会被抹除。",
+				"本机将永久停止归档此会话，开启全局默认也不会再录；同时从查询索引清除并通知其他设备同步清除。已有的 Git 备份历史无法抹除。",
 			forgetAct: "永久禁录",
 			search: "搜索档案",
 			searchNote: "查找包含全部关键词的消息。结果是以纯文本显示的历史消息，不会发送给任何代理。",
@@ -270,13 +328,36 @@ type Access = Omit<Grant, "session">;
 
 const MODES = ["off", "new", "all"] as const;
 const MODE_NOTES = { off: "offWhat", new: "newWhat", all: "allWhat" } as const;
+const TRANSPORT_LABELS: Record<Transport, "transportHomes" | "transportGithub" | "transportFolder"> = {
+	homes: "transportHomes",
+	github: "transportGithub",
+	folder: "transportFolder",
+};
 const NO_ACCESS: Access = { archive: "off", read: false };
 const POLL_MS = 3000;
+const TICK_MS = 30_000;
+const LAG_WARN_MS = 2 * 60_000;
 const RESULT_LIMIT = 30;
 const AROUND_RADIUS = 3;
 /** 与 contract.ts 中 Query 的长度上限一致。 */
 const QUERY_MAX = 256;
 const DEVICE_MAX = 40;
+
+type LagInfo =
+	| { readonly kind: "none" }
+	| { readonly kind: "fresh"; readonly unit: "underMinute" | "minute"; readonly value: number }
+	| { readonly kind: "delayed"; readonly unit: "minute" | "hour" | "day"; readonly value: number };
+
+function lagOf(lastSync: number, now: number): LagInfo {
+	if (lastSync <= 0) return { kind: "none" };
+	const elapsed = Math.max(0, now - lastSync);
+	if (elapsed < 60_000) return { kind: "fresh", unit: "underMinute", value: 0 };
+	const minutes = Math.floor(elapsed / 60_000);
+	if (elapsed < LAG_WARN_MS) return { kind: "fresh", unit: "minute", value: minutes };
+	if (elapsed < 3_600_000) return { kind: "delayed", unit: "minute", value: minutes };
+	if (elapsed < 86_400_000) return { kind: "delayed", unit: "hour", value: Math.floor(elapsed / 3_600_000) };
+	return { kind: "delayed", unit: "day", value: Math.floor(elapsed / 86_400_000) };
+}
 
 export function ArchiveSettings({ held, readOnly }: Props) {
 	const { t } = useMessages(words);
@@ -290,6 +371,7 @@ type ManagerProps = { readonly manage: Manage; readonly query: Query | undefined
 function Manager({ manage, query, readOnly }: ManagerProps) {
 	const { t } = useMessages(words);
 	const [overview, setOverview] = useState<Overview>();
+	const [now, setNow] = useState(() => Date.now());
 	const reading = useAction(manage);
 	const syncing = useAction(manage);
 	// 写操作返回后，丢弃在此之前发出的读取结果，避免旧状态覆盖新状态。
@@ -297,6 +379,7 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 	const wrote = useCallback((next: Overview) => {
 		writes.current += 1;
 		setOverview(next);
+		setNow(Date.now());
 	}, []);
 	const { overlap } = reading;
 	const refresh = useCallback(
@@ -304,7 +387,10 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 			overlap(async (ctx) => {
 				const before = writes.current;
 				const next = await manage.status({}, ctx);
-				if (writes.current === before) setOverview(next);
+				if (writes.current === before) {
+					setOverview(next);
+					setNow(Date.now());
+				}
 			}),
 		[manage, overlap],
 	);
@@ -317,8 +403,35 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 		const timer = setTimeout(() => void refresh(), POLL_MS);
 		return () => clearTimeout(timer);
 	}, [overview, polling, refresh]);
+	const isHomes = overview?.transport === "homes";
+	useEffect(() => {
+		if (!isHomes) return;
+		const timer = setInterval(() => setNow(Date.now()), TICK_MS);
+		return () => clearInterval(timer);
+	}, [isHomes]);
 
 	const enabled = overview !== undefined && overview.device !== "";
+	const selfPresence = overview?.devices?.find((item) => item.device === overview.device);
+	const lag = overview === undefined ? { kind: "none" as const } : lagOf(overview.lastSync, now);
+	const lagText =
+		lag.kind === "none"
+			? t("lagNone")
+			: lag.unit === "underMinute"
+				? t("lagUnderMinute")
+				: lag.unit === "minute"
+					? t("lagMinutes", lag.value)
+					: lag.unit === "hour"
+						? t("lagHours", lag.value)
+						: t("lagDays", lag.value);
+	const homesNote =
+		overview?.status === "error"
+			? t("homesErrorNote")
+			: overview?.status === "syncing"
+				? t("homesSyncingNote")
+				: selfPresence === undefined
+					? t("homesDefaultNote")
+					: t(selfPresence.online ? "homesOnlineNote" : "homesOfflineNote");
+	const showDevices = overview !== undefined && (isHomes || overview.devices !== undefined);
 	return (
 		<Stack align="stretch" gap="small">
 			{overview === undefined ? (
@@ -329,21 +442,55 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 				<>
 					<RowList>
 						<ValueRow data={{ "data-chronicle-status": overview.status }} label={t("statusLabel")} value={t(overview.status)} />
+						{overview.transport === undefined ? null : (
+							<ValueRow
+								data={{ "data-chronicle-transport": overview.transport }}
+								label={t("transportLabel")}
+								description={isHomes ? homesNote : undefined}
+								value={t(TRANSPORT_LABELS[overview.transport])}
+							/>
+						)}
 						<ValueRow label={t("device")} value={overview.device || t("noDevice")} />
-						<ValueRow label={t("pending")} value={t("count", overview.pending)} />
+						{isHomes ? (
+							<ValueRow
+								data={{ "data-chronicle-queue": String(overview.pending) }}
+								Icon={overview.pending > 0 && (overview.status === "error" || lag.kind === "delayed") ? WarningIcon : undefined}
+								label={t("queue")}
+								description={t(overview.pending > 0 ? "queuePendingNote" : "queueEmptyNote")}
+								value={overview.pending === 0 ? t("queueEmpty") : t("queueCount", overview.pending)}
+							/>
+						) : (
+							<ValueRow label={t("pending")} value={t("count", overview.pending)} />
+						)}
 						<ValueRow label={t("filtered")} value={t("count", overview.filtered)} />
-						<ValueRow label={t("lastSync")} value={overview.lastSync === 0 ? t("never") : t("at", overview.lastSync)} />
+						<ValueRow
+							data={isHomes ? { "data-chronicle-sync-lag": lag.kind } : undefined}
+							Icon={
+								isHomes && (lag.kind === "delayed" || (lag.kind === "none" && overview.status === "error"))
+									? WarningIcon
+									: undefined
+							}
+							label={t("lastSync")}
+							description={isHomes ? lagText : undefined}
+							value={overview.lastSync === 0 ? t("never") : t("at", overview.lastSync)}
+						/>
 					</RowList>
 					<ErrorLine text={overview.problem || undefined} />
 					{enabled ? null : <RowNote>{t("setup")}</RowNote>}
 				</>
 			)}
 			<Stack direction="row" gap="small" wrap="wrap">
-				<Button hierarchy="secondary" pending={reading.pending && !polling} onClick={() => void refresh()}>
+				<Button
+					data-chronicle-refresh=""
+					hierarchy="secondary"
+					pending={reading.pending && !polling}
+					onClick={() => void refresh()}
+				>
 					{t("refresh")}
 				</Button>
 				{enabled && !readOnly ? (
 					<Button
+						data-chronicle-sync=""
 						hierarchy="secondary"
 						disabled={overview.status === "syncing"}
 						pending={syncing.pending}
@@ -354,6 +501,7 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 				) : null}
 			</Stack>
 			<ErrorLine text={syncing.error ?? reading.error} />
+			{showDevices ? <Devices devices={overview.devices ?? []} ownDevice={overview.device} /> : null}
 			{enabled ? (
 				<GlobalDefaults
 					defaults={overview.defaults}
@@ -370,6 +518,49 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 				<Search key={overview.grants.map((grant) => grant.session).join(",")} device={overview.device} query={query} />
 			) : null}
 		</Stack>
+	);
+}
+
+type DevicesProps = {
+	readonly devices: readonly DevicePresence[];
+	readonly ownDevice: string;
+};
+
+function Devices({ devices, ownDevice }: DevicesProps) {
+	const { t } = useMessages(words);
+	const onlineCount = devices.filter((item) => item.online).length;
+	return (
+		<>
+			<RowHeading>{t("devicesHeading")}</RowHeading>
+			{devices.length === 0 ? (
+				<RowNote data={{ "data-chronicle-devices": "empty" }}>{t("noDevices")}</RowNote>
+			) : (
+				<>
+					<RowNote>{t("devicesSummary", onlineCount, devices.length)}</RowNote>
+					<RowList data={{ "data-chronicle-devices": "" }}>
+						{devices.map((item) => (
+							<ValueRow
+								key={item.device}
+								data={{ "data-chronicle-device-item": item.device, "data-online": String(item.online) }}
+								label={
+									<span className={styles.deviceLabel}>
+										<span className={styles.deviceName}>{item.device}</span>
+										{item.device === ownDevice ? <span className={styles.selfBadge}>{t("selfTag")}</span> : null}
+									</span>
+								}
+								description={item.lastSeen === 0 ? t("neverSeen") : t("lastSeenAt", item.lastSeen)}
+								value={
+									<span className={item.online ? styles.statusOnline : styles.statusOffline}>
+										<span aria-hidden="true" className={styles.statusDot} />
+										{t(item.online ? "online" : "offline")}
+									</span>
+								}
+							/>
+						))}
+					</RowList>
+				</>
+			)}
+		</>
 	);
 }
 

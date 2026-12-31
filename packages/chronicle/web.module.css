@@ -9,6 +9,54 @@
 	overflow-wrap: anywhere;
 }
 
+.deviceLabel {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--semantic-dimension-space-gap-x-small);
+	min-inline-size: 0;
+}
+
+.deviceName {
+	min-inline-size: 0;
+	overflow-wrap: anywhere;
+}
+
+.selfBadge {
+	flex: none;
+	padding-block: 1px;
+	padding-inline: 6px;
+	border: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
+	border-radius: 999px;
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-secondary);
+}
+
+.statusOnline,
+.statusOffline {
+	display: inline-flex;
+	flex: none;
+	align-items: center;
+	gap: 6px;
+	white-space: nowrap;
+}
+
+.statusOnline {
+	color: var(--semantic-color-text-positive);
+}
+
+.statusOffline {
+	color: var(--semantic-color-text-secondary);
+}
+
+.statusDot {
+	flex: none;
+	inline-size: 8px;
+	block-size: 8px;
+	border-radius: 999px;
+	background: currentColor;
+}
+
 .progressTrack {
 	inline-size: 100%;
 	block-size: 4px;
