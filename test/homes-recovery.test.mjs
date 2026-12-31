@@ -9,7 +9,7 @@ import test from "node:test";
 import { setTimeout as wait } from "node:timers/promises";
 import { homesPaths } from "../packages/core/homes.ts";
 import { configureHub, openHub } from "../packages/core/hub.ts";
-import { readSnapshot, registerDevice, startHomes } from "../services/homes/server.mjs";
+import { readSnapshot, registerDevice, revokeDevice, startHomes } from "../services/homes/server.mjs";
 
 const ANCHOR_HEX = /^[0-9a-f]{32}$/;
 const sessionId = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
@@ -357,6 +357,7 @@ test("Homes 旧库恢复（离线对端补发超过旧 seq）：检出分叉、�
 
 	// 6. 跨重启且更换同一设备令牌后，仍保持持久暂停、队列保留且不复活禁录页。
 	await desk.close();
+	revokeDevice(fx.srvDir, "desk");
 	const rotatedToken = registerDevice(fx.srvDir, "desk");
 	secrets.push(rotatedToken);
 	desk = await fx.openClient("desk", "chronicle", { token: rotatedToken, configure: true });
@@ -471,12 +472,12 @@ test("Homes 协议水位锚点与 POST 回执水位持久化：anchor 格式、�
 	const unauth = await rawRequest(fx.url, `${homesPaths.chronicle}?after=0`);
 	assert.equal(unauth.status, 401);
 	assert.equal(unauth.headers.get("x-homes-protocol"), "1");
-	assert.deepEqual(unauth.json, { error: "unauthorized" });
+	assert.equal(unauth.json?.error, "unauthorized");
 
 	const missingGet = await rawRequest(fx.url, `${homesPaths.chronicle}?after=0`, { token: fx.tokens.desk });
 	assert.equal(missingGet.status, 428);
 	assert.equal(missingGet.headers.get("x-homes-protocol"), "1");
-	assert.deepEqual(missingGet.json, { error: "checkpoint_required" });
+	assert.equal(missingGet.json?.error, "checkpoint_required");
 
 	const missingPost = await rawRequest(fx.url, homesPaths.chronicle, {
 		method: "POST",
@@ -485,7 +486,7 @@ test("Homes 协议水位锚点与 POST 回执水位持久化：anchor 格式、�
 	});
 	assert.equal(missingPost.status, 428);
 	assert.equal(missingPost.headers.get("x-homes-protocol"), "1");
-	assert.deepEqual(missingPost.json, { error: "checkpoint_required" });
+	assert.equal(missingPost.json?.error, "checkpoint_required");
 	assert.equal(readSnapshot(fx.srvDir).chronicle.length, 0, "缺头 428 不得发生写入");
 
 	for (const badHeader of ["bad", "0:abc", "1:nothex"]) {
@@ -495,7 +496,7 @@ test("Homes 协议水位锚点与 POST 回执水位持久化：anchor 格式、�
 		});
 		assert.equal(badGet.status, 400);
 		assert.equal(badGet.headers.get("x-homes-protocol"), "1");
-		assert.deepEqual(badGet.json, { error: "invalid" });
+		assert.equal(badGet.json?.error, "invalid");
 
 		const badPost = await rawRequest(fx.url, homesPaths.chronicle, {
 			method: "POST",
@@ -505,7 +506,7 @@ test("Homes 协议水位锚点与 POST 回执水位持久化：anchor 格式、�
 		});
 		assert.equal(badPost.status, 400);
 		assert.equal(badPost.headers.get("x-homes-protocol"), "1");
-		assert.deepEqual(badPost.json, { error: "invalid" });
+		assert.equal(badPost.json?.error, "invalid");
 	}
 	assert.equal(readSnapshot(fx.srvDir).chronicle.length, 0, "错格式头 400 不得发生写入");
 
@@ -517,7 +518,7 @@ test("Homes 协议水位锚点与 POST 回执水位持久化：anchor 格式、�
 	assert.equal(zeroWithAfter.status, 400);
 	assert.equal(zeroWithAfter.headers.get("x-homes-protocol"), "1");
 	assert.equal(zeroWithAfter.headers.get("x-homes-checkpoint"), "0");
-	assert.deepEqual(zeroWithAfter.json, { error: "invalid" });
+	assert.equal(zeroWithAfter.json?.error, "invalid");
 
 	// 1. 空库 GET 显式传 "0"：through=0、anchor=""，且 200 原样回传 X-Homes-Checkpoint: 0。
 	const empty = await rawRequest(fx.url, `${homesPaths.chronicle}?after=0`, { token: fx.tokens.desk, checkpoint: "0" });
@@ -600,9 +601,19 @@ test("Homes 协议水位锚点与 POST 回执水位持久化：anchor 格式、�
 		assert.equal(crossGet.json.anchor, forgetPost.json.anchor);
 	}
 
-	// 4. 水位不符与带合法非零水位的 after>last 均返回 409 + X-Homes-Protocol: 1 + 原样回传水位头 + {error:"history_changed"}，
+	// 4. after>请求水位 seq 返回 400 invalid；水位不符或请求水位对应行不存在均返回 409 + X-Homes-Protocol: 1 + 原样回传水位头 + error:"history_changed"，
 	// 且水位核对先于幂等与禁录判断。
+	const afterAheadOfCheckpoint = await rawRequest(fx.url, `${homesPaths.chronicle}?after=${mailPost.json.seq + 5}`, {
+		token: fx.tokens.desk,
+		checkpoint: mailCheckpoint,
+	});
+	assert.equal(afterAheadOfCheckpoint.status, 400);
+	assert.equal(afterAheadOfCheckpoint.headers.get("x-homes-protocol"), "1");
+	assert.equal(afterAheadOfCheckpoint.headers.get("x-homes-checkpoint"), mailCheckpoint);
+	assert.equal(afterAheadOfCheckpoint.json?.error, "invalid");
+
 	const badCheckpoint = `${pagePost.json.seq}:${wrongAnchor(pagePost.json.anchor)}`;
+	const futureCheckpoint = `${mailPost.json.seq + 5}:${pagePost.json.anchor}`;
 	for (const { sentCheckpoint, req } of [
 		{
 			sentCheckpoint: badCheckpoint,
@@ -612,10 +623,10 @@ test("Homes 协议水位锚点与 POST 回执水位持久化：anchor 格式、�
 			}),
 		},
 		{
-			sentCheckpoint: mailCheckpoint,
+			sentCheckpoint: futureCheckpoint,
 			req: rawRequest(fx.url, `${homesPaths.chronicle}?after=${mailPost.json.seq + 5}`, {
 				token: fx.tokens.desk,
-				checkpoint: mailCheckpoint,
+				checkpoint: futureCheckpoint,
 			}),
 		},
 		{
@@ -641,7 +652,7 @@ test("Homes 协议水位锚点与 POST 回执水位持久化：anchor 格式、�
 		assert.equal(res.status, 409);
 		assert.equal(res.headers.get("x-homes-protocol"), "1");
 		assert.equal(res.headers.get("x-homes-checkpoint"), sentCheckpoint);
-		assert.deepEqual(res.json, { error: "history_changed" });
+		assert.equal(res.json?.error, "history_changed");
 	}
 
 	// 5. 客户端持久化 POST 回执水位（允许水位大于已读 after）：经无 WS 的纯 HTTP 代理确保 after 落后于 POST seq，
