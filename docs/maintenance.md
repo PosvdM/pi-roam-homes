@@ -32,15 +32,16 @@ Homes 服务端实现、HTTP/WS 协议、水位校验与备份格式见 [Homes �
 - `publish(input, commit)` 在同一事务中原子完成首次入队（`seq = 0`）与 `commit`，消费函数同步收到本机 `seq = 0` 的更新，并由 Hub 自动安排异步发送；同键同内容重试直接返回原记录且不再执行 `commit`。重放和服务端拉回同 `id` 记录时均须保持幂等。
 - **`hub.sync()` 约定**：`hub.sync()` 只供设置页的“立即同步”按钮主动调用。它会清除 `hub_rejected` 中的先前拒绝提示并触发一轮同步，**不清除待发送队列，不清除尚未确认的禁录，也不会解除因历史分叉触发的持久暂停**。自动同步（含 `publish` 自动触发、WS 唤醒和 30 秒定时拉取）由 Hub 内部调度，不调用 `hub.sync()`。编年史和信使仅在各自的 `sync` RPC 中调用 `hub.sync()`。
 - **水位证明与持久暂停**：
-  - 服务端在每次 `Receipt` 与 `Changes` 成功响应中返回 `anchor: string`（32 位小写 hex 持久位置标识，`through = 0` 时为空串）。客户端持久化见过的最大水位 `seq + anchor`（包含已送达的 `POST` 回执，允许大于已读游标），并在 `/v1/chronicle` 和 `/v1/courier` 的 `GET`/`POST` 请求中附带 `X-Homes-Checkpoint: <seq>:<anchor>`（不附在 `/v1/devices` 与 `/v1/watch`）。
-  - 服务端允许首次请求或独立脚本不带 `X-Homes-Checkpoint` 请求头；携带无效格式水位头（或 `GET` 中 `after` 大于水位 `seq`）返回 `400`（`invalid`）。携带有效格式水位头时，服务端在读写同一事务内先于幂等、禁录和交接状态核对：若库中对应序号记录不存在或位置标识不符，以及 `after > last`，均返回 `409` JSON `{"error":"history_changed"}`（带 `X-Homes-Protocol: 1`）。
-  - 客户端收到确证的 `history_changed` 或水位回退时，保留待发送队列并持久暂停自动收发；重启、换令牌或“立即同步”均不自动解封。人工在停机并保护原缓存后执行 `node setup.mjs resume DATA`，仅在重新验证设备与水位匹配后才解除暂停。
+  - 服务端在每次 `Receipt` 与 `Changes` 成功响应中返回 `anchor: string`（32 位小写 hex 持久位置标识，`through = 0` 时为空串）。客户端持久化见过的最大水位 `seq + anchor`（包含已送达的 `POST` 回执，允许大于已读游标），并在 `/v1/chronicle` 和 `/v1/courier` 的每次 `GET`/`POST` 请求中一律必填 `X-Homes-Checkpoint`：有历史时传 `<seq>:<anchor>`，无历史（含首次请求、独立脚本）时显式传 `0`（仅适用 `GET ?after=0` 或无 `after` 的 `POST`）。`/v1/devices` 与 `/v1/watch` 不带该头。
+  - 已认证的两频道请求若缺头，服务端在提交/读取前返回 `428` JSON `{"error":"checkpoint_required"}`（不写入，无须回传该头；未认证仍先返回 `401` 且不要求回传）；携带错误格式水位头，或 `GET` 中 `after` 大于携带的水位 `seq`（含传 `0` 且 `after > 0`），返回 `400`（`invalid`）。携带合法非零水位头时，服务端在读写同一事务内先于幂等、禁录和交接状态核对：若库中对应序号记录不存在或位置标识不符，以及 `after > last`，均返回 `409` JSON `{"error":"history_changed"}`（带 `X-Homes-Protocol: 1`）。
+  - 已认证两频道请求带格式正确的 `X-Homes-Checkpoint`（含 `0`）时，服务端在成功和错误响应（含 `409 history_changed`）中均原样回传该头；客户端仅采信回传值完全一致的响应，漏回传或错回传不视为永久拒绝，也不推进游标、确认回执或触发/解除暂停，提示检查代理并保留队列退避。
+  - 客户端收到确证的 `history_changed`（带 `X-Homes-Protocol: 1` 且一致回传 `X-Homes-Checkpoint`）或水位回退时，保留待发送队列并持久暂停自动收发；重启、换令牌或“立即同步”均不自动解封。人工在停机并保护原缓存后执行 `node setup.mjs resume DATA`，仅在重新验证设备与水位匹配后才解除暂停。
 - **队列与协议错误处理**：
-  - 服务端业务错误均携带 `X-Homes-Protocol: 1` 并返回匹配的 JSON 错误码（`400 invalid`、`401 unauthorized`、`403 forbidden`、`409 conflict/forgotten/history_changed`）。
-  - Hub 仅把具备 `X-Homes-Protocol: 1` 且状态码与错误码相符的 `400 invalid`、`403 forbidden`、`409 conflict`、`409 forgotten` 作为永久拒绝处理：普通记录移出 `hub_updates`、记入 `hub_rejected` 并经 `onRejected(item, status)` 撤回 `seq = 0` 临时视图（`409 forgotten` 直接移除该页不报错）。被拒记录重启后不回放，同一 `key` 可重新入队。
+  - 服务端业务错误均携带 `X-Homes-Protocol: 1` 并返回匹配的 JSON 错误码（`400 invalid`、`401 unauthorized`、`403 forbidden`、`409 conflict/forgotten/history_changed`、`428 checkpoint_required`）。
+  - Hub 仅把具备 `X-Homes-Protocol: 1`、一致回传 `X-Homes-Checkpoint` 且状态码与错误码相符的 `400 invalid`、`403 forbidden`、`409 conflict`、`409 forgotten` 作为永久拒绝处理：普通记录移出 `hub_updates`、记入 `hub_rejected` 并经 `onRejected(item, status)` 撤回 `seq = 0` 临时视图（`409 forgotten` 直接移除该页不报错）。被拒记录重启后不回放，同一 `key` 可重新入队。
   - 交接步骤须收到 `seq > 0` 的同 `id` 更新才算得到确认。
   - 未确认的 `forget` 优先于拉取和普通记录发送；若被服务端拒绝，本机仍保持禁录生效且保留在队列中不移出，当轮跳过以免阻塞其他记录，后续同步自动重试。
-  - 反向代理返回的 `400`/`403`/`409`/`413`（无 `X-Homes-Protocol: 1`、HTML 错误页或错误码不匹配）以及所有 `413` 响应一律保护队列并退避重试，不丢弃待发送记录。`401` 保留队列并报错；`429`、断线或 `5xx` 保留队列并按指数退避（上限 60 秒）重试。错误和日志禁止包含令牌或其他秘密。
+  - `428 checkpoint_required` 视为临时代理错误，优先于业务响应语义：保留待发送队列并退避重试，既不触发持久暂停也不解除暂停。反向代理返回的 `400`/`403`/`409`/`413`（无 `X-Homes-Protocol: 1`、HTML 错误页、错误码不匹配或未一致回传水位头）以及所有 `413` 响应一律保护队列并退避重试，不丢弃待发送记录。`401` 保留队列并报错；`429`、断线或 `5xx` 保留队列并按指数退避（上限 60 秒）重试。错误和日志禁止包含令牌或其他秘密。
 - `afterPull` 在拉取完成后运行，负责生成设备回执（如信使的 `received`）。离线时 `devices()` 保留上次设备列表但全部显示为离线。`close()` 释放网络连接与数据库资源。
 
 两插件的设置契约 `Overview` 包含可选字段 `transport?: "homes" | "github" | "folder"` 和 `devices?: { device: string; online: boolean; lastSeen: number }[]`。处于 Homes 模式时，服务端返回 `transport: "homes"` 及来自 `hub.devices()` 的设备在线状态，设置页据此展示“同步方式”“离线队列”“上次同步”延迟提示与“设备状态”；旧模式不要求显式填充这两个字段。
