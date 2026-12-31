@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { copyFile, link, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import test from "node:test";
 import { credentials, locateGh } from "../packages/core/auth.ts";
 import { directory, init, load, setAuth } from "../packages/core/config.ts";
@@ -25,6 +25,17 @@ test("默认只读专用文件，未知模式、相对路径和其他程序均�
 	const dir = join(home, "folder");
 	init("courier", dir, "demo", { folder: home });
 	await assert.rejects(setAuth("courier", dir, "gh"), /文件夹/);
+});
+
+test("查找 gh 时跳过同名目录，Windows 可使用引号包围的 PATH 条目", async (t) => {
+	const home = await sandbox(t);
+	const name = process.platform === "win32" ? "gh.exe" : "gh";
+	const first = join(home, "first");
+	await mkdir(join(first, name), { recursive: true });
+	const file = join(home, name);
+	await writeFile(file, "", { mode: 0o700 });
+	assert.equal(locateGh([first, home].join(delimiter)).executable, file);
+	if (process.platform === "win32") assert.equal(locateGh(`"${home}"`).executable, file);
 });
 
 test("两个安装包显式切换 gh 和文件认证，保留身份与配对，不写出令牌", async (t) => {
@@ -72,10 +83,18 @@ test("两个安装包显式切换 gh 和文件认证，保留身份与配对，�
 		const { target } = load(svc, dir).config;
 		assert.deepEqual(target.auth, { kind: "gh", executable: exe });
 		await writeFile(script, failed);
-		await assert.rejects(
-			credentials(dir, target.auth)(),
-			(e) => /gh auth status/.test(e.message) && !String(e.stack).includes("private"),
-		);
+		const token = credentials(dir, target.auth);
+		const prev = process.cwd();
+		process.chdir(home);
+		try {
+			await assert.rejects(token(), (e) => /gh auth status/.test(e.message) && !String(e.stack).includes("private"));
+			await writeFile(script, successful);
+			const retry = token();
+			assert.equal(retry, token());
+			assert.equal(await retry, "example-gh");
+		} finally {
+			process.chdir(prev);
+		}
 		assert.equal(run("auth", "token").status, 0);
 		assert.deepEqual(load(svc, dir).config, before);
 		assert.equal(await credentials(dir)(), "example-file");

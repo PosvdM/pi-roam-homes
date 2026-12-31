@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { accessSync, constants, readFileSync } from "node:fs";
+import { accessSync, constants, readFileSync, statSync } from "node:fs";
 import { basename, delimiter, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
 
@@ -14,10 +14,12 @@ function absolute(path: string) {
 
 // 在配置时解析路径。服务启动时的 PATH 可能不同，不能从工作目录查找同名程序。
 export function locateGh(path = process.env.PATH ?? ""): Gh {
-	for (const dir of path.split(delimiter)) {
+	for (const entry of path.split(delimiter)) {
+		const dir = windows && entry.startsWith('"') && entry.endsWith('"') ? entry.slice(1, -1) : entry;
 		if (!absolute(dir)) continue;
 		const executable = join(dir, program);
 		try {
+			if (!statSync(executable).isFile()) continue;
 			accessSync(executable, constants.X_OK);
 			return { kind: "gh", executable };
 		} catch {
@@ -68,10 +70,12 @@ export function credentials(dir: string, auth?: Gh): () => Promise<string> {
 	let current: Promise<string> | undefined;
 	return () => {
 		if (!current) {
-			current = login(executable);
-			setTimeout(() => {
-				current = undefined;
-			}, 10000).unref();
+			const pending = login(executable);
+			current = pending;
+			const clear = () => {
+				if (current === pending) current = undefined;
+			};
+			void pending.then(() => setTimeout(clear, 10000).unref(), clear);
 		}
 		return current;
 	};
