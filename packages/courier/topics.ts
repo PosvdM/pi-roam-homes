@@ -47,7 +47,7 @@ export class Provenance {
 	}
 }
 
-type Row = Topic & { via: string };
+export type Row = Topic & { via: string };
 /** 主题与本机会话的对应关系只存本机。独立建表，0.1.1 仍能读写原有的 delivery 表。 */
 export class Topics {
 	readonly #db: DatabaseSync;

@@ -1,167 +1,43 @@
-import { checkValue, forbidden, int, invalid, obj, oneOf, opt, type Static, str, union } from "@earendil-works/pi-roam/v1";
-import { type Event, Journal, type Setup } from "../core/journal.ts";
+import { forbidden, type Static } from "@earendil-works/pi-roam/v1";
+import type { Hub } from "../core/homes.ts";
+import type { Setup } from "../core/journal.ts";
 import { sensitive } from "../core/policy.ts";
-import {
-	Checklist,
-	type Decision,
-	type Letter,
-	type Link,
-	type List,
-	type Overview,
-	type Route,
-	type Send,
-	Step,
-	type Topic,
-} from "./contract.ts";
-import { letterId, originOf, Provenance, Topics, titleOf } from "./topics.ts";
+import type { Decision, Letter, Link, List, Overview, Route, Send, Step, Topic } from "./contract.ts";
+import { HomesPost } from "./homes-post.ts";
+import { ensure, type Item, keyPattern, type Post, permits, validate } from "./post.ts";
+import { SignedPost } from "./signed-post.ts";
+import { Topics, titleOf } from "./topics.ts";
 
-// 传输格式独立于 Send。Dispatch 与 0.1.1 相同；0.1.1 会拒收 Topical，不会把主题信放进单一信箱。
-const Content = obj({
-	key: str({ min: 1, max: 64 }),
-	to: str({ min: 1, max: 40 }),
-	kind: oneOf("message", "help", "handoff"),
-	text: str({ min: 1, max: 6000 }),
-	checklist: opt(Checklist),
-});
-const time = int({ min: 0, max: Number.MAX_SAFE_INTEGER });
-const hash = str({ min: 64, max: 64 });
-const Dispatch = obj({ at: time, content: Content });
-const Topical = obj({
-	at: time,
-	letter: Content,
-	topic: str({ min: 1, max: 110 }),
-	title: str({ min: 1, max: 80 }),
-	via: opt(hash),
-});
-const Answer = obj({ id: str({ min: 1, max: 110 }), step: Step, parent: hash });
-const Packet = union([Dispatch, Topical, Answer]);
-type Packet = Static<typeof Packet>;
-type Thread = { original?: Letter; hash?: string; via?: string; responses: { step: Step; hash: string; parent: string }[] };
-// release 必须引用本次 ready 的密文，take 必须引用本次 release 的密文。
-function parentOf(thread: Thread, action: Step["action"]): string | undefined {
-	const { original, hash, responses } = thread;
-	if (!original) return;
-	if (action !== "release" && action !== "take" && action !== "return") return hash;
-	const ready = responses.find((r) => r.step.action === "ready" && r.step.from === original.to && r.parent === hash)?.hash;
-	if (!ready || action === "release") return ready;
-	return responses.find((r) => r.step.action === "release" && r.step.from === original.from && r.parent === ready)?.hash;
-}
-const keyPattern = /^[\w-]{1,64}$/;
 const sessionPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
-function ensure(ok: unknown, message: string): asserts ok {
-	if (!ok) throw invalid("args", message);
-}
 // noticed 表原有的 session 列也存主题 ID。此标记记录启用主题模式前已收到的进展，不为它们自动建会话。
 const dormant = "topics";
-function validate(args: Send | Step) {
-	const checklist = "kind" in args ? args.kind === "handoff" : ["ready", "release", "take"].includes(args.action);
-	ensure(
-		!checklist || (args.checklist && Object.values(args.checklist).every((v) => v.trim())),
-		"交接前必须核对授权、进度、版本、未提交修改和所需文件",
-	);
-	ensure(("action" in args && args.action === "received") || args.text.trim(), "正文不能为空");
-	ensure(
-		![args.text, ...Object.values(args.checklist ?? {}), ...("key" in args ? [args.key] : [])].some(sensitive),
-		"信件可能含有凭据，请去除后再发送",
-	);
-}
-
-// 只认原信指明的两个签名者。回执和后续确认可能先于原信到达，不能按下载顺序推进交接。
-function project(thread: Thread): Letter | undefined {
-	const { original, responses } = thread;
-	if (!original) return;
-	const letter: Letter = { ...original, steps: [] };
-	const apply = (action: Step["action"], state: Letter["state"], sender = original.to) => {
-		const parent = parentOf(thread, action);
-		const step = responses.find((r) => r.step.action === action && r.step.from === sender && r.parent === parent)?.step;
-		if (!step) return false;
-		letter.steps.push(step);
-		letter.state = state;
-		return true;
-	};
-	apply("received", "received");
-	if (letter.kind !== "handoff") {
-		if (!apply("decline", "declined")) apply("reply", "replied");
-	} else if (!apply("cancel", "cancelled", original.from) && !apply("decline", "declined")) {
-		if (apply("ready", "ready") && apply("release", "released", original.from)) {
-			if (!apply("take", "taken")) apply("return", "returned");
-		}
-	}
-	return letter;
-}
 
 export class Mailbox {
-	readonly #threads = new Map<string, Thread>();
-	readonly #self: string;
-	readonly #peers: string[];
 	readonly #topics: Topics;
-	readonly #provenance = new Provenance();
-	readonly journal: Journal;
-	constructor(setup: Setup, peers: string[]) {
-		this.#self = setup.codec.device;
-		this.#peers = peers.filter((peer) => peer !== this.#self && setup.codec.trusts(peer));
-		this.journal = new Journal(setup, (event) => this.#consume(event));
+	readonly journal: Post;
+	/** peers 只用于旧模式。Homes 模式的设备名单来自服务端。 */
+	constructor(source: Setup | Hub<"courier">, peers: string[] = []) {
+		this.journal = "channel" in source ? new HomesPost(source) : new SignedPost(source, peers);
 		this.journal.db.exec(`CREATE TABLE IF NOT EXISTS delivery (slot INTEGER PRIMARY KEY CHECK(slot=1),session TEXT NOT NULL,notify INTEGER NOT NULL) STRICT;
    CREATE TABLE IF NOT EXISTS noticed (session TEXT,change TEXT,PRIMARY KEY(session,change)) STRICT;`);
 		this.#topics = new Topics(this.journal.db);
 		this.journal.afterPull = () => this.#receive();
 	}
-	#consume({ device, data, hash }: Event) {
-		ensure(checkValue(Packet, data) === undefined, "信件格式错误");
-		const packet = data as Packet;
-		if (!("step" in packet)) {
-			const topical = "letter" in packet ? { topic: packet.topic, title: titleOf(packet.title) } : undefined;
-			const content = "letter" in packet ? packet.letter : packet.content;
-			const { key, to, ...rest } = content;
-			ensure(keyPattern.test(key) && to !== device, "信件地址错误");
-			validate(content);
-			if (topical) originOf(topical.topic);
-			const via = "letter" in packet ? packet.via : undefined;
-			const involved = device === this.#self || to === this.#self;
-			if (!involved && !topical) return () => {};
-			const id = topical ? letterId(device, topical.topic, key) : `${device}/${key}`;
-			return () => {
-				// 其他设备之间的主题信只用来核对来源，不保留正文。
-				if (topical) this.#provenance.add(hash, { topic: topical.topic, from: device, to, via });
-				if (!involved) return;
-				const thread = this.#threads.get(id) ?? { responses: [] };
-				if (!thread.original) {
-					thread.hash = hash;
-					thread.via = via;
-					thread.original = { ...rest, ...topical, at: packet.at, from: device, id, to, state: "sent", steps: [] };
-				}
-				this.#threads.set(id, thread);
-			};
-		}
-		const { id, step, parent } = packet;
-		ensure(step.from === device, "签名设备与发件人不符");
-		validate(step);
-		return () => {
-			const thread: Thread = this.#threads.get(id) ?? { responses: [] };
-			if (!thread.responses.some((r) => r.step.from === device && r.step.action === step.action && r.parent === parent))
-				thread.responses.push({ step, parent, hash });
-			this.#threads.set(id, thread);
-		};
-	}
-	#verified({ original, hash }: Thread) {
-		return !original?.topic || original.from === this.#self || (!!hash && this.#provenance.valid(hash));
-	}
 	#receive() {
-		for (const thread of this.#threads.values()) {
-			const letter = project(thread);
-			if (!letter || !this.#verified(thread)) continue;
-			if (letter.topic && letter.title && thread.hash && this.#provenance.valid(thread.hash) && !this.#topics.get(letter.topic)) {
-				// 本机继续发信时，用这封来信证明自己已加入主题。
-				const via = originOf(letter.topic) === this.#self ? "" : letter.to === this.#self ? thread.hash : (thread.via ?? "");
-				this.#topics.add({ id: letter.topic, title: letter.title, session: "", via });
+		let failure: unknown;
+		for (const { letter, latest, verified, via } of this.journal.items()) {
+			if (!verified) continue;
+			// 一封信的回执写入失败时，继续处理其他任务，最后再报告错误。
+			try {
+				if (letter.topic && letter.title && via !== undefined && !this.#topics.get(letter.topic))
+					this.#topics.add({ id: letter.topic, title: letter.title, session: "", via });
+				if (letter.to === this.journal.device && latest.state === "sent")
+					this.journal.respond(letter.id, { action: "received", text: "", from: this.journal.device, at: Date.now() });
+			} catch (error) {
+				failure ??= error;
 			}
-			if (letter.to !== this.#self || letter.state !== "sent" || !thread.hash) continue;
-			this.journal.publish({
-				id: letter.id,
-				parent: thread.hash,
-				step: { action: "received", text: "", from: this.#self, at: Date.now() },
-			} satisfies Packet);
 		}
+		if (failure) throw failure;
 	}
 	get route(): Route {
 		const row = this.journal.db.prepare("SELECT session,notify FROM delivery").get();
@@ -189,7 +65,7 @@ export class Mailbox {
 		return this.status();
 	}
 	status(): Overview {
-		return { ...this.journal.status(), peers: this.#peers, route: this.route, topics: this.topics() };
+		return { ...this.journal.status(), peers: this.journal.peers, route: this.route, topics: this.topics() };
 	}
 	topics(): Topic[] {
 		return this.#topics.all();
@@ -232,28 +108,23 @@ export class Mailbox {
 		if (topics ? !sessionPattern.test(session) : !session || session !== only) throw forbidden("这个会话无权收发信件");
 	}
 	/** 不传 session 时供所有者浏览全部信件。会话只能看到自己的主题，单一信箱看不到主题信。 */
-	#visible(session?: string): (thread: Thread) => boolean {
+	#visible(session?: string): (item: Item) => boolean {
 		if (session === undefined) return () => true;
 		this.authorize(session);
-		if (!this.#topics.enabled) return (thread) => !thread.original?.topic;
+		if (!this.#topics.enabled) return ({ letter }) => !letter.topic;
 		const topic = this.#topics.of(session)?.id;
-		return (thread) => !!topic && thread.original?.topic === topic && this.#verified(thread);
-	}
-	#lookup(id: string) {
-		const thread = this.#threads.get(id);
-		return thread && project(thread);
+		return ({ letter, verified }) => !!topic && letter.topic === topic && verified;
 	}
 	list({ id, before, limit = 10 }: Static<typeof List>, session?: string) {
 		const visible = this.#visible(session);
 		if (id) {
-			const thread = this.#threads.get(id);
-			const item = thread && visible(thread) && project(thread);
-			return { letters: item ? [item] : [] };
+			const item = this.journal.get(id);
+			return { letters: item && visible(item) ? [item.letter] : [] };
 		}
-		const found = [...this.#threads.values()]
+		const found = this.journal
+			.items()
 			.filter(visible)
-			.map(project)
-			.filter((m): m is Letter => !!m);
+			.map(({ letter }) => letter);
 		const time = (m: Letter) => Math.max(m.at, ...m.steps.map((step) => step.at));
 		const letters = found
 			.filter((m) => before === undefined || time(m) < before)
@@ -265,17 +136,18 @@ export class Mailbox {
 	}
 	send(args: Send, session?: string) {
 		if (session !== undefined) this.authorize(session);
-		ensure(this.#peers.includes(args.to), "请指定另一台受信设备");
+		ensure(this.journal.peers.includes(args.to), "请指定另一台受信设备");
 		ensure(keyPattern.test(args.key), "幂等键只接受英文字母、数字、下划线和短横线");
+		ensure(!sensitive(args.key), "幂等键可能含有凭据，请更换后再发送");
 		validate(args);
 		const { title, ...content } = args;
 		const named = title === undefined ? undefined : titleOf(title);
 		const enabled = this.#topics.enabled;
 		ensure(!enabled || session, "按任务会话通信时，请在任务会话中发信");
 		const bound = enabled && session ? this.#topics.of(session) : undefined;
-		const topic = enabled && session ? (bound ?? this.#topics.create(this.#self, session, named)) : undefined;
-		const id = topic ? letterId(this.#self, topic.id, args.key) : `${this.#self}/${args.key}`;
-		const known = this.#lookup(id);
+		const topic = enabled && session ? (bound ?? this.#topics.create(this.journal.device, session, named)) : undefined;
+		const id = this.journal.idOf(args.key, topic?.id);
+		const known = this.journal.get(id)?.letter;
 		if (known) {
 			ensure(
 				known.kind === args.kind && known.text === args.text && known.to === args.to && same(known.checklist, args.checklist),
@@ -283,61 +155,41 @@ export class Mailbox {
 			);
 			return known;
 		}
-		const at = Date.now();
-		if (topic) {
-			const packet: Packet = { at, letter: content, topic: topic.id, title: topic.title, ...(topic.via ? { via: topic.via } : {}) };
-			// 主题绑定与首封信在同一个事务中写入，重试不会另建主题。
-			this.journal.publish(packet, undefined, () => {
-				if (!bound) this.#topics.add(topic);
-			});
-		} else this.journal.publish({ at, content } satisfies Packet);
-		const result = this.#lookup(id);
-		ensure(result, "找不到已写入的信件");
-		return result;
+		// 主题绑定与首封信在同一个事务中写入，重试不会另建主题。
+		this.journal.send(content, topic, topic && !bound ? () => this.#topics.add(topic) : undefined);
+		return this.#written(id);
+	}
+	#written(id: string) {
+		const letter = this.journal.get(id)?.letter;
+		ensure(letter, "找不到已写入的信件");
+		return letter;
 	}
 	respond({ id, action, text, checklist }: Decision, session?: string) {
 		const visible = this.#visible(session);
-		const thread = this.#threads.get(id);
-		const letter = thread && visible(thread) && project(thread);
-		ensure(letter, "找不到原信");
-		ensure(this.#verified(thread), "无法核实该信的主题来源，不能处理");
-		ensure(this.#peers.includes(letter.from === this.#self ? letter.to : letter.from), "对方设备已不受信，不能再处理交接");
-		const existing = letter.steps.find((s) => s.from === this.#self && s.action === action);
+		const item = this.journal.get(id);
+		ensure(item && visible(item), "找不到原信");
+		ensure(item.verified, "无法核实该信的主题来源，不能处理");
+		const { latest } = item;
+		const sending = latest.from === this.journal.device;
+		ensure(this.journal.peers.includes(sending ? latest.to : latest.from), "对方设备已不受信，不能再处理交接");
+		const existing = latest.steps.find((s) => s.from === this.journal.device && s.action === action);
 		if (existing) {
 			ensure(existing.text === text && same(existing.checklist, checklist), "该步骤已确认，不能改写");
-			return letter;
+			return item.letter;
 		}
-		const { state, kind } = letter;
-		const sending = letter.from === this.#self;
-		const pending = state === "sent" || state === "received";
-		const handoff = kind === "handoff";
-		const permitted = {
-			reply: !sending && pending && !handoff,
-			decline: !sending && pending,
-			ready: !sending && pending && handoff,
-			release: sending && state === "ready",
-			take: !sending && state === "released",
-			return: !sending && state === "released",
-			cancel: sending && handoff && (pending || state === "ready"),
-		};
-		ensure(permitted[action], "当前设备或交接状态不允许该操作");
-		const step: Step = { from: this.#self, at: Date.now(), action, text, ...(checklist ? { checklist } : {}) };
+		ensure(permits(latest, action, sending), "当前设备或交接状态不允许该操作");
+		const step: Step = { from: this.journal.device, at: Date.now(), action, text, ...(checklist ? { checklist } : {}) };
 		validate(step);
-		const parent = parentOf(thread, action);
-		ensure(parent, "缺少上一条确认记录");
-		this.journal.publish({ id, step, parent } satisfies Packet);
-		const result = this.#lookup(id);
-		ensure(result, "找不到已写入的信件");
-		return result;
+		this.journal.respond(id, step);
+		return this.#written(id);
 	}
 	/** 按主题汇总对方的进展。单一信箱的信件归入空字符串。 */
 	#incoming() {
 		const found = new Map<string, string[]>();
-		for (const thread of this.#threads.values()) {
-			const letter = project(thread);
-			if (!letter || !this.#verified(thread)) continue;
+		for (const { latest: letter, verified } of this.journal.items()) {
+			if (!verified) continue;
 			const last = letter.steps.filter((s) => s.action !== "received").at(-1);
-			if ((last?.from ?? letter.from) === this.#self) continue;
+			if ((last?.from ?? letter.from) === this.journal.device) continue;
 			const topic = letter.topic ?? "";
 			const changes = found.get(topic) ?? [];
 			changes.push(`${letter.id}:${last?.action ?? "arrived"}`);
