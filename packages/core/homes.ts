@@ -90,8 +90,14 @@ export interface Hub<C extends Channel> {
 	/** 在开始联网前回放缓存。consume 同步更新本地视图，不在其中发信。 */
 	start(consume: (update: StoredUpdate<C>) => void, signal?: AbortSignal): Promise<void>;
 	afterPull?(): void;
+	/**
+	 * 本机记录未被接受，须按 id 撤回 seq 为 0 的临时视图。重启后不回放该记录。status 为 HTTP 状态码，0 表示未能写入本机缓存。
+	 * forget 被拒时仍在本机生效并继续重试，不触发此回调。
+	 */
+	onRejected?(item: StoredUpdate<C>, status: number): void;
 	/** 首次入队与 commit 在同一事务中完成。已有同键同内容时返回原记录，不再执行 commit。 */
 	publish(input: Submission<C>, commit?: () => void): StoredUpdate<C>;
+	/** 仅用于使用者手动同步，会清除状态中以前的拒绝提示。自动同步由 Hub 自行安排。 */
 	sync(): Promise<void>;
 	close(): Promise<void>;
 }

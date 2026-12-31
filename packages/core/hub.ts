@@ -1,0 +1,626 @@
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setImmediate as yieldThread } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
+import { checkDevice } from "./device.ts";
+import {
+	type ArchiveUpdate,
+	type Changes,
+	type Channel,
+	type DevicePresence,
+	type Hub,
+	homesPaths,
+	type MailUpdate,
+	type Receipt,
+	type StoredUpdate,
+	type Submission,
+} from "./homes.ts";
+
+export type HubConfig = { url: string; device: string; token: string };
+
+const pollMs = 30_000;
+const timeoutMs = 30_000;
+const maxBackoffMs = 60_000;
+const maxRequestBytes = 512 * 1024;
+const maxChangesBytes = 64 * 1024 * 1024;
+const maxReplyBytes = 1024 * 1024;
+const keyPattern = /^[A-Za-z0-9_-]{1,64}$/;
+/** 重试也不会成功的状态码。其他失败属于整个连接，保留队列等下一轮。 */
+const rejections: Record<number, string> = {
+	400: "内容格式或大小不符合要求",
+	403: "本设备无权提交该内容",
+	409: "编号已用于其他内容，或交接状态不符",
+	413: "内容超过大小上限",
+};
+
+/** 只带固定文字。底层错误可能含有请求头中的令牌，不能附在 cause 里。 */
+class HubIssue extends Error {
+	readonly offline: boolean;
+	constructor(message: string, offline = false) {
+		super(message);
+		this.offline = offline;
+	}
+}
+
+function check(value: unknown): HubConfig {
+	const { url, device, token } = (value ?? {}) as Partial<HubConfig>;
+	const parsed = typeof url === "string" && URL.canParse(url) ? new URL(url) : undefined;
+	const loopback = parsed?.hostname === "127.0.0.1" || parsed?.hostname === "[::1]";
+	if (!parsed || (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && loopback)))
+		throw new Error("服务地址必须使用 HTTPS，只有 127.0.0.1 和 [::1] 可以使用 HTTP");
+	if (parsed.href !== `${parsed.origin}/`) throw new Error("服务地址只能包含协议、主机和端口");
+	checkDevice(device);
+	if (typeof token !== "string" || !/^[\w-]{43}$/.test(token) || Buffer.from(token, "base64url").toString("base64url") !== token)
+		throw new Error("设备令牌格式错误");
+	return { url: parsed.origin, device, token };
+}
+
+/** 只有文件确实不存在时才返回 undefined。无法读取或内容无效时抛错，调用方不能据此改用旧模式。 */
+function readConfig(dir: string): HubConfig | undefined {
+	const path = join(dir, "homes.json");
+	try {
+		lstatSync(path);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw new Error("无法读取 Homes 配置");
+	}
+	let value: unknown;
+	try {
+		value = JSON.parse(readFileSync(path, "utf8"));
+	} catch {
+		throw new Error("无法读取 Homes 配置，请检查 homes.json 的内容和权限");
+	}
+	return check(value);
+}
+
+/** 供命令行显示，不含令牌。 */
+export function hubInfo(dir: string): Omit<HubConfig, "token"> | undefined {
+	const config = readConfig(dir);
+	return config && { url: config.url, device: config.device };
+}
+
+/** 缓存只能用于创建它的设备和服务，否则会把旧队列发给另一个身份。 */
+function assertBound(db: DatabaseSync, { url, device }: HubConfig, channel?: Channel) {
+	const row = db.prepare("SELECT url,device,channel FROM hub_state").get();
+	if (row && (row.url !== url || row.device !== device || (channel && row.channel !== channel)))
+		throw new Error("本机缓存属于另一台设备或另一个 Homes 服务，请先移走配置目录下的 homes.json 和 homes.sqlite");
+}
+
+/** 首次写入配置，或为同一设备更换令牌。不读取、不迁移 device.json 和 local.sqlite。 */
+export function configureHub(dir: string, config: HubConfig): void {
+	const next = check(config);
+	const prior = readConfig(dir);
+	if (prior && (prior.url !== next.url || prior.device !== next.device))
+		throw new Error("已配置另一台设备或另一个 Homes 服务，请先移走配置目录下的 homes.json 和 homes.sqlite");
+	const cache = join(dir, "homes.sqlite");
+	if (existsSync(cache)) {
+		const db = new DatabaseSync(cache, { readOnly: true });
+		try {
+			if (db.prepare("SELECT 1 FROM sqlite_schema WHERE name='hub_state'").get()) assertBound(db, next);
+		} finally {
+			db.close();
+		}
+	}
+	mkdirSync(dir, { mode: 0o700, recursive: true });
+	const path = join(dir, "homes.json");
+	const temp = `${path}.new`;
+	rmSync(temp, { force: true });
+	try {
+		writeFileSync(temp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600, flag: "wx", flush: true });
+		renameSync(temp, path);
+	} finally {
+		rmSync(temp, { force: true });
+	}
+}
+
+export function openHub<C extends Channel>(channel: C, dir: string): Hub<C> | undefined {
+	const config = readConfig(dir);
+	return config && new Client(channel, dir, config);
+}
+
+type Row = { id: string; key: string; device: string; seq: number; data: string };
+type Reply = { status: number; value?: unknown };
+const columns = "id,key,device,seq,data";
+
+function sessionOf(data: unknown): string | null {
+	const { session } = data as { session?: unknown };
+	return typeof session === "string" ? session : null;
+}
+
+/** hub_updates 中 seq 为 0 的记录就是发件队列，不另存一份。 */
+class Client<C extends Channel> implements Hub<C> {
+	readonly channel: C;
+	readonly db: DatabaseSync;
+	readonly device: string;
+	afterPull?: () => void;
+	onRejected?: (item: StoredUpdate<C>, status: number) => void;
+	readonly #url: string;
+	readonly #token: string;
+	readonly #stop = new AbortController();
+	readonly #invalid = new Set<string>();
+	#consume?: (update: StoredUpdate<C>) => void;
+	#online = false;
+	#task?: Promise<void>;
+	#again = false;
+	#timer?: NodeJS.Timeout;
+	#kick?: NodeJS.Immediate;
+	#socket?: WebSocket;
+	#failures = 0;
+	#problem = "";
+	#devices: DevicePresence[];
+	#last: number;
+	/** 本次同步中被拒绝的 forget。跳过它们以免阻塞其他内容，下次同步再试。 */
+	#held = new Set<string>();
+
+	constructor(channel: C, dir: string, config: HubConfig) {
+		this.channel = channel;
+		this.device = config.device;
+		this.#url = config.url;
+		this.#token = config.token;
+		const path = join(dir, "homes.sqlite");
+		closeSync(openSync(path, "a", 0o600));
+		this.db = new DatabaseSync(path, { timeout: 5000 });
+		try {
+			// 缓存是明文。禁录后须覆盖已删除的内容。
+			this.db.exec("PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;");
+			this.atomic(() => {
+				this.db.exec(`CREATE TABLE IF NOT EXISTS hub_state(slot INTEGER PRIMARY KEY CHECK(slot=1),url TEXT NOT NULL,device TEXT NOT NULL,channel TEXT NOT NULL,through INTEGER NOT NULL,last INTEGER NOT NULL,devices TEXT NOT NULL) STRICT;
+CREATE TABLE IF NOT EXISTS hub_updates(id TEXT PRIMARY KEY,key TEXT NOT NULL,device TEXT NOT NULL,seq INTEGER NOT NULL,kind TEXT NOT NULL,session TEXT,data TEXT NOT NULL) STRICT;
+CREATE INDEX IF NOT EXISTS hub_order ON hub_updates(seq);
+CREATE INDEX IF NOT EXISTS hub_session ON hub_updates(device,session) WHERE session IS NOT NULL;
+CREATE TABLE IF NOT EXISTS hub_rejected(id TEXT PRIMARY KEY,session TEXT,data TEXT NOT NULL,problem TEXT NOT NULL) STRICT;`);
+				assertBound(this.db, config, channel);
+				this.db.prepare("INSERT OR IGNORE INTO hub_state VALUES(1,?,?,?,0,0,'[]')").run(config.url, config.device, channel);
+			});
+			const state = this.db.prepare("SELECT last,devices FROM hub_state").get();
+			this.#last = Number(state?.last);
+			const known: DevicePresence[] = JSON.parse(String(state?.devices));
+			this.#devices = known.length ? known : [{ device: this.device, online: false, lastSeen: 0 }];
+		} catch (error) {
+			this.db.close();
+			throw error;
+		}
+	}
+
+	/** 离线时无法得知其他设备的状态，只保留上次的名单，一律显示为离线。 */
+	devices() {
+		return this.#devices.map((item) => ({ ...item, online: this.#online && item.online }));
+	}
+
+	status() {
+		const pending = Number(this.db.prepare("SELECT count(*) AS total FROM hub_updates WHERE seq=0").get()?.total);
+		const problem = this.#problem || this.#localProblem();
+		return {
+			device: this.device,
+			pending,
+			lastSync: this.#last,
+			problem,
+			status: this.#task ? ("syncing" as const) : problem ? ("error" as const) : ("ready" as const),
+		};
+	}
+	#localProblem() {
+		const held = [...this.#held].filter((id) => this.#find(id)?.seq === 0).length;
+		if (held) return `有 ${held} 项禁录未被 Homes 服务接受，本机已生效，将自动重试。`;
+		const rejected = this.db.prepare("SELECT count(*) AS total,problem,max(rowid) FROM hub_rejected").get();
+		if (rejected?.total)
+			return `有 ${rejected.total} 项内容被 Homes 服务拒绝，未送达。最近一项：${rejected.problem}。点击“立即同步”可清除此提示。`;
+		if (this.#invalid.size) return `有 ${this.#invalid.size} 项内容格式不正确，已跳过。`;
+		return "";
+	}
+
+	/** 可以嵌套，内层并入外层事务。 */
+	atomic(fn: () => void) {
+		if (this.db.isTransaction) {
+			fn();
+			return;
+		}
+		this.db.exec("BEGIN IMMEDIATE");
+		try {
+			fn();
+			this.db.exec("COMMIT");
+		} catch (error) {
+			if (this.db.isTransaction) this.db.exec("ROLLBACK");
+			throw error;
+		}
+	}
+
+	async start(consume: (update: StoredUpdate<C>) => void, signal?: AbortSignal) {
+		if (this.#consume) throw new Error("Homes 同步已启动");
+		signal?.throwIfAborted();
+		this.#consume = consume;
+		// 先按服务端顺序回放，再回放本机队列。数据较多时分批让出线程。
+		for (const [where, order] of [
+			["seq>?", "seq"],
+			["seq=0 AND rowid>?", "rowid"],
+		]) {
+			const page = this.db.prepare(
+				`SELECT rowid AS position,${columns} FROM hub_updates WHERE ${where} ORDER BY ${order} LIMIT 32`,
+			);
+			let after = 0;
+			for (;;) {
+				const rows = page.all(after) as (Row & { position: number })[];
+				for (const row of rows) {
+					this.#deliver(this.#decode(row));
+					after = order === "seq" ? row.seq : row.position;
+				}
+				if (rows.length < 32) break;
+				await yieldThread();
+				signal?.throwIfAborted();
+				this.#stop.signal.throwIfAborted();
+			}
+		}
+		signal?.addEventListener("abort", () => this.#halt(), { once: true, signal: this.#stop.signal });
+		void this.#trigger();
+	}
+
+	publish(input: Submission<C>, commit?: () => void): StoredUpdate<C> {
+		const consume = this.#consume;
+		if (!consume || this.#stop.signal.aborted) throw new Error("Homes 同步未启动或已关闭");
+		const { key } = input;
+		if (!keyPattern.test(key)) throw new Error("幂等键只接受 1 至 64 位英文字母、数字、下划线和短横线");
+		const text = JSON.stringify(input.data);
+		if (Buffer.byteLength(body(key, text)) > maxRequestBytes) throw new Error("内容超过 512 KiB 上限");
+		const update = this.#decode({ id: `${this.device}/${key}`, key, device: this.device, seq: 0, data: text });
+		const { id, data } = update;
+		const prior = this.#find(id);
+		if (prior) {
+			if (!same(prior.data, data)) throw new Error("该幂等键已用于其他内容");
+			return prior;
+		}
+		const session = sessionOf(data);
+		const forgotten = this.#forgotten(this.device, session);
+		if (forgotten) {
+			if (data.kind === "forget") return forgotten;
+			throw new Error("会话已永久禁录");
+		}
+		let consumed = false;
+		try {
+			this.atomic(() => {
+				this.db.prepare("DELETE FROM hub_rejected WHERE id=?").run(id);
+				this.#store(update);
+				commit?.();
+				consume(update);
+				consumed = true;
+			});
+		} catch (error) {
+			// 提交失败时记录并未入队，撤回刚更新的视图。
+			if (consumed) this.#retract(update, 0);
+			throw error;
+		}
+		// 调用方可能还在外层事务中，等它提交后再发送。连接失败期间由退避计时器重试。
+		if (!this.#failures)
+			this.#kick ??= setImmediate(() => {
+				this.#kick = undefined;
+				// 进行中的同步会在结束前检查队列，不需要再补一轮。
+				if (!this.#task) void this.#trigger();
+			});
+		return update;
+	}
+
+	/** 供使用者手动同步。使用者已看过状态，因此同时清除以前的拒绝记录，待发内容不受影响。自动同步不清除。 */
+	sync(): Promise<void> {
+		if (this.#consume && !this.#stop.signal.aborted) this.db.exec("DELETE FROM hub_rejected");
+		return this.#trigger();
+	}
+
+	/** 不会抛错，结果见 status。同步期间再次调用时，在同一个 Promise 内补做一轮。 */
+	#trigger(): Promise<void> {
+		if (!this.#consume || this.#stop.signal.aborted) return Promise.resolve();
+		if (this.#task) this.#again = true;
+		else
+			this.#task = this.#run().finally(() => {
+				this.#task = undefined;
+			});
+		return this.#task;
+	}
+
+	async close() {
+		this.#halt();
+		await this.#task;
+		if (this.db.isOpen) this.db.close();
+	}
+
+	#halt() {
+		this.#stop.abort();
+		clearTimeout(this.#timer);
+		clearImmediate(this.#kick);
+		this.#online = false;
+		this.#disconnect();
+	}
+
+	#schedule(delay: number) {
+		clearTimeout(this.#timer);
+		if (!this.#stop.signal.aborted) this.#timer = setTimeout(() => void this.#trigger(), delay);
+	}
+
+	async #run() {
+		// 让出一次，确保 #task 已赋值，再开始可能同步抛错的步骤。
+		await Promise.resolve();
+		this.#held.clear();
+		try {
+			do {
+				this.#again = false;
+				await this.#round();
+			} while (this.#again || this.#next(false));
+			this.#failures = 0;
+			this.#problem = "";
+			this.#watch();
+			this.#schedule(pollMs);
+		} catch (error) {
+			if (this.#stop.signal.aborted) return;
+			this.#failures++;
+			this.#online = false;
+			this.#problem = error instanceof HubIssue ? error.message : "同步未完成，请检查本机缓存和磁盘空间。将自动重试。";
+			// 网络中断后旧连接可能一直不报错。关闭它，恢复后重新建立。
+			if (error instanceof HubIssue && error.offline) this.#disconnect();
+			this.#schedule(Math.min(maxBackoffMs, 1000 * 2 ** (this.#failures - 1)) * (0.5 + Math.random() / 2));
+		}
+	}
+
+	async #round() {
+		await this.#identify();
+		// 禁录先于拉取和其他内容发送。
+		await this.#push(true);
+		await this.#pull();
+		let failure: unknown;
+		try {
+			this.afterPull?.();
+		} catch {
+			failure = new HubIssue("处理收到的内容时出错，将自动重试。");
+		}
+		await this.#push(false);
+		if (failure) throw failure;
+		this.#stop.signal.throwIfAborted();
+		this.#last = Date.now();
+		this.db.prepare("UPDATE hub_state SET last=?,devices=?").run(this.#last, JSON.stringify(this.#devices));
+	}
+
+	/** 收发之前先核对令牌对应的设备，防止误用其他设备的凭据。 */
+	async #identify() {
+		const list = expect(await this.#request(homesPaths.devices, maxReplyBytes));
+		if (!Array.isArray(list) || !list.every(validPresence)) throw new HubIssue("Homes 服务的响应格式不正确。");
+		if (list[0]?.device !== this.device) throw new HubIssue("Homes 令牌属于另一台设备，未收发任何内容。请重新配置。");
+		this.#devices = list.map(({ device, online, lastSeen }) => ({ device, online, lastSeen }));
+		this.#online = true;
+	}
+
+	async #pull() {
+		for (;;) {
+			const after = Number(this.db.prepare("SELECT through FROM hub_state").get()?.through);
+			const reply = await this.#request(`${homesPaths[this.channel]}?after=${after}`, maxChangesBytes);
+			const page = (reply.status === 409 ? undefined : expect(reply)) as Changes<C>;
+			// 服务端没有本机已收到的编号。自动重置游标可能把旧内容传给另一份数据，只能由使用者处理。
+			if (reply.status === 409 || (Number.isSafeInteger(page?.through) && page.through < after))
+				throw new HubIssue("Homes 服务的数据比本机缓存旧，可能已重置或恢复过旧数据，已暂停同步。");
+			if (!validChanges(page, after)) throw new HubIssue("Homes 服务的响应格式不正确。");
+			const fresh: StoredUpdate<C>[] = [];
+			const replaced: StoredUpdate<C>[] = [];
+			this.atomic(() => {
+				for (const item of page.items) {
+					const { id, key, device, seq, data } = item;
+					const prior = this.#find(id);
+					if (prior?.seq === seq) continue;
+					if (data.kind !== "forget" && this.#forgotten(device, sessionOf(data))) continue;
+					if (prior?.seq === 0 && !same(prior.data, data)) {
+						this.#refuse(prior, rejections[409]);
+						replaced.push(prior);
+					}
+					const update = { id, key, device, seq, data } as StoredUpdate<C>;
+					this.#store(update);
+					fresh.push(update);
+				}
+				this.db.prepare("UPDATE hub_state SET through=?").run(page.through);
+			});
+			for (const update of replaced) this.#retract(update, 409);
+			for (const update of fresh) this.#deliver(update);
+			if (!page.more) return;
+			await this.#push(true);
+		}
+	}
+
+	#next(urgent: boolean) {
+		const rows = this.db
+			.prepare(
+				`SELECT ${columns} FROM hub_updates WHERE seq=0 ${urgent ? "AND kind='forget'" : ""} ORDER BY kind<>'forget',rowid LIMIT ?`,
+			)
+			.all(this.#held.size + 1) as Row[];
+		return rows.find((row) => !this.#held.has(row.id));
+	}
+
+	async #push(urgent: boolean) {
+		for (;;) {
+			const row = this.#next(urgent);
+			if (!row) return;
+			const { id, key } = row;
+			const reply = await this.#request(homesPaths[this.channel], maxReplyBytes, body(key, row.data));
+			const problem = rejections[reply.status];
+			if (problem) {
+				// 等待响应期间，记录可能已因禁录被删除。
+				const update = this.#find(id);
+				if (update?.data.kind === "forget") this.#held.add(id);
+				else if (update) {
+					// 会话已在服务端禁录时只移除该页，不留正文，也不作为错误显示。
+					if (isForgotten(reply)) this.db.prepare("DELETE FROM hub_updates WHERE id=?").run(id);
+					else this.atomic(() => this.#refuse(update, problem));
+					this.#retract(update, reply.status);
+				}
+				continue;
+			}
+			const receipt = expect(reply) as Receipt;
+			if (receipt?.id !== id || !Number.isSafeInteger(receipt.seq) || receipt.seq < 1)
+				throw new HubIssue("Homes 服务的响应格式不正确。");
+			const saved = this.db.prepare("UPDATE hub_updates SET seq=? WHERE id=? AND seq=0").run(receipt.seq, id);
+			if (saved.changes) this.#deliver(this.#decode({ ...row, seq: receipt.seq }));
+		}
+	}
+
+	#decode(row: Row): StoredUpdate<C> {
+		const { id, key, device, seq } = row;
+		return { id, key, device, seq, data: JSON.parse(row.data) } as StoredUpdate<C>;
+	}
+	#find(id: string) {
+		const row = this.db.prepare(`SELECT ${columns} FROM hub_updates WHERE id=?`).get(id) as Row | undefined;
+		return row && this.#decode(row);
+	}
+	#forgotten(device: string, session: string | null) {
+		const row = this.db
+			.prepare(`SELECT ${columns} FROM hub_updates WHERE device=? AND session=? AND kind='forget'`)
+			.get(device, session) as Row | undefined;
+		return row && this.#decode(row);
+	}
+	/** 须在事务中调用。forget 同时清除该会话的正文、待发内容和重复的 forget。 */
+	#store({ id, key, device, seq, data }: StoredUpdate<C>) {
+		const session = sessionOf(data);
+		if (data.kind === "forget") {
+			this.db.prepare("DELETE FROM hub_updates WHERE device=? AND session=?").run(device, session);
+			if (device === this.device) this.db.prepare("DELETE FROM hub_rejected WHERE session=?").run(session);
+		}
+		this.db
+			.prepare("INSERT OR REPLACE INTO hub_updates VALUES(?,?,?,?,?,?,?)")
+			.run(id, key, device, seq, data.kind, session, JSON.stringify(data));
+	}
+	#refuse({ id, data }: StoredUpdate<C>, problem: string) {
+		this.db.prepare("DELETE FROM hub_updates WHERE id=?").run(id);
+		this.db.prepare("INSERT OR REPLACE INTO hub_rejected VALUES(?,?,?,?)").run(id, sessionOf(data), JSON.stringify(data), problem);
+	}
+	#retract(update: StoredUpdate<C>, status: number) {
+		try {
+			this.onRejected?.(update, status);
+		} catch {
+			this.#invalid.add(update.id);
+		}
+	}
+	/** 一条无效记录不能阻断其余内容。 */
+	#deliver(update: StoredUpdate<C>) {
+		try {
+			this.#consume?.(update);
+			this.#invalid.delete(update.id);
+		} catch {
+			this.#invalid.add(update.id);
+		}
+	}
+
+	async #request(path: string, limit: number, content?: string): Promise<Reply> {
+		const timeout = AbortSignal.timeout(timeoutMs);
+		const headers: Record<string, string> = { authorization: `Bearer ${this.#token}` };
+		if (content !== undefined) headers["content-type"] = "application/json";
+		let text: string;
+		let status: number;
+		try {
+			const response = await fetch(this.#url + path, {
+				method: content === undefined ? "GET" : "POST",
+				headers,
+				body: content,
+				redirect: "manual",
+				signal: AbortSignal.any([this.#stop.signal, timeout]),
+			});
+			status = response.status;
+			if (status !== 200 && status !== 409) {
+				await response.body?.cancel();
+				return { status };
+			}
+			const chunks: Uint8Array[] = [];
+			let size = 0;
+			for await (const chunk of response.body ?? []) {
+				size += chunk.byteLength;
+				if (size > limit) throw new HubIssue("Homes 服务的响应超过大小上限。");
+				chunks.push(chunk);
+			}
+			text = Buffer.concat(chunks).toString();
+		} catch (error) {
+			this.#stop.signal.throwIfAborted();
+			if (error instanceof HubIssue) throw error;
+			throw new HubIssue(timeout.aborted ? "Homes 请求超时，将自动重试。" : "无法连接 Homes 服务，将自动重试。", true);
+		}
+		try {
+			return { status, value: JSON.parse(text) };
+		} catch {
+			if (status !== 200) return { status };
+			throw new HubIssue("Homes 服务的响应格式不正确。");
+		}
+	}
+
+	/** 推送只触发拉取。连不上时不影响定时同步，下一轮成功后再尝试。 */
+	#watch() {
+		if (this.#socket || this.#stop.signal.aborted) return;
+		const socket = new WebSocket(this.#url.replace(/^http/, "ws") + homesPaths.watch);
+		this.#socket = socket;
+		let live = false;
+		const expire = setTimeout(() => {
+			if (!live && this.#socket === socket) this.#disconnect();
+		}, timeoutMs);
+		expire.unref();
+		socket.onopen = () => socket.send(JSON.stringify({ channel: this.channel, token: this.#token }));
+		socket.onmessage = ({ data }) => {
+			if (this.#socket !== socket || !wakes(data, this.channel)) return;
+			live = true;
+			// 连接失败或限流期间按退避时间重试。
+			if (!this.#failures) void this.#trigger();
+		};
+		socket.onerror = () => {};
+		socket.onclose = () => {
+			clearTimeout(expire);
+			if (this.#socket !== socket) return;
+			this.#socket = undefined;
+			if (live && !this.#failures) this.#schedule(1000 + Math.random() * 1000);
+		};
+	}
+	#disconnect() {
+		const socket = this.#socket;
+		this.#socket = undefined;
+		socket?.close();
+	}
+}
+
+/** 服务端会整理归档题名中的空白，拉回的题名可能与本机不同，因此归档只比较其余字段。 */
+function same(first: ArchiveUpdate | MailUpdate, second: ArchiveUpdate | MailUpdate) {
+	const plain = (data: typeof first) => (data.kind === "page" ? { ...data, title: undefined } : data);
+	return isDeepStrictEqual(plain(first), plain(second));
+}
+
+const body = (key: string, data: string) => `{"key":${JSON.stringify(key)},"data":${data}}`;
+
+function expect({ status, value }: Reply): unknown {
+	if (status === 200) return value;
+	if (status === 401) throw new HubIssue("Homes 令牌无效或已撤销，请重新配置。");
+	if (status === 403) throw new HubIssue("Homes 服务拒绝访问，请检查设备权限和反向代理。");
+	if (status === 429) throw new HubIssue("Homes 请求过于频繁，将自动重试。");
+	if (status >= 300 && status < 400) throw new HubIssue("Homes 地址发生重定向，未跟随。请检查地址。");
+	throw new HubIssue(`Homes 服务返回 ${status}，将自动重试。`);
+}
+
+function isForgotten({ status, value }: Reply) {
+	return status === 409 && (value as { error?: unknown } | undefined)?.error === "forgotten";
+}
+
+function validPresence(value: unknown): value is DevicePresence {
+	const { device, online, lastSeen } = (value ?? {}) as DevicePresence;
+	try {
+		checkDevice(device);
+	} catch {
+		return false;
+	}
+	return typeof online === "boolean" && Number.isSafeInteger(lastSeen) && lastSeen >= 0;
+}
+
+function validChanges(page: Changes<Channel>, after: number) {
+	if (!page || !Array.isArray(page.items) || typeof page.more !== "boolean" || !Number.isSafeInteger(page.through)) return false;
+	if (page.more && page.through === after) return false;
+	let last = after;
+	for (const item of page.items) {
+		if (!item || !Number.isSafeInteger(item.seq) || item.seq <= last || item.seq > page.through) return false;
+		if (typeof item.device !== "string" || typeof item.key !== "string" || item.id !== `${item.device}/${item.key}`) return false;
+		if (!item.data || typeof item.data !== "object" || typeof item.data.kind !== "string") return false;
+		last = item.seq;
+	}
+	return true;
+}
+
+function wakes(message: unknown, channel: Channel) {
+	try {
+		return typeof message === "string" && JSON.parse(message)?.channel === channel;
+	} catch {
+		return false;
+	}
+}

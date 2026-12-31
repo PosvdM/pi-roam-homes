@@ -1,16 +1,20 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { directory, init, load, pair, setAuth } from "./config.ts";
 import type { Service } from "./device.ts";
+import { configureHub, hubInfo } from "./hub.ts";
 
 declare const SERVICE: Service;
 async function main() {
 	const [cmd, root, ...args] = process.argv.slice(2);
 	const usage =
-		"用法：node setup.mjs init <Roam 数据目录> <设备名> <owner/repo 或 file:绝对路径> [密钥文件]，或 auth <数据目录> gh|token，或 info <数据目录>，或 trust <数据目录> <设备名> <公钥>，或 revoke <数据目录> <设备名>";
+		"用法：node setup.mjs homes <Roam 数据目录> <https://服务地址> <设备名> <令牌文件>，或 init <Roam 数据目录> <设备名> <owner/repo 或 file:绝对路径> [密钥文件]，或 auth <数据目录> gh|token，或 info <数据目录>，或 trust <数据目录> <设备名> <公钥>，或 revoke <数据目录> <设备名>";
 	if (!root) throw new Error(usage);
 	const dir = directory(SERVICE, root);
-	if (cmd === "init" && (args.length === 2 || args.length === 3)) {
+	if (cmd === "homes" && args.length === 3) {
+		const [url, device, source] = args;
+		configureHub(dir, { url, device, token: readFileSync(resolve(source), "utf8").trim() });
+	} else if (cmd === "init" && (args.length === 2 || args.length === 3)) {
 		const [device, dest, source] = args;
 		const target = dest.startsWith("file:") ? { folder: dest.slice(5) } : { repo: dest };
 		const cfg = init(SERVICE, dir, device, target, source ? readFileSync(resolve(source), "utf8").trim() : undefined);
@@ -23,6 +27,13 @@ async function main() {
 	else if (cmd === "revoke" && args.length === 1) pair(SERVICE, dir, args[0]);
 	else if (cmd === "auth" && args.length === 1 && (args[0] === "gh" || args[0] === "token")) await setAuth(SERVICE, dir, args[0]);
 	else if (cmd !== "info" || args.length !== 0) throw new Error(usage);
+	const homes = hubInfo(dir);
+	if (homes) {
+		console.log("配置目录：", dir, "\n同步方式：Homes 服务", homes.url, "\n设备名：", homes.device);
+		if (existsSync(resolve(dir, "device.json"))) console.log("GitHub 或文件夹模式的配置仍保留，当前不使用。");
+		if (cmd !== "info") console.log("请重启对应的 Roam 实例。");
+		return;
+	}
 	const cfg = load(SERVICE, dir)?.config;
 	if (!cfg) throw new Error("请先初始化");
 	console.log(
