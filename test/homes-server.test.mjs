@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { request } from "node:http";
+import { request, Server } from "node:http";
 import { connect } from "node:net";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -44,22 +44,34 @@ const errors = {
 	404: ["missing"],
 	405: ["method"],
 	409: ["conflict", "forgotten", "history_changed"],
+	428: ["checkpoint_required"],
 	429: ["busy"],
+	503: ["unavailable"],
 };
-/** checkpoint 是客户端已知的最大位置 { seq, anchor }。 */
-function client(home, device, token, checkpoint) {
+/**
+ * checkpoint 是客户端已知的最大位置 { seq, anchor }，默认没有历史，null 表示不发送水位。
+ * pull 指定 after 时，用此前收到的标识作为水位。
+ */
+function client(home, device, token, checkpoint = { seq: 0, anchor: "" }) {
+	const anchors = new Map();
+	const headerOf = ({ seq, anchor }) => (seq ? `${seq}:${anchor}` : "0");
 	const call = async (path, options = {}) => {
+		const sent = options.headers?.["x-homes-checkpoint"] ?? (checkpoint ? headerOf(checkpoint) : undefined);
 		const response = await fetch(home.url + path, {
 			redirect: "error",
 			...options,
 			headers: {
 				authorization: `Bearer ${token}`,
-				...(checkpoint ? { "x-homes-checkpoint": `${checkpoint.seq}:${checkpoint.anchor}` } : {}),
 				...options.headers,
+				...(sent === undefined ? {} : { "x-homes-checkpoint": sent }),
 			},
 		});
 		assert.equal(response.headers.get("x-homes-protocol"), "1");
 		assert.match(response.headers.get("content-type"), /^application\/json/);
+		const channel = /^\/v1\/(chronicle|courier)(\?|$)/.test(path) && ["GET", "POST"].includes(options.method ?? "GET");
+		const valid = /^(0|[1-9]\d{0,15}:[a-f0-9]{32})$/.test(sent) && Number.isSafeInteger(Number(sent.split(":")[0]));
+		const echoed = channel && valid && response.status !== 401;
+		assert.equal(response.headers.get("x-homes-checkpoint"), echoed ? sent : null, `${response.status} 应原样返回有效水位`);
 		const body = await response.json();
 		if (response.status !== 200) assert.ok(errors[response.status].includes(body.error), `${response.status} ${body.error}`);
 		return { status: response.status, body };
@@ -72,7 +84,13 @@ function client(home, device, token, checkpoint) {
 		call,
 		post,
 		knowing: (checkpoint) => client(home, device, token, checkpoint),
-		pull: async (channel, after = 0) => (await call(`/v1/${channel}?after=${after}`)).body,
+		async pull(channel, after = 0) {
+			const headers = after ? { "x-homes-checkpoint": headerOf({ seq: after, anchor: anchors.get(after) }) } : {};
+			const { status, body } = await call(`/v1/${channel}?after=${after}`, { headers });
+			assert.equal(status, 200, JSON.stringify(body));
+			anchors.set(body.through, body.anchor);
+			return body;
+		},
 		async send(key, data) {
 			const { status, body } = await post("courier", key, data);
 			assert.equal(status, 200, JSON.stringify(body));
@@ -229,13 +247,26 @@ test("拒绝错误结构、身份字段和超限内容，不写入任何记录",
 		assert.equal((await a.call("/v1/chronicle", { method: "POST", body })).status, 400);
 	for (const query of ["after=-1", "after=x", "after=1&after=2", "after=9007199254740993", "before=1", ""])
 		assert.equal((await a.call(`/v1/chronicle?${query}`)).status, 400, query);
-	assert.deepEqual(
-		await a.call("/v1/chronicle?after=1"),
-		{ status: 409, body: { error: "history_changed" } },
-		"游标超出服务端记录",
-	);
+	assert.equal((await a.call("/v1/chronicle?after=1")).status, 400, "没有历史时只能从 0 开始");
+	assert.deepEqual(await a.knowing({ seq: 1, anchor: "0".repeat(32) }).call("/v1/chronicle?after=1"), {
+		status: 409,
+		body: { error: "history_changed" },
+	});
 	const anchor = "0".repeat(32);
-	for (const value of ["", "1", "x", `0:${anchor}`, "1:", `1:${"A".repeat(32)}`, `1:${anchor}0`, `9007199254740993:${anchor}`]) {
+	assert.equal((await a.knowing({ seq: 1, anchor }).call("/v1/chronicle?after=2")).status, 400, "游标超出水位");
+	for (const value of [
+		"",
+		"00",
+		"0:",
+		"0, 0",
+		"1",
+		"x",
+		`0:${anchor}`,
+		"1:",
+		`1:${"A".repeat(32)}`,
+		`1:${anchor}0`,
+		`9007199254740993:${anchor}`,
+	]) {
 		const headers = { "x-homes-checkpoint": value };
 		const body = JSON.stringify({ key: "k", data: page(session) });
 		for (const options of [{ headers }, { headers, method: "POST", body }])
@@ -350,7 +381,7 @@ test("恢复旧库后，即使序号追平或超过，也拒绝见过后续历�
 		if (last === known.seq) await refused("序号追平");
 	}
 	await refused("序号超过");
-	assert.equal((await other.pull("chronicle", early.through)).items.length, last - early.through);
+	assert.equal((await other.call(`/v1/chronicle?after=${early.through}`)).body.items.length, last - early.through);
 	await home.stop();
 	await home.start();
 	await refused("再次重启");
@@ -413,12 +444,65 @@ test("水位在重试、重启和禁录后保持不变，也不透露其他设�
 	await check();
 	assert.deepEqual((await a.knowing(receipts[14]).post("chronicle", "forget", { kind: "forget", session })).body, forget);
 	assert.deepEqual((await a.knowing(receipts[14]).post("chronicle", "p1", page(session))).body, { error: "forgotten" });
-	const rest = await c.knowing({ seq: first.through, anchor: first.anchor }).pull("chronicle", first.through);
+	const rest = await c.pull("chronicle", first.through);
 	assert.deepEqual(
 		rest.items.map(({ id }) => id),
 		["desk/forget"],
 	);
 	assert.equal(rest.anchor, forget.anchor);
+});
+
+test("缺少水位的读写一律拒绝，不写入也不影响后续重试", async (t) => {
+	const {
+		home,
+		dir,
+		clients: [a, b],
+	} = await setup(t, "desk", "laptop");
+	const session = randomUUID();
+	await a.post("chronicle", "p", page(session));
+	const mail = await b.send("mail", letter("desk"));
+	const reply = { kind: "step", at, to: "laptop", letter: mail, parent: mail, action: "reply", text: "收到" };
+	const live = await watch(home, { channel: "chronicle", token: b.token });
+	await until(() => live.frames.length === 1, "应已认证");
+	const before = readSnapshot(dir);
+	const bare = a.knowing(null);
+	const missing = { status: 428, body: { error: "checkpoint_required" } };
+	const submissions = [
+		["chronicle", "new", page(session)],
+		["chronicle", "forget", { kind: "forget", session }],
+		["courier", "reply", reply],
+		["courier", "new", letter("laptop")],
+	];
+	for (const channel of ["chronicle", "courier"])
+		for (const query of ["", "?after=0", "?after=1", "?after=99", "?after=x"])
+			assert.deepEqual(await bare.call(`/v1/${channel}${query}`), missing);
+	for (const [channel, key, data] of [...submissions, ["chronicle", "p", page(session)]])
+		assert.deepEqual(await bare.post(channel, key, data), missing);
+	for (const body of ["{", "x".repeat(600 * 1024)])
+		assert.deepEqual(await bare.call("/v1/chronicle", { method: "POST", body }), missing, "先于正文校验");
+	assert.equal((await client(home, "desk", "x".repeat(43), null).call("/v1/chronicle")).status, 401, "未认证时仍返回 401");
+	assert.equal((await bare.call("/v1/devices")).status, 200);
+	assert.deepEqual(readSnapshot(dir), before);
+	assert.equal(live.frames.length, 1, "被拒绝的提交不发通知");
+	for (const [channel, key, data] of submissions) assert.equal((await a.post(channel, key, data)).status, 200, key);
+	live.socket.close();
+});
+
+test("系统分配到 fetch 禁用的端口时换一个", async (t) => {
+	const dir = join(workspace(t), "data");
+	const token = registerDevice(dir, "desk");
+	const { address } = Server.prototype;
+	const blocked = [6000, 10080];
+	const ports = t.mock.method(Server.prototype, "address", function () {
+		return { ...address.call(this), ...(blocked.length ? { port: blocked.shift() } : {}) };
+	});
+	const homes = await startHomes({ dir, port: 0 });
+	try {
+		assert.equal(ports.mock.callCount(), 3);
+		assert.equal((await client(homes, "desk", token).call("/v1/devices")).status, 200);
+	} finally {
+		await homes.close();
+	}
 });
 
 test("拒绝打开没有水位的旧版数据库，保留原有数据", async (t) => {
@@ -684,7 +768,10 @@ test("撤销立即生效，历史保留，换发的令牌不恢复旧连接", as
 	await until(() => live.frames.length === 1, "应已认证");
 
 	// 请求头已通过认证、正文尚未传完时撤销设备。
-	const upload = request(`${home.url}/v1/chronicle`, { method: "POST", headers: { authorization: `Bearer ${b.token}` } });
+	const upload = request(`${home.url}/v1/chronicle`, {
+		method: "POST",
+		headers: { authorization: `Bearer ${b.token}`, "x-homes-checkpoint": "0" },
+	});
 	const answered = once(upload, "response");
 	const body = JSON.stringify({ key: "late", data: page(randomUUID()) });
 	upload.write(body.slice(0, 20));
@@ -736,13 +823,37 @@ test("快照只读且不含凭据，服务停止后也能读取", async (t) => {
 	await home.start();
 });
 
+test("数据库被占用时返回 503 和原水位，日志不含内容，恢复后可以重试", async (t) => {
+	const logs = t.mock.method(console, "error", () => {});
+	const {
+		dir,
+		clients: [a],
+	} = await setup(t, "desk");
+	const { body: known } = await a.post("chronicle", "first", page(randomUUID()));
+	const data = page(randomUUID());
+	const holder = new DatabaseSync(join(dir, "homes-server.sqlite"));
+	try {
+		holder.exec("BEGIN IMMEDIATE");
+		const { status, body } = await a.knowing(known).post("chronicle", "busy", data);
+		assert.equal(status, 503);
+		assert.equal(body.error, "unavailable");
+	} finally {
+		holder.close();
+	}
+	assert.deepEqual(
+		logs.mock.calls.map((call) => call.arguments),
+		[["Homes 处理请求失败：ERR_SQLITE_ERROR 5"]],
+	);
+	assert.equal((await a.knowing(known).post("chronicle", "busy", data)).status, 200);
+});
+
 test("超出速率返回 429，其他设备不受影响", async (t) => {
 	const {
 		clients: [a, b],
 	} = await setup(t, "desk", "laptop");
 	const statuses = [];
 	for (let i = 0; i < 40; i++)
-		statuses.push(...(await Promise.all(Array.from({ length: 50 }, () => a.call("/v1/devices").then((r) => r.status)))));
+		statuses.push(...(await Promise.all(Array.from({ length: 50 }, () => a.call("/v1/chronicle").then((r) => r.status)))));
 	assert.deepEqual([...new Set(statuses)].sort(), [200, 429]);
 	assert.equal((await b.call("/v1/devices")).status, 200);
 });

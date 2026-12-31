@@ -143,15 +143,14 @@ function parseMail(input) {
 }
 
 /**
- * 客户端已知的最大位置及其标识。没有请求头时返回 undefined，此时无法发现服务端数据已回退。
- * @param {string|string[]|undefined} header @returns {{seq:number,anchor:string}|undefined}
+ * 客户端已知的最大位置及其标识，"0" 表示没有历史。
+ * @param {string|string[]|undefined} header @returns {{seq:number,anchor:string}|undefined} 缺少或格式错误时返回 undefined。
  */
 export function parseCheckpoint(header) {
-	if (header === undefined) return;
+	if (header === "0") return { seq: 0, anchor: "" };
 	const [, position, anchor] = /^([1-9]\d{0,15}):([a-f0-9]{32})$/.exec(String(header)) ?? [];
 	const seq = Number(position);
-	need(anchor && Number.isSafeInteger(seq), "同步水位格式错误");
-	return { seq, anchor };
+	return Number.isSafeInteger(seq) ? { seq, anchor } : undefined;
 }
 
 /**

@@ -19,6 +19,10 @@ const maxWatches = 16;
 const authTimeout = 5000;
 const heartbeat = 30_000;
 const seenInterval = 60_000;
+/** fetch 拒绝连接这些端口。系统分配的端口不会低于 1024，因此省略更低的部分。 */
+const blockedPorts = new Set([
+	1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+]);
 
 /** @param {string} dir @param {string} device @returns {string} 令牌只在此时返回，库中仅保存哈希。 */
 export function registerDevice(dir, device) {
@@ -108,19 +112,26 @@ class Homes {
 		budget.left--;
 	}
 
-	/** @param {import("node:http").IncomingMessage} request */
-	async #answer(request) {
+	/** @param {import("node:http").IncomingMessage} request @param {import("node:http").ServerResponse} response */
+	async #answer(request, response) {
 		if (request.headers.origin !== undefined) throw new Refusal(403, "不接受浏览器跨站请求");
 		const [path, query, ...rest] = (request.url ?? "").split("?");
 		const channel = path === homesPaths.chronicle ? "chronicle" : path === homesPaths.courier ? "courier" : undefined;
 		if (!channel && path !== homesPaths.devices) throw new Refusal(404, "接口不存在");
 		const token = /^Bearer ([\w-]+)$/i.exec(request.headers.authorization ?? "")?.[1];
 		const { device, grant } = this.#store.login(token);
+		const { method } = request;
+		const proof = request.headers["x-homes-checkpoint"];
+		const checkpoint = channel && (method === "GET" || method === "POST") ? parseCheckpoint(proof) : undefined;
+		// 成功和出错时都原样返回，客户端据此确认反向代理没有丢弃或改写该请求头。
+		if (checkpoint) response.setHeader("x-homes-checkpoint", String(proof));
 		this.#spend(grant);
 		this.#saw(device);
-		const { method } = request;
 		if (method !== "GET" && !(channel && method === "POST")) throw new Refusal(405, "请求方法不受支持");
-		const checkpoint = channel && parseCheckpoint(request.headers["x-homes-checkpoint"]);
+		if (channel && !checkpoint) {
+			if (proof === undefined) throw new Refusal(428, "请求缺少同步水位", "checkpoint_required");
+			throw new Refusal(400, "同步水位格式错误");
+		}
 		if (channel && method === "GET") {
 			if (rest.length) throw new Refusal(400, "同步游标格式错误");
 			return this.#store.changes(device, channel, afterOf(query ?? "after=0"), checkpoint);
@@ -149,7 +160,7 @@ class Homes {
 		let status = 200;
 		let body;
 		try {
-			body = await this.#answer(request);
+			body = await this.#answer(request, response);
 		} catch (error) {
 			if (request.destroyed && !request.complete) return;
 			if (error instanceof Refusal) ({ status, body } = error);
@@ -294,7 +305,7 @@ class Homes {
 	}
 }
 
-/** @param {{dir:string,port?:number}} options @returns {Promise<{url:string,close():Promise<void>}>} */
+/** port 为 0 时由系统分配。 @param {{dir:string,port?:number}} options @returns {Promise<{url:string,close():Promise<void>}>} */
 export async function startHomes({ dir, port = 8787 }) {
 	const homes = new Homes(dir);
 	const server = createServer(
@@ -303,14 +314,21 @@ export async function startHomes({ dir, port = 8787 }) {
 	);
 	server.maxConnections = 256;
 	server.on("upgrade", (request, socket, head) => homes.upgrade(request, socket, head));
-	try {
-		await new Promise((resolve, reject) => {
+	const listen = () =>
+		new Promise((resolve, reject) => {
 			server.once("error", reject);
 			server.listen(port, "127.0.0.1", () => {
 				server.off("error", reject);
-				resolve(undefined);
+				resolve(/** @type {import("node:net").AddressInfo} */ (server.address()).port);
 			});
 		});
+	let bound;
+	try {
+		bound = await listen();
+		for (let retry = 0; port === 0 && blockedPorts.has(bound) && retry < 20; retry++) {
+			await new Promise((resolve) => server.close(resolve));
+			bound = await listen();
+		}
 	} catch (error) {
 		homes.stop();
 		homes.close();
@@ -329,7 +347,7 @@ export async function startHomes({ dir, port = 8787 }) {
 		homes.close();
 	};
 	return {
-		url: `http://127.0.0.1:${/** @type {import("node:net").AddressInfo} */ (server.address()).port}`,
+		url: `http://127.0.0.1:${bound}`,
 		close() {
 			closing ??= shutdown();
 			return closing;

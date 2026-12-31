@@ -6,7 +6,7 @@ import { checkDevice } from "../../packages/core/device.ts";
 import { originOf, Refusal } from "./protocol.mjs";
 
 /** @typedef {import("../../packages/core/homes.ts").Channel} Channel */
-/** @typedef {{seq:number,anchor:string}|undefined} Checkpoint */
+/** @typedef {{seq:number,anchor:string}} Checkpoint */
 
 const version = 2;
 const file = (dir) => join(dir, "homes-server.sqlite");
@@ -108,13 +108,13 @@ export class Store {
 		return this.#db.prepare("SELECT name,seen FROM devices WHERE token IS NOT NULL ORDER BY name").all();
 	}
 
-	/** @param {number} seq @returns {string} 没有该位置时为空。 */
+	/** @param {number} seq @returns {string} 没有该位置时为空，seq 为 0 时也是如此。 */
 	#anchor(seq) {
 		return this.#db.prepare("SELECT anchor FROM updates WHERE seq=?").get(seq)?.anchor ?? "";
 	}
 	/** 须在读写所用的事务内调用。 @param {Checkpoint} checkpoint */
 	#verify(checkpoint) {
-		if (checkpoint && this.#anchor(checkpoint.seq) !== checkpoint.anchor) throw changed();
+		if (this.#anchor(checkpoint.seq) !== checkpoint.anchor) throw changed();
 	}
 
 	/**
@@ -226,11 +226,10 @@ export class Store {
 
 	/** @param {string} device @param {Channel} channel @param {number} after @param {Checkpoint} checkpoint */
 	changes(device, channel, after, checkpoint) {
-		if (checkpoint && after > checkpoint.seq) throw new Refusal(400, "同步游标超出已知水位");
+		if (after > checkpoint.seq) throw new Refusal(400, "同步游标超出已知水位");
 		return transaction(this.#db, "BEGIN", () => {
 			this.#verify(checkpoint);
 			const last = Number(this.#db.prepare("SELECT max(seq) AS last FROM updates").get().last ?? 0);
-			if (after > last) throw changed();
 			const page = (items, through, more) => ({ items, through, anchor: this.#anchor(through), more });
 			const rows = this.#db
 				.prepare(
