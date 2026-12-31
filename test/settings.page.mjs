@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import test, { after, before } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { BACKGROUND_CONTEXT as ctx, until } from "@earendil-works/pi-roam/v1";
+import { BACKGROUND_CONTEXT as ctx, LocaleChoice, until } from "@earendil-works/pi-roam/v1";
 import { OneThing } from "@earendil-works/pi-roam/v1/server";
 import { openPage, owner, PHONE, thingsStore } from "@earendil-works/pi-roam/v1/testing";
 import { Archive } from "../packages/chronicle/contract.ts";
@@ -35,9 +35,9 @@ export default defineFacet((host) => {
 			{ device: "desk-main", online: true, lastSeen: started },
 			{ device: "laptop-work-long-device-name-01", online: false, lastSeen: started - 3_600_000 },
 		],
-		grants: [],
+		grants: [{ session: "22222222-2222-4222-8222-222222222222", archive: "new", read: false }],
 		defaults: { archive: false, read: false },
-		progress: { total: 0, done: 0, failed: 0, running: false },
+		progress: { total: 1, done: 0, failed: 1, running: false },
 	};
 	thingServer(host, Archive, {
 		implement: () => ({
@@ -54,7 +54,10 @@ export default defineFacet((host) => {
 				state = { ...state, grants: state.grants.filter((g) => g.session !== session) };
 				return state;
 			},
-			rescan: async () => state,
+			rescan: async () => {
+				state = { ...state, progress: { total: 1, done: 1, failed: 0, running: false } };
+				return state;
+			},
 			forget: async ({ session }) => {
 				state = { ...state, grants: state.grants.filter((g) => g.session !== session) };
 				return state;
@@ -376,7 +379,18 @@ async function settingsHelper(page) {
 	const shoot = async (name) => {
 		if (process.env.SETTINGS_SHOTS) await b.screenshot(join(process.env.SETTINGS_SHOTS, `${name}.png`));
 	};
-	return { entries, list, fits, unchecked, enable, shoot };
+	const setLocale = async (pick) => {
+		const client = await server.client(page.as, ctx);
+		try {
+			await client.root(async (host) => {
+				const choice = await host.get(LocaleChoice, {});
+				await choice.choose(pick, host);
+			}, ctx);
+		} finally {
+			await client.close(ctx);
+		}
+	};
+	return { entries, list, fits, unchecked, enable, shoot, setLocale };
 }
 
 test("手机设置页同时列出编年史和信使，初始化前后显示对应状态", async (t) => {
@@ -460,10 +474,10 @@ test("手机设置页模拟 Homes 状态时显示接入方式、设备在线状�
 	);
 	t.after(() => page.close(ctx));
 	const { browser: b, server } = page;
-	const { entries, list, fits, unchecked, enable, shoot } = await settingsHelper(page);
+	const { entries, list, fits, unchecked, enable, shoot, setLocale } = await settingsHelper(page);
 	const [chronicleEntry, courierEntry] = entries;
 
-	// 1. 编年史 Homes 模式：接入方式、设备在线/离线状态、离线队列与同步延迟、全局未开前排除会话、明文与 Git 历史风险确认。
+	// 1. 编年史 Homes 模式：接入方式、设备在线/离线状态、离线队列与同步延迟、被拒手动授权会话的扫描进度与仅新消息无标题文案（中英）、全局未开前排除会话、明文与 Git 历史风险确认。
 	await list();
 	await b.click(chronicleEntry.row);
 	await b.settled('[data-chronicle-status="ready"]');
@@ -481,6 +495,42 @@ test("手机设置页模拟 Homes 状态时显示接入方式、设备在线状�
 	assert.doesNotMatch(chronicleText, /homes\.json|homes\.sqlite|Bearer /i);
 	await fits();
 	await shoot("chronicle-homes");
+
+	// 全局归档关闭时，若存在提交被拒的手动授权会话，仍显示扫描进度与重试按钮，且中英文案不再误称“不含手动授权”。
+	await setLocale("zh-Hans");
+	await b.wait(`document.querySelector('[data-chronicle-progress="failed"]')?.innerText?.includes('扫描进度')`);
+	const progressZhFailed = await b.evaluate("document.querySelector('[data-chronicle-progress=\"failed\"]')?.innerText ?? ''");
+	assert.match(progressZhFailed, /含提交被拒的会话/);
+	assert.doesNotMatch(progressZhFailed, /不含手动授权|全局扫描进度/);
+	await setLocale("en");
+	await b.wait(`document.querySelector('[data-chronicle-progress="failed"]')?.innerText?.includes('Scan progress')`);
+	const progressEnFailed = await b.evaluate("document.querySelector('[data-chronicle-progress=\"failed\"]')?.innerText ?? ''");
+	assert.match(progressEnFailed, /including refused submissions/);
+	assert.doesNotMatch(progressEnFailed, /excluding manual grants|global defaults only|Global scan progress/i);
+	await b.click("[data-chronicle-rescan]");
+	await b.wait(`document.querySelector('[data-chronicle-progress="idle"]')?.innerText?.includes('Scan finished.')`);
+	const progressEnDone = await b.evaluate("document.querySelector('[data-chronicle-progress=\"idle\"]')?.innerText ?? ''");
+	assert.doesNotMatch(progressEnDone, /excluding manual grants|global defaults only/i);
+	await setLocale("zh-Hans");
+	await b.wait(`document.querySelector('[data-chronicle-progress="idle"]')?.innerText?.includes('本轮扫描已完成')`);
+	const progressZhDone = await b.evaluate("document.querySelector('[data-chronicle-progress=\"idle\"]')?.innerText ?? ''");
+	assert.doesNotMatch(progressZhDone, /不含手动授权|全局扫描进度/);
+	await fits();
+
+	// 仅新消息模式在中英文设置页均说明不附带会话标题。
+	const newGrantSession = "22222222-2222-4222-8222-222222222222";
+	await b.click(`[data-chronicle-grant="${newGrantSession}"]`);
+	await b.settled('[data-chronicle-archive="new"]');
+	await b.wait(`document.querySelector('[data-chronicle-archive="new"]')?.innerText?.includes('不附带会话标题')`);
+	await fits();
+	await setLocale("en");
+	await b.wait(`document.querySelector('[data-chronicle-archive="new"]')?.innerText?.includes('without session titles')`);
+	await fits();
+	await setLocale("zh-Hans");
+	await b.wait(`document.querySelector('[data-chronicle-archive="new"]')?.innerText?.includes('不附带会话标题')`);
+	await b.escape();
+	await b.wait(`!document.querySelector('[data-chronicle-inherit]')`);
+	await setLocale(null);
 
 	// 点击立即同步，队列清空且延迟回到正常。
 	await b.click("[data-chronicle-sync]");
