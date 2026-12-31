@@ -6,7 +6,7 @@
 
 - `packages/chronicle`、`packages/courier`：各自声明 Pi Roam 1.12 的契约、设置页、服务端与工作进程。
 - `packages/core`：内部公共源码目录，不是插件。`homes.ts` 定义 Homes 服务、两个插件与备份脚本共用的纯 TypeScript 类型、路径常量（`homesPaths`）及北京时间换算函数 `archiveTime`；`hub.ts` 提供 Homes 客户端本地缓存与离线队列封装；其余模块实现旧模式配置、加密分块、GitHub 传输、本地目录传输与通用策略。修改公共代码后须检查两个插件包与 Homes 服务。
-- `services/homes`：独立运行的常驻 Homes 服务（`server.mjs`、`store.mjs`、`protocol.mjs`）和可读 Markdown 私有备份脚本（`backup.mjs`、`github.mjs`、`markdown.mjs`），运行环境为 Node.js 26.15.1 或更高版本。服务端与备份脚本依赖 Node.js 内置模块、`ws`（`8.23.2`）以及 `packages/core/` 中的共用 TypeScript 模块（`homes.ts`、`device.ts`、`remote.ts`）。协议与安全运维见 [Homes 服务与备份](homes.md)。备份推送通过 Git Trees API 批量内联写入文本内容，减少写入请求次数。
+- `services/homes`：独立运行的常驻 Homes 服务（`server.mjs`、`store.mjs`、`protocol.mjs`）和可读 Markdown 私有备份脚本（`backup.mjs`、`github.mjs`、`markdown.mjs`），运行环境为 Node.js 26.15.1 或更高版本。服务端与备份脚本依赖 Node.js 内置模块、`ws`（`8.23.2`）以及 `packages/core/` 中的共用 TypeScript 模块（`homes.ts`、`device.ts`、`remote.ts`）。协议与安全运维见 [Homes 服务与备份](homes.md)。备份推送通过 Git Trees API 分批内联写入文本内容（超大文件仍通过单文件 Blob 接口上传），减少写入请求次数。
 
 `scripts/build.mjs` 把每个插件引用的公共源码复制到各自的 `core/`，改写相对路径，附上 `configuration.md` 和 `homes.md`，生成包清单和 `setup.mjs`。插件以 TypeScript 源码交付，Roam 负责加载。`setup.mjs` 由 esbuild 独立打包，只依赖 Node.js。源目录不能直接安装。
 
@@ -33,7 +33,7 @@ Homes 服务端实现、HTTP/WS 协议、水位校验与备份格式见 [Homes �
 - **`hub.sync()` 约定**：`hub.sync()` 只供设置页的“立即同步”按钮主动调用。它会清除 `hub_rejected` 中的先前拒绝提示并触发一轮同步，**不清除待发送队列，不清除尚未确认的禁录，也不会解除因历史分叉触发的持久暂停**。自动同步（含 `publish` 自动触发、WS 唤醒和 30 秒定时拉取）由 Hub 内部调度，不调用 `hub.sync()`。编年史和信使仅在各自的 `sync` RPC 中调用 `hub.sync()`。
 - **水位证明与持久暂停**：
   - 服务端在每次 `Receipt` 与 `Changes` 成功响应中返回 `anchor: string`（32 位小写 hex 持久位置标识，`through = 0` 时为空串）。客户端持久化见过的最大水位 `seq + anchor`（包含已送达的 `POST` 回执，允许大于已读游标），并在 `/v1/chronicle` 和 `/v1/courier` 的 `GET`/`POST` 请求中附带 `X-Homes-Checkpoint: <seq>:<anchor>`（不附在 `/v1/devices` 与 `/v1/watch`）。
-  - 服务端在读写同一事务内先于幂等、禁录和交接状态核对水位；水位缺失、不符或 `after > last` 时返回 `409` JSON `{"error":"history_changed"}`（带 `X-Homes-Protocol: 1`）。
+  - 服务端允许首次请求或独立脚本不带 `X-Homes-Checkpoint` 请求头；携带无效格式水位头（或 `GET` 中 `after` 大于水位 `seq`）返回 `400`（`invalid`）。携带有效格式水位头时，服务端在读写同一事务内先于幂等、禁录和交接状态核对：若库中对应序号记录不存在或位置标识不符，以及 `after > last`，均返回 `409` JSON `{"error":"history_changed"}`（带 `X-Homes-Protocol: 1`）。
   - 客户端收到确证的 `history_changed` 或水位回退时，保留待发送队列并持久暂停自动收发；重启、换令牌或“立即同步”均不自动解封。人工在停机并保护原缓存后执行 `node setup.mjs resume DATA`，仅在重新验证设备与水位匹配后才解除暂停。
 - **队列与协议错误处理**：
   - 服务端业务错误均携带 `X-Homes-Protocol: 1` 并返回匹配的 JSON 错误码（`400 invalid`、`401 unauthorized`、`403 forbidden`、`409 conflict/forgotten/history_changed`）。
