@@ -379,7 +379,18 @@ async function settingsHelper(page) {
 	const shoot = async (name) => {
 		if (process.env.SETTINGS_SHOTS) await b.screenshot(join(process.env.SETTINGS_SHOTS, `${name}.png`));
 	};
+	const typeSession = async (selector, value) => {
+		await b.type(selector, value);
+		// 输入会话后异步查询目标名称，中英文校验结果可能折行并推移下方按钮，等该输入行更新完说明再继续操作。
+		const at = JSON.stringify(selector);
+		const wanted = JSON.stringify(value);
+		await b.wait(
+			`(() => { const input = document.querySelector(${at}); if (!input || input.value !== ${wanted}) return false; const text = input.labels?.[0]?.innerText ?? ""; return !text.includes("/w/…/UUID") && /在本机找不到此会话|was not found on this Pi|会话：|Session:|此链接指向工作区|points to a workspace|link is to a workspace|已绑定到主题|Already bound to topic/i.test(text); })()`,
+		);
+	};
+	let defaultLang;
 	const setLocale = async (pick) => {
+		defaultLang ??= await b.evaluate("document.documentElement.lang");
 		const client = await server.client(page.as, ctx);
 		try {
 			await client.root(async (host) => {
@@ -389,8 +400,10 @@ async function settingsHelper(page) {
 		} finally {
 			await client.close(ctx);
 		}
+		const wanted = pick ?? defaultLang;
+		if (wanted) await b.wait(`document.documentElement.lang === ${JSON.stringify(wanted)}`);
 	};
-	return { entries, list, fits, unchecked, enable, shoot, setLocale };
+	return { entries, list, fits, unchecked, enable, shoot, typeSession, setLocale };
 }
 
 test("手机设置页同时列出编年史和信使，初始化前后显示对应状态", async (t) => {
@@ -474,7 +487,7 @@ test("手机设置页模拟 Homes 状态时显示接入方式、设备在线状�
 	);
 	t.after(() => page.close(ctx));
 	const { browser: b, server } = page;
-	const { entries, list, fits, unchecked, enable, shoot, setLocale } = await settingsHelper(page);
+	const { entries, list, fits, unchecked, enable, shoot, typeSession, setLocale } = await settingsHelper(page);
 	const [chronicleEntry, courierEntry] = entries;
 
 	// 1. 编年史 Homes 模式：接入方式、设备在线/离线状态、离线队列与同步延迟、被拒手动授权会话的扫描进度与仅新消息无标题文案（中英）、全局未开前排除会话、明文与 Git 历史风险确认。
@@ -540,7 +553,7 @@ test("手机设置页模拟 Homes 状态时显示接入方式、设备在线状�
 
 	// 全局归档未开时先排除敏感会话（无需弹窗确认）。
 	const excludedSession = "11111111-1111-4111-8111-111111111111";
-	await b.type("[data-chronicle-session]", excludedSession);
+	await typeSession("[data-chronicle-session]", excludedSession);
 	await b.click("[data-chronicle-add-save]");
 	await b.wait(`document.querySelector('[data-chronicle-grant="${excludedSession}"]')?.checkVisibility()`);
 	await fits();
@@ -594,7 +607,7 @@ test("手机设置页模拟 Homes 状态时显示接入方式、设备在线状�
 	await b.click(`[data-courier-topic="${topicId}"]`);
 	await b.settled("[data-courier-topic-session]");
 	await fits();
-	await b.type("[data-courier-topic-session]", nextSession);
+	await typeSession("[data-courier-topic-session]", nextSession);
 	await b.click("[data-courier-topic-save]");
 	await b.settled("[data-courier-topic-confirm]");
 	const rebindConfirmText = await b.evaluate("document.querySelector('[data-courier-topic-confirm]')?.innerText ?? ''");
@@ -624,7 +637,7 @@ test("手机设置页在 Homes 就绪停留期间定期刷新状态，不误报�
 	);
 	t.after(() => page.close(ctx));
 	const { browser: b, server } = page;
-	const { entries, list, fits, unchecked } = await settingsHelper(page);
+	const { entries, list, fits, unchecked, typeSession } = await settingsHelper(page);
 	const [chronicleEntry, courierEntry] = entries;
 
 	// 1. 编年史：停留超过延迟告警阈值（700ms），不误报延迟、自动看到新在线状态与队列清零，同时保留草稿与确认框。
@@ -634,7 +647,7 @@ test("手机设置页在 Homes 就绪停留期间定期刷新状态，不误报�
 	await b.wait(`document.querySelector('[data-chronicle-transport="homes"]')?.checkVisibility()`);
 	await b.wait(`document.querySelector('[data-chronicle-sync-lag="fresh"]')?.checkVisibility()`);
 	const draftSession = "11111111-1111-4111-8111-111111111111";
-	await b.type("[data-chronicle-session]", draftSession);
+	await typeSession("[data-chronicle-session]", draftSession);
 	await unchecked("[data-chronicle-global-archive]");
 	await b.click("[data-chronicle-global-archive]");
 	await b.settled("[data-chronicle-global-confirm]");
@@ -697,7 +710,7 @@ test("手机设置页在 Homes 就绪停留期间定期刷新状态，不误报�
 	const nextSession = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 	await b.click(`[data-courier-topic="${topicId}"]`);
 	await b.settled("[data-courier-topic-session]");
-	await b.type("[data-courier-topic-session]", nextSession);
+	await typeSession("[data-courier-topic-session]", nextSession);
 	await b.click("[data-courier-topic-save]");
 	await b.settled("[data-courier-topic-confirm]");
 	await sleep(1000);

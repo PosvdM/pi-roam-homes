@@ -834,7 +834,7 @@ test("Homes 真实反代去头与恢复两向透传：缺请求头 428 不发生
 	});
 	let desk = await fx.openClient("desk", "chronicle", { url: proxy.url });
 	let laptop = await fx.openClient("laptop", "chronicle");
-	desk.hub.publish(pageSubmission(s1, 1, "首次请求去头保护-云杉", "strip-req-initial"));
+	desk.hub.publish(pageSubmission(s1, 1, "首次请求去头保护", "strip-req-initial"));
 	await desk.hub.sync();
 	assert.equal(desk.hub.status().status, "error");
 	assert.equal(desk.hub.status().pending, 1, "428 缺头应视为临时代理错误并保留队列");
@@ -856,7 +856,7 @@ test("Homes 真实反代去头与恢复两向透传：缺请求头 428 不发生
 	// 2. 已有历史水位后：分别测试反代剥离请求头、剥离响应回传头、篡改响应回传头，均不得写入新页也不得推进游标。
 	laptop.hub.publish(pageSubmission(s2, 1, "对端消息-反代去头前", "lap-before-strip"));
 	await laptop.hub.sync();
-	desk.hub.publish(pageSubmission(s1, 2, "已有历史去头保护-云杉", "strip-after-history"));
+	desk.hub.publish(pageSubmission(s1, 2, "已有历史去头保护", "strip-after-history"));
 
 	for (const scenario of [
 		{
@@ -911,7 +911,7 @@ test("Homes 真实反代去头与恢复两向透传：缺请求头 428 不发生
 	assert.equal(laptop.seen.has("desk/strip-after-history"), true);
 
 	// 3. 仅 POST 响应剥离 X-Homes-Checkpoint：客户端不得确认回执，恢复两向透传后幂等重试确认完成。
-	desk.hub.publish(pageSubmission(s1, 3, "回执漏回传保护-云杉", "strip-res-post-only"));
+	desk.hub.publish(pageSubmission(s1, 3, "回执漏回传保护", "strip-res-post-only"));
 	proxy.setRewrite({
 		onResponse(req, _upRes, resHeaders) {
 			if (req.method === "POST") delete resHeaders["x-homes-checkpoint"];
@@ -930,7 +930,7 @@ test("Homes 真实反代去头与恢复两向透传：缺请求头 428 不发生
 	// 4. 持久暂停状态下，反代去头（428 或去响应头）与随后恢复两向透传均不得解除暂停，也不得发生写入。
 	await laptop.close();
 	fx.backup();
-	desk.hub.publish(pageSubmission(s1, 4, "暂停前推进历史-云杉", "before-pause-4"));
+	desk.hub.publish(pageSubmission(s1, 4, "暂停前推进历史", "before-pause-4"));
 	await desk.hub.sync();
 	assert.equal(desk.hub.status().status, "ready");
 	await desk.close();
@@ -943,7 +943,7 @@ test("Homes 真实反代去头与恢复两向透传：缺请求头 428 不发生
 	await laptop.hub.sync();
 
 	desk = await fx.openClient("desk", "chronicle", { url: proxy.url, configure: false });
-	desk.hub.publish(pageSubmission(s1, 5, "暂停期间去头待发-云杉", "strip-paused-5"));
+	desk.hub.publish(pageSubmission(s1, 5, "暂停期间去头待发", "strip-paused-5"));
 	await desk.hub.sync();
 	assert.equal(desk.hub.status().status, "error");
 	assert.equal(desk.hub.status().pending, 1);
