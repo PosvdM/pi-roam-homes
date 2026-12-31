@@ -11,9 +11,12 @@ import {
 	PI_WORKSPACE,
 	SessionId,
 	until,
+	Workspace,
+	withAbortSignal,
 } from "@earendil-works/pi-roam/v1";
 import { RolePersons, ServerRuntime, serveSelections, thingServer } from "@earendil-works/pi-roam/v1/server";
 import { directory, load } from "../core/config.ts";
+import { openHub } from "../core/hub.ts";
 import { personal, soleMember } from "../core/personal.ts";
 import { gate } from "../core/policy.ts";
 import { Archive, type Overview } from "./contract.ts";
@@ -43,12 +46,18 @@ export default defineFacet((host) => {
 		self.open(
 			async (ctx) => {
 				const { home, dataDir } = runtime.value;
+				const dir = directory("chronicle", dataDir, home);
 				let next: Library | undefined;
+				let hub: ReturnType<typeof openHub<"chronicle">>;
+				// 有 homes.json 时只用 Homes。打不开时停用归档，不改用 GitHub 配置。
+				let homes = true;
 				try {
-					const setup = load("chronicle", directory("chronicle", dataDir, home));
-					if (!setup) return;
-					next = new Library(setup);
-					await next.journal.start(180000, ctx.abortSignal);
+					hub = openHub("chronicle", dir);
+					homes = hub !== undefined;
+					const source = hub ?? load("chronicle", dir);
+					if (!source) return;
+					next = new Library(source);
+					await next.start(ctx.abortSignal);
 					library = next;
 					const backfill = new Sweep(
 						next,
@@ -60,8 +69,12 @@ export default defineFacet((host) => {
 					backfill.restart();
 					return { library: next, sweep: backfill };
 				} catch {
-					await next?.close();
-					state = { ...state, status: "error", problem: "无法打开编年史，请检查设备配置、密钥和数据库。" };
+					await (next ?? hub)?.close();
+					const transport = homes ? { transport: "homes" as const, devices: [] } : {};
+					const problem = homes
+						? "无法打开编年史，请检查 Homes 地址、设备令牌和数据库。"
+						: "无法打开编年史，请检查设备配置、密钥和数据库。";
+					state = { ...state, ...transport, status: "error", problem };
 				}
 			},
 			async (active) => {
@@ -83,14 +96,25 @@ export default defineFacet((host) => {
 				const members = await until(people, () => true, ctx);
 				return members.length === 1 ? { owner: own ? members[0] : undefined } : undefined;
 			};
+			// 名称读取失败时不提交标题，不影响归档。
+			const nameOf = (ctx: Context) =>
+				runtime.value.host
+					.root(async (root) => {
+						const { info } = await root.get(Workspace, { workspace: session });
+						const { present, name } = await until(info, () => true, withAbortSignal(AbortSignal.timeout(3000), root));
+						return present ? name : undefined;
+					}, ctx)
+					.catch(() => undefined);
 			return {
 				cursor: async ({ conversation }, ctx) => {
 					const allowed = await access(ctx);
 					return (allowed && library?.cursor(session, conversation, allowed.owner !== undefined)) ?? null;
 				},
 				append: async (batch, ctx) => {
+					// 读取名称后再检查权限，避免等待期间授权或共享状态改变。
+					const name = library?.homes && batch.messages.length > 0 ? await nameOf(ctx) : undefined;
 					const allowed = await access(ctx);
-					return (allowed && library?.append(session, batch, allowed.owner)) ?? null;
+					return (allowed && library?.append(session, batch, allowed.owner, name)) ?? null;
 				},
 			};
 		},
@@ -160,7 +184,7 @@ export default defineFacet((host) => {
 				},
 				rescan: async (_, ctx) => {
 					await check(ctx);
-					current();
+					current().rescan();
 					sweep?.restart();
 					return current().status();
 				},
@@ -170,7 +194,7 @@ export default defineFacet((host) => {
 				},
 				sync: async (_, ctx) => {
 					await check(ctx);
-					void current().journal.sync();
+					void current().sync();
 					return current().status();
 				},
 				search: async (args, ctx) => {

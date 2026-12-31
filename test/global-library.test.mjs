@@ -199,6 +199,21 @@ test("补录有限并发，跳过共享、手动授权和禁录的会话，失�
 	await again.settled();
 	assert.deepEqual(fake.calls, [id(4)]);
 	assert.deepEqual(box.library.status().progress, { total: 9, done: 9, failed: 0, running: false });
+
+	// 有未完成的会话时，重新扫描只处理它们。全部完成后则重新检查所有会话。
+	const rescan = async () => {
+		fake.calls = [];
+		box.library.rescan();
+		again.restart();
+		await again.settled();
+		return fake.calls.toSorted();
+	};
+	fake.failing.add(id(5));
+	assert.deepEqual(await rescan(), fake.all.slice(3));
+	assert.deepEqual(await rescan(), [id(5)]);
+	fake.failing.clear();
+	assert.deepEqual(await rescan(), [id(5)]);
+	assert.deepEqual(await rescan(), fake.all.slice(3));
 });
 
 test("关闭全局归档会中止补录，重新开启后检查全部会话", async (t) => {

@@ -30,6 +30,7 @@ import {
 import {
 	AssistantEntry,
 	type Conversation,
+	type ConversationId,
 	type Cursor,
 	type EntryId,
 	type EntryRecord,
@@ -39,7 +40,7 @@ import {
 	WorkerRuntime,
 } from "@earendil-works/pi-roam/v1/worker";
 import { type OpenHarness, SessionHarness, SessionSettings } from "@earendil-works/pi-roam/v1/worker/harness";
-import { type Batch, Feed, Scan } from "./feed.ts";
+import { type Batch, Feed, type Opening, oneLine, Scan } from "./feed.ts";
 import { chronicle } from "./plugin.ts";
 
 type FeedReference = Reference<typeof Feed>;
@@ -51,6 +52,7 @@ type Message = Batch["messages"][number];
 const PAGE_SIZE = 32;
 const MAX_TEXT = 131_072;
 const MAX_BATCH_BYTES = 256 * 1024;
+const MAX_OPENING = 200;
 // 连续失败时依次等待 1、2、4、8、16 秒，之后等待新的提交或重连。不限次数的重试会使空闲的工作进程无法退出。
 const MAX_RETRIES = 5;
 // 连续三次检查都空闲才退出；约 30 秒内没有空下来就放弃。
@@ -341,6 +343,11 @@ async function collect(
 ): Promise<boolean> {
 	let id = conversationId(main);
 	let last: EntryId | undefined;
+	let openings: Promise<Opening[]> | undefined;
+	const opened = () => {
+		openings ??= openingsOf(harness, conversationId(main), context);
+		return openings;
+	};
 	for (;;) {
 		const current = id;
 		const record = await harness.commit((tx) => tx.conversation(current), context);
@@ -354,7 +361,7 @@ async function collect(
 			const transcript = await harness.conversation(id, context);
 			if (transcript === undefined) return true;
 			const range = { after: record.parent?.at ?? 0, last };
-			await upload(feed, transcript, conversation, through, range, context);
+			await upload(feed, transcript, conversation, through, range, opened, context);
 		}
 		if (!lineage || record.parent === undefined) return true;
 		const { conversationId: parent, at } = record.parent;
@@ -370,6 +377,7 @@ async function upload(
 	conversation: ConversationKey,
 	through: number,
 	range: { readonly after: number; readonly last: EntryId | undefined },
+	opened: () => Promise<Opening[]>,
 	context: Context,
 ): Promise<void> {
 	const { after, last } = range;
@@ -384,7 +392,7 @@ async function upload(
 			undefined,
 			context,
 		);
-		through = await uploadPage(feed, conversation, through, page.items, context);
+		if (page.items.length > 0) through = await uploadPage(feed, conversation, through, page.items, await opened(), context);
 		if (page.next === undefined) return;
 	}
 }
@@ -395,18 +403,19 @@ async function uploadPage(
 	conversation: ConversationKey,
 	cursor: number,
 	entries: readonly EntryRecord[],
+	openings: Opening[],
 	context: Context,
 ): Promise<number> {
 	// 按编号的最大位数预留批次外层的字节数。
 	const widest = Number.MAX_SAFE_INTEGER;
-	const envelope = jsonBytes({ conversation, after: widest, through: widest, messages: [] } satisfies Batch);
+	const envelope = jsonBytes({ conversation, after: widest, through: widest, messages: [], openings } satisfies Batch);
 	let after = cursor;
 	let through = cursor;
 	let messages: Message[] = [];
 	let bytes = envelope;
 	const flush = async () => {
 		context.abortSignal?.throwIfAborted();
-		const acknowledged = await feed.append({ conversation, after, through, messages }, context);
+		const acknowledged = await feed.append({ conversation, after, through, messages, openings }, context);
 		// 游标冲突或采集被关闭：放弃本页，下次扫描重新取游标。
 		if (acknowledged === null || acknowledged < through) throw STALE;
 		after = acknowledged;
@@ -432,6 +441,42 @@ async function uploadPage(
 	}
 	if (through > after) await flush();
 	return through;
+}
+
+/** 当前主对话和根对话的第一条输入。会话名称可能取自其中一条，切换主对话后仍以根对话为准。 */
+async function openingsOf(harness: Harness, main: ConversationId, context: Context): Promise<Opening[]> {
+	const found = new Map<EntryId, Opening>();
+	const root = await harness.root(context);
+	for (const id of new Set([main, root.id])) {
+		const transcript = await harness.conversation(id, context);
+		let cursor: Cursor | undefined;
+		do {
+			const page = await transcript?.entries({ order: "ascending" }, 8, cursor, context);
+			const first = page?.items.find((entry) => inputAuthor(entry) !== undefined);
+			if (first !== undefined) {
+				const opening = openingOf(first);
+				if (opening !== undefined) found.set(first.id, opening);
+				break;
+			}
+			cursor = page?.next;
+		} while (cursor !== undefined);
+	}
+	return [...found.values()];
+}
+
+function openingOf(entry: EntryRecord): Opening | undefined {
+	const content = entry.model?.[0]?.content;
+	if (content === undefined || typeof content === "string") return undefined;
+	const [said] = saidParts<{ readonly type: string }>(content, entry);
+	const text =
+		said?.type === "text"
+			? oneLine((said as TextContent).text)
+					.slice(0, MAX_OPENING)
+					.toWellFormed()
+			: "";
+	if (text === "") return undefined;
+	const author = messageOf(entry)?.author;
+	return { text, ...(author === undefined ? {} : { author }) };
 }
 
 function jsonBytes(value: Batch | Message): number {

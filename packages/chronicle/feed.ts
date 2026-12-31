@@ -27,8 +27,19 @@ export const Message = obj({
 	text: str({ min: 1, max: 131072 }),
 	author: opt(PersonId),
 });
-export const Batch = obj({ conversation, after: counter, through: counter, messages: arr(Message, { max: 64 }) });
+// 主对话第一条输入的开头。没有 `author` 的输入不收录，如插件和其他代理的消息。只用于检查会话名称的来源，不写入档案。
+export const Opening = obj({ text: str({ min: 1, max: 200 }), author: opt(PersonId) });
+export type Opening = Static<typeof Opening>;
+export const Batch = obj({
+	conversation,
+	after: counter,
+	through: counter,
+	messages: arr(Message, { max: 64 }),
+	openings: opt(arr(Opening, { max: 2 })),
+});
 export type Batch = Static<typeof Batch>;
+/** 与 Roam 用第一条输入命名会话的规则一致：控制字符和连续空白替换为一个空格。 */
+export const oneLine = (text: string) => text.replace(/[\s\p{Cc}]+/gu, " ").trim();
 const cursor = union([counter, nul()]);
 // 会话 ID 取自服务端校验的工作进程身份，不能由上报方指定。
 export const Feed = chronicle.remote("feed", {

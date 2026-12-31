@@ -100,7 +100,7 @@ export async function two(t, service, kind, pluginPath = resolve(process.env.HOM
 }
 
 /** 启动由服务端路由的真实工作进程，模型仅按脚本回答。 */
-export async function sessionWorker(node, script) {
+export async function sessionWorker(node, script, input = {}) {
 	const { server } = node;
 	const by = await owner(server, ctx);
 	const { pi } = await thingsStore(server.host, ctx);
@@ -111,7 +111,7 @@ export async function sessionWorker(node, script) {
 			makeWorkspace(
 				await root.get(Things, {}),
 				SessionWorkspace,
-				{ name: "演示", workspace: pi, input: { model }, by: { kind: "person", person: by.person } },
+				{ name: "演示", workspace: pi, input: { model, ...input }, by: { kind: "person", person: by.person } },
 				root,
 			),
 		ctx,
