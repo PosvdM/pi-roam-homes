@@ -2,7 +2,7 @@
 
 ## Homes 服务与备份（0.2.0）
 
-新增常驻 Homes 同步服务（`services/homes/server.mjs`）和独立定时备份脚本（`services/homes/backup.mjs`，默认关闭）。服务在本地以明文 SQLite 保存多设备归档与信件，仅绑定回环地址，由外部反向代理提供 HTTPS 与 WSS；每台设备使用独立可撤销令牌，两个插件可复用。备份脚本通过 GitHub CLI 按北京时间将未禁录的对话和信件单向增量导出为可读 Markdown 并推送到个人 GitHub 私有仓库，生成总/年/月/日索引、每日 `letters/` 通信记录与跨日链接，拒绝旧库、空库与历史分叉覆盖，不导出令牌与在线状态。
+新增常驻 Homes 同步服务（`services/homes/server.mjs`）和独立定时备份脚本（`services/homes/backup.mjs`，默认关闭）。服务在本地以明文 SQLite 保存多设备归档与信件，仅绑定回环地址，由外部反向代理提供 HTTPS 与 WSS；每台设备使用独立可撤销令牌，两个插件可复用；通过持久水位锚点与协议错误头识别服务端旧快照回退并保护离线队列，支持停机核对后由 `node setup.mjs resume` 人工解除暂停。备份脚本通过 GitHub CLI 按北京时间将未禁录的对话和信件批量内联增量导出为可读 Markdown 并推送到个人 GitHub 私有仓库，生成总/年/月/日索引、每日 `letters/` 通信记录与跨日链接，拒绝旧库、空库与历史分叉覆盖，不导出令牌与在线状态。
 
 ## Chronicle 0.2.0
 
