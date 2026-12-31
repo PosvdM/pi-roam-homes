@@ -1,7 +1,7 @@
 {
 	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
 	"name": "posvdm.courier",
-	"version": "0.1.0",
+	"version": "0.1.1",
 	"title": "Courier · 信使",
 	"description": "让受信设备上的代理互相传话、请求协助和确认交接。",
 	"requires": ["pi.harness", "pi.sessions"]

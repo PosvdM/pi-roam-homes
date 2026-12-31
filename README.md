@@ -16,7 +16,7 @@ pi-roam plugin install npm:pi-roam-chronicle
 pi-roam plugin install npm:pi-roam-courier
 ```
 
-安装后还需运行对应插件的 `setup.mjs`。如找不到脚本，或 Pi Roam 无法调用 npm，可按[配置与恢复](docs/configuration.md)下载并解压安装包。未初始化时，插件不联网。
+安装后还需运行对应插件的 `setup.mjs`。已登录 GitHub CLI 时，可在初始化后运行 `node setup.mjs auth DATA gh` 复用登录。`DATA` 是 Pi Roam 数据目录。也可以使用权限只限该私库的专用令牌。如找不到脚本，或 Pi Roam 无法调用 npm，可按[配置与恢复](docs/configuration.md)下载并解压安装包。未初始化时，插件不联网。
 
 ## 从源码安装
 

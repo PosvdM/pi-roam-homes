@@ -10,7 +10,7 @@
 pi-roam plugin install npm:pi-roam-chronicle
 ```
 
-按[配置与恢复](../../docs/configuration.md)取得插件自带的 `setup.mjs`，初始化设备并配对。未初始化时不归档、不联网。
+按[配置与恢复](../../docs/configuration.md)取得插件自带的 `setup.mjs`，初始化设备并配对。可复用 GitHub CLI 登录或使用专用令牌。未初始化时不归档、不联网。
 
 在全局设置里找到 Chronicle，按会话授权。默认既不收录，也不让代理查询。归档与检索是两项独立的权限：
 

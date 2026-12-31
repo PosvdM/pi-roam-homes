@@ -10,7 +10,7 @@
 pi-roam plugin install npm:pi-roam-courier
 ```
 
-按[配置与恢复](../../docs/configuration.md)取得插件自带的 `setup.mjs`，初始化设备并配对。未初始化时不联网。
+按[配置与恢复](../../docs/configuration.md)取得插件自带的 `setup.mjs`，初始化设备并配对。可复用 GitHub CLI 登录或使用专用令牌。未初始化时不联网。
 
 在全局设置里找到 Courier。每台设备只绑定一个会话。绑定后，这个会话的主代理能读写本机全部信件并处理交接。更换绑定也会开放旧信件。清空绑定可以停用代理收发，不会清空信箱或取消待同步的信件。
 
