@@ -53,6 +53,9 @@ const MAX_TEXT = 131_072;
 const MAX_BATCH_BYTES = 256 * 1024;
 // 连续失败时依次等待 1、2、4、8、16 秒，之后等待新的提交或重连。不限次数的重试会使空闲的工作进程无法退出。
 const MAX_RETRIES = 5;
+// 连续三次检查都空闲才退出；约 30 秒内没有空下来就放弃。
+const LEAVE_INTERVAL = 500;
+const LEAVE_CHECKS = 60;
 
 const INTERRUPTED = new Error("chronicle: capture interrupted");
 const STALE = new Error("chronicle: the cursor moved");
@@ -60,10 +63,13 @@ const STALE = new Error("chronicle: the cursor moved");
 /** 在会话工作进程中注册采集。 */
 export function capture(host: FacetHost<PiRoamPrincipal>): void {
 	let active: Collector | undefined;
+	let started = Promise.withResolvers<Collector>();
 	host.serve(
 		Scan,
 		(_params, _principal, _admission, self) => {
 			const harness = self.registry(SessionHarness);
+			const runtime = self.registry(WorkerRuntime);
+			const busy = self.registry(WorkerBusy);
 			return {
 				// Durable 的条目编号在会话内递增。记录所有分支的上界，切换主对话也不会补入授权前的文字。
 				boundary: async (_, ctx) => {
@@ -85,6 +91,15 @@ export function capture(host: FacetHost<PiRoamPrincipal>): void {
 					active?.refresh();
 					return null;
 				},
+				collect: async ({ release }, ctx) => {
+					// 工作进程刚启动时，Scan 可能先于采集端就绪。
+					const collector = active ?? (await awaitWithContext(started.promise, ctx));
+					try {
+						return await collector.collect(ctx);
+					} finally {
+						if (release) collector.leaveWhenIdle(runtime.value, busy);
+					}
+				},
 			};
 		},
 		{ admit: (_, principal) => constant(principal.kind === "server" ? allow({}) : deny("仅限服务端触发补录")) },
@@ -101,11 +116,15 @@ export function capture(host: FacetHost<PiRoamPrincipal>): void {
 			const collector = new Collector(feed, harness, settings, (count) => busy.set(count));
 			try {
 				active = collector;
+				started.resolve(collector);
 				await collector.follow(context);
 			} catch (error) {
 				if (!context.abortSignal?.aborted) throw error;
 			} finally {
-				if (active === collector) active = undefined;
+				if (active === collector) {
+					active = undefined;
+					started = Promise.withResolvers();
+				}
 				feed.release();
 			}
 		});
@@ -125,6 +144,9 @@ class Collector {
 	#wake = Promise.withResolvers<void>();
 	#pass: ReturnType<typeof withCancel> | undefined;
 	#observation: { detach(): void } | undefined;
+	/** 等待完整扫描的调用。扫描被中断或还会重试时，留给下一次扫描。 */
+	#waiting: PromiseWithResolvers<boolean>[] = [];
+	#context: Context | undefined;
 
 	constructor(feed: FeedReference, harness: HarnessValue, settings: SettingsValue, busy: (count: number) => void) {
 		this.#feed = feed;
@@ -136,8 +158,38 @@ class Collector {
 	refresh() {
 		this.#request("lineage");
 	}
+	/** 等待一次在调用之后开始的完整扫描，返回服务端是否开启采集。重试次数用完时抛出错误。 */
+	async collect(context: Context): Promise<boolean> {
+		const waiter = Promise.withResolvers<boolean>();
+		waiter.promise.catch(() => {});
+		this.#waiting.push(waiter);
+		this.#request("lineage");
+		try {
+			return await awaitWithContext(waiter.promise, context);
+		} finally {
+			this.#waiting = this.#waiting.filter((item) => item !== waiter);
+		}
+	}
+	/**
+	 * 只为补录启动的工作进程在空闲后退出，避免逐个等待 Roam 的空闲时限而积累大量进程。
+	 * 空闲条件与 Roam 的 runner 相同；期间有人使用时放弃，由 runner 决定何时退出。
+	 */
+	leaveWhenIdle(runtime: WorkerRuntime, busy: RegistryValue<number>): void {
+		const context = this.#context;
+		if (!context) return;
+		void (async () => {
+			let quiet = 0;
+			for (let i = 0; i < LEAVE_CHECKS && quiet < 3; i++) {
+				await delay(LEAVE_INTERVAL, undefined, { signal: context.abortSignal });
+				const { references, calls, jobs, lingering } = runtime.host.activity.value;
+				quiet = references + calls + jobs + lingering + busy.value === 0 ? quiet + 1 : 0;
+			}
+			if (quiet >= 3 && !runtime.ending) runtime.close();
+		})().catch(() => {});
+	}
 	async follow(context: Context): Promise<void> {
 		const stops: (() => Promise<unknown>)[] = [];
+		this.#context = context;
 		try {
 			const opened = await this.#harness.watch(context);
 			stops.push(() => opened.stop());
@@ -166,6 +218,7 @@ class Collector {
 			await this.#run(context);
 		} finally {
 			this.#observation?.detach();
+			for (const waiter of this.#waiting) waiter.reject(INTERRUPTED);
 			await Promise.all(stops.map((stop) => stop()));
 		}
 	}
@@ -228,6 +281,8 @@ class Collector {
 			}
 
 			this.#pending = "none";
+			// 只有完整扫描能答复等待者。扫描期间到达的调用留给下一次。
+			const waiting = scope === "lineage" ? this.#waiting.splice(0) : [];
 			const pass = withCancel(context);
 			this.#pass = pass;
 			this.#busy(1);
@@ -235,13 +290,17 @@ class Collector {
 				const enabled = await collect(this.#feed, open.durable, main, scope === "lineage", pass.context);
 				// 未开启时保留完整范围，开启后的首次扫描可以补录分支来源。
 				if (!enabled) this.#keep("lineage");
+				for (const waiter of waiting) waiter.resolve(enabled);
 				failures = 0;
 			} catch (error) {
 				this.#keep(scope);
 				if (pass.context.abortSignal?.aborted) {
 					failures = 0;
+					this.#waiting.push(...waiting);
 				} else {
 					failures += 1;
+					if (failures > MAX_RETRIES) for (const waiter of waiting) waiter.reject(new Error("chronicle: scan failed"));
+					else this.#waiting.push(...waiting);
 					if (error !== STALE && !open.closing) report(error, context);
 				}
 			} finally {
@@ -383,8 +442,11 @@ function jsonBytes(value: Batch | Message): number {
 function messageOf(entry: EntryRecord): Message | undefined {
 	const message = entry.model?.[0];
 	let parts: readonly { readonly type: string }[];
+	let author: Message["author"];
 	if (entry.kind === INPUT_ENTRY && message?.role === "user") {
-		if (inputAuthor(entry)?.kind !== "person" || typeof message.content === "string") return undefined;
+		const by = inputAuthor(entry);
+		if (by?.kind !== "person" || typeof message.content === "string") return undefined;
+		author = by.person;
 		// 按位置去掉发送者信息、聊天摘要和提及展开的内容。
 		parts = saidParts(message.content, entry);
 	} else if (AssistantEntry.is(entry) && message?.role === "assistant") {
@@ -397,7 +459,13 @@ function messageOf(entry: EntryRecord): Message | undefined {
 	if (text.trim() === "" || text.length > MAX_TEXT) return undefined;
 	const at = Math.round(message.timestamp);
 	// 时间无效时记为 0：不合契约的批次会被拒绝，使游标停在该条目。
-	return { entry: entry.id, role: message.role, at: Number.isSafeInteger(at) && at >= 0 ? at : 0, text };
+	return {
+		entry: entry.id,
+		role: message.role,
+		at: Number.isSafeInteger(at) && at >= 0 ? at : 0,
+		text,
+		...(author === undefined ? {} : { author }),
+	};
 }
 
 /** OpenAI Responses 在文本签名中标出过程说明（`commentary`），它不属于最终回答。 */

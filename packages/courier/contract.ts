@@ -11,7 +11,15 @@ const note = str({ min: 1, max: 6000 });
 const kind = oneOf("message", "help", "handoff");
 const check = str({ min: 1, max: 512 });
 export const Checklist = obj({ authorization: check, progress: check, revision: check, changes: check, files: check });
-export const Send = obj({ key: str({ min: 1, max: 64 }), to: device, kind, text: note, checklist: opt(Checklist) });
+const title = str({ min: 1, max: 80 });
+export const Send = obj({
+	title: opt(title),
+	key: str({ min: 1, max: 64 }),
+	to: device,
+	kind,
+	text: note,
+	checklist: opt(Checklist),
+});
 export const Decision = obj({
 	id,
 	action: oneOf("reply", "decline", "ready", "release", "take", "return", "cancel"),
@@ -27,6 +35,8 @@ export const Step = obj({
 	checklist: opt(Checklist),
 });
 export const Letter = obj({
+	topic: opt(id),
+	title: opt(title),
 	id,
 	from: device,
 	to: device,
@@ -38,10 +48,16 @@ export const Letter = obj({
 	state: oneOf("sent", "received", "replied", "declined", "ready", "released", "taken", "returned", "cancelled"),
 });
 export const Mail = obj({ letters: arr(Letter) });
-export const Route = obj({ session: str({ max: 36 }), notify: bool() });
+const session = str({ max: 36 });
+export const Link = obj({ topic: id, session });
+export type Link = Static<typeof Link>;
+export const Topic = obj({ id, title, session });
+export type Topic = Static<typeof Topic>;
+export const Route = obj({ topics: opt(bool()), session: str({ max: 36 }), notify: bool() });
 export const Overview = obj({
 	device: str(),
 	peers: arr(device),
+	topics: arr(Topic),
 	status: oneOf("disabled", "ready", "syncing", "error"),
 	pending: int({ min: 0 }),
 	lastSync: at,
@@ -55,7 +71,7 @@ export type Decision = Static<typeof Decision>;
 export type Send = Static<typeof Send>;
 export type Step = Static<typeof Step>;
 export const Inbox = courier.thing("inbox", {
-	version: 1,
+	version: 2,
 	seed: { name: "Courier", input: {} },
 	methods: {
 		list: method(List, Mail),
@@ -64,9 +80,10 @@ export const Inbox = courier.thing("inbox", {
 		status: method(obj({}), Overview),
 		sync: method(obj({}), Overview),
 		route: method(Route, Overview),
+		link: method(Link, Overview),
 	},
 	ticks: {
 		use: { label: messages.message("use"), atLeast: viewer, gives: ["list", "send", "respond"] },
-		manage: { label: messages.message("manage"), for: "people", atLeast: admin, gives: ["status", "sync", "route"] },
+		manage: { label: messages.message("manage"), for: "people", atLeast: admin, gives: ["status", "sync", "route", "link"] },
 	},
 });

@@ -2,8 +2,8 @@
 
 两个独立的 Pi Roam 插件。每台设备都能单独工作，设备之间用 GitHub 私有仓库交换密文。
 
-- [Chronicle · 编年史](packages/chronicle/README.md)：按会话授权归档，补录历史，离线检索多台设备上的对话原文。
-- [Courier · 信使](packages/courier/README.md)：传话、求助、收回执。交接时，接收方先核对工作，原设备停止写入并放行，接收方再确认接管。
+- [Chronicle · 编年史](packages/chronicle/README.md)：按会话授权或设置全局默认，补录历史，离线检索多台设备上的对话原文。
+- [Courier · 信使](packages/courier/README.md)：按任务分信，传话、求助、收回执。同一项目用新会话发起下一项工作，回信各回各的会话。交接时，接收方先核对工作，原设备停止写入并放行，接收方再确认接管。
 
 安装任意一个即可使用它的全部功能，不需要公共插件。两者都适用于同一人控制的设备。请为它们分别准备仓库和密钥，先用虚构数据验证，再决定开放哪些会话。详见[配置与恢复](docs/configuration.md)。
 

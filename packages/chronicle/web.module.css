@@ -1,3 +1,33 @@
+.actions {
+	display: flex;
+	flex-wrap: wrap;
+	justify-content: flex-end;
+	gap: var(--semantic-dimension-space-gap-small);
+}
+
+.sessionId {
+	overflow-wrap: anywhere;
+}
+
+.progressTrack {
+	inline-size: 100%;
+	block-size: 4px;
+	overflow: hidden;
+	border-radius: 999px;
+	background: var(--semantic-color-border-secondary);
+}
+
+.progressFill {
+	block-size: 100%;
+	border-radius: inherit;
+	background: var(--semantic-color-border-information);
+	transition: inline-size 0.2s ease;
+}
+
+.progressFillFailed {
+	background: var(--semantic-color-text-negative);
+}
+
 .messages {
 	display: flex;
 	flex-direction: column;

@@ -14,6 +14,7 @@ import {
 	SheetFrame,
 	SwitchRow,
 	type ThingSettingsProps,
+	UndoIcon,
 	useAction,
 	useMessages,
 	useSheet,
@@ -23,7 +24,7 @@ import {
 } from "@earendil-works/pi-roam/v1/web";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { sessionOf } from "../core/session.ts";
-import type { Archive, Grant, Overview, Results } from "./contract.ts";
+import type { Archive, Defaults, Grant, Overview, Progress, Results } from "./contract.ts";
 import { chronicle } from "./plugin.ts";
 import styles from "./web.module.css";
 
@@ -51,11 +52,46 @@ export const words = chronicle.messages(
 			at: (at: number) => formatTime(at, WHEN),
 			refresh: "Refresh",
 			sync: "Sync now",
+			defaultsHeading: "Global defaults",
+			defaultsNote:
+				"Applies to a single-user Pi used only by you, including regular main sessions with inherited access across workspaces. Sessions shared with other people, groups, or active invites, as well as archived, deleted, and permanently excluded sessions, are not included. Listed sessions below override these defaults.",
+			globalArchive: "Archive by default",
+			globalArchiveWhat:
+				"Archives existing history and new messages of eligible sessions; off archives nothing by default. Turning on starts their session workers without sending messages.",
+			globalRead: "Search the whole archive by default",
+			globalReadWhat:
+				"Lets eligible sessions' main agents search archived messages of all sessions on all devices. Independent of default archiving.",
+			globalArchiveTitle: "Enable default archiving?",
+			globalArchiveConfirm:
+				"Eligible sessions will sync past and future messages. Exclude sensitive sessions first: filters can miss secrets, and copies and Git history cannot be recalled. Their session workers will start without sending messages. Archived content can be read by sessions with search access and sent to their models.",
+			globalReadTitle: "Enable default archive search?",
+			globalReadConfirm:
+				"Warning: on this single-user Pi, the main agent of every eligible main session not listed below (including sessions with inherited access) will be able to search all archived messages across all sessions and devices. What it finds is sent to the model each session uses.",
+			enable: "Enable",
+			progress: "Global scan progress",
+			progressRunning: "Scanning…",
+			progressFailedValue: (failed: number) => `${formatNumber(failed)} failed`,
+			progressPair: (done: number, total: number) => `${formatNumber(done)} / ${formatNumber(total)}`,
+			progressRunningNote: "Starting eligible session workers to catch up history (global defaults only, excluding manual grants).",
+			progressRunningFailed: (failed: number) =>
+				`Starting eligible session workers (excluding manual grants); ${formatNumber(failed)} failed so far.`,
+			progressFailedNote: (failed: number) =>
+				`${formatNumber(failed)} sessions unfinished (global defaults only, excluding manual grants). Retry to scan them again.`,
+			progressUnfinishedNote:
+				"Some sessions are unfinished (global defaults only, excluding manual grants). Retry to continue scanning.",
+			progressDoneNote: "Global-default scan finished (excluding manual grants).",
+			progressEmptyNote: "No eligible sessions to scan yet (global defaults only, excluding manual grants).",
+			retryScan: "Retry unfinished",
+			rescan: "Rescan",
 			grants: "Session access",
 			grantsNote:
 				"Sessions not listed are not archived and cannot search. Granting archive access starts the session worker without sending any message.",
+			grantsDefaultsNote:
+				"Sessions listed here override global defaults. Set archiving to Paused and search off to exclude a session. Open a session to restore defaults or never archive it.",
 			noGrants: "No sessions listed.",
+			noGrantsDefaults: "No session overrides. Eligible sessions follow the global defaults above.",
 			grantLine: (archive: string, read: string) => `${archive} · ${read}`,
+			grantExcluded: (archive: string, read: string) => `Excluded · ${archive} · ${read}`,
 			readOn: "Can search the whole archive",
 			readOff: "Cannot search",
 			archive: "Archiving",
@@ -67,12 +103,20 @@ export const words = chronicle.messages(
 			allWhat: "Archives the session's existing history and new messages.",
 			read: "Search the whole archive",
 			readWhat: "Lets this session's main agent read archived messages of every session on every device.",
+			inherit: "Use global defaults",
+			inheritTitle: (name: string) => `Use global defaults for ${name}?`,
+			inheritArchive:
+				"This session will follow global defaults: its existing history and new messages will be archived and synced, starting its session worker without sending messages.",
+			inheritAct: "Use defaults",
 			add: "Add a session",
+			addDefaultsNote:
+				"Before enabling defaults, exclude sensitive sessions by ID or link. Set archiving to Paused and turn off search. Excluding a session does not remove earlier copies.",
 			session: "Session ID",
 			sessionWhat: "A session UUID, or a link containing /w/…/UUID",
 			sessionNamed: (name: string) => `Session: ${name}`,
 			sessionUnknown: "This session was not found on this Pi. Check the ID.",
 			save: "Give access",
+			exclude: "Exclude session",
 			invalid: "Enter a session UUID or a session link.",
 			notSession: "This link is to a workspace. Open the session and copy its link.",
 			listed: "This session is already listed. Change it in the list above.",
@@ -84,7 +128,7 @@ export const words = chronicle.messages(
 			forget: "Never archive this session…",
 			forgetTitle: (name: string) => `Never archive ${name}?`,
 			forgetText:
-				"This device will permanently stop archiving this session. Its messages are removed from the search index, and synced devices are told to do the same. Git history is not erased.",
+				"This device will permanently stop archiving this session, even when global defaults are enabled. Its messages are removed from the search index, and synced devices are told to do the same. Git history is not erased.",
 			forgetAct: "Never archive",
 			search: "Search the archive",
 			searchNote:
@@ -124,10 +168,42 @@ export const words = chronicle.messages(
 			at: (at: number) => formatTime(at, WHEN),
 			refresh: "刷新",
 			sync: "立即同步",
+			defaultsHeading: "全局默认授权",
+			defaultsNote:
+				"适用于仅自己使用的单人实例，包含所有工作区中默认继承权限的普通主会话；不含已授权给他人或群组、有有效邀请、已归档、已删除及永久禁录的会话。下方单独列出的会话优先于全局默认。",
+			globalArchive: "默认归档",
+			globalArchiveWhat: "归档符合条件会话的历史和后续消息；关闭则默认不归档。开启时会启动这些会话的工作进程，不会发送消息。",
+			globalRead: "默认检索全部档案",
+			globalReadWhat: "允许符合条件会话的主代理检索所有设备、所有会话的归档消息，与默认归档相互独立。",
+			globalArchiveTitle: "开启全局默认归档？",
+			globalArchiveConfirm:
+				"将启动符合条件的会话进程，补录历史并同步后续消息，不会向模型提问。敏感信息可能漏过过滤；已有副本和 Git 历史无法撤回。请先在下方排除敏感会话。获准检索的代理可把原文发给模型。",
+			globalReadTitle: "开启全局默认检索？",
+			globalReadConfirm:
+				"所有符合条件的主会话（含今后新建的会话）都能检索各设备的全部档案，结果会发送给各自使用的模型。下方单独设置的权限优先。",
+			enable: "开启",
+			progress: "全局扫描进度",
+			progressRunning: "正在扫描…",
+			progressFailedValue: (failed: number) => `${formatNumber(failed)} 个失败`,
+			progressPair: (done: number, total: number) => `${formatNumber(done)} / ${formatNumber(total)}`,
+			progressRunningNote: "正在启动符合条件的会话进程并补录历史（全局默认范围累计，不含手动授权）。",
+			progressRunningFailed: (failed: number) =>
+				`正在启动符合条件的会话进程（不含手动授权），已有 ${formatNumber(failed)} 个失败。`,
+			progressFailedNote: (failed: number) =>
+				`有 ${formatNumber(failed)} 个会话未完成（全局默认范围累计，不含手动授权），可重试未完成会话。`,
+			progressUnfinishedNote: "仍有未完成会话（全局默认范围累计，不含手动授权），可点击重试继续扫描。",
+			progressDoneNote: "全局默认范围内的会话已扫描完成（不含手动授权）。",
+			progressEmptyNote: "暂未发现全局默认范围内待扫描的会话（不含手动授权）。",
+			retryScan: "重试未完成会话",
+			rescan: "重新扫描",
 			grants: "会话授权",
 			grantsNote: "未列出的会话不会归档，也不能检索。开启归档时会启动会话进程，不会发送消息。",
+			grantsDefaultsNote:
+				"下方列出的会话优先于全局默认。设为“暂停”且关闭检索即可排除该会话；点开会话可恢复继承全局默认或永久禁录。",
 			noGrants: "尚未授权任何会话。",
+			noGrantsDefaults: "暂无单独设置的会话，符合条件的会话按上方全局默认生效。",
 			grantLine: (archive: string, read: string) => `${archive} · ${read}`,
+			grantExcluded: (archive: string, read: string) => `已排除 · ${archive} · ${read}`,
 			readOn: "可检索全部档案",
 			readOff: "不可检索",
 			archive: "归档",
@@ -139,12 +215,18 @@ export const words = chronicle.messages(
 			allWhat: "归档该会话已有的历史和之后的消息。",
 			read: "检索全部档案",
 			readWhat: "允许该会话的主代理读取所有设备、所有会话的归档消息。",
+			inherit: "恢复继承全局默认",
+			inheritTitle: (name: string) => `恢复“${name}”继承全局默认？`,
+			inheritArchive: "恢复后将按全局默认归档该会话的全部历史和后续消息，并启动会话工作进程，不会向模型发送消息。",
+			inheritAct: "恢复继承",
 			add: "添加会话",
+			addDefaultsNote: "开启全局默认前，可先粘贴会话链接或 ID，选“暂停”并关闭检索，排除敏感会话。排除不会删除已有档案。",
 			session: "会话 ID",
 			sessionWhat: "会话 UUID，或包含 /w/…/UUID 的链接",
 			sessionNamed: (name: string) => `会话：${name}`,
 			sessionUnknown: "在本机找不到此会话，请核对 ID。",
 			save: "授权",
+			exclude: "排除此会话",
 			invalid: "请输入会话 UUID 或会话链接。",
 			notSession: "此链接指向工作区。请打开会话后复制链接。",
 			listed: "此会话已在列表中，请在上方列表修改。",
@@ -155,7 +237,8 @@ export const words = chronicle.messages(
 			confirm: "允许",
 			forget: "永久禁录此会话…",
 			forgetTitle: (name: string) => `永久禁录“${name}”？`,
-			forgetText: "本机将永久停止归档此会话，从查询索引中清除它的消息，并通知同步设备清除。Git 历史不会被抹除。",
+			forgetText:
+				"本机将永久停止归档此会话，开启全局默认也不会再归档它；同时从查询索引中清除它的消息，并通知同步设备清除。Git 历史不会被抹除。",
 			forgetAct: "永久禁录",
 			search: "搜索档案",
 			searchNote: "查找包含全部关键词的消息。结果是以纯文本显示的历史消息，不会发送给任何代理。",
@@ -228,11 +311,12 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 	useEffect(() => {
 		void refresh();
 	}, [refresh]);
+	const polling = overview?.status === "syncing" || overview?.progress.running === true;
 	useEffect(() => {
-		if (overview?.status !== "syncing") return;
+		if (!polling) return;
 		const timer = setTimeout(() => void refresh(), POLL_MS);
 		return () => clearTimeout(timer);
-	}, [overview, refresh]);
+	}, [overview, polling, refresh]);
 
 	const enabled = overview !== undefined && overview.device !== "";
 	return (
@@ -255,7 +339,7 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 				</>
 			)}
 			<Stack direction="row" gap="small" wrap="wrap">
-				<Button hierarchy="secondary" pending={reading.pending && overview?.status !== "syncing"} onClick={() => void refresh()}>
+				<Button hierarchy="secondary" pending={reading.pending && !polling} onClick={() => void refresh()}>
 					{t("refresh")}
 				</Button>
 				{enabled && !readOnly ? (
@@ -270,7 +354,18 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 				) : null}
 			</Stack>
 			<ErrorLine text={syncing.error ?? reading.error} />
-			{enabled ? <Grants grants={overview.grants} manage={manage} readOnly={readOnly} wrote={wrote} /> : null}
+			{enabled ? (
+				<GlobalDefaults
+					defaults={overview.defaults}
+					manage={manage}
+					progress={overview.progress}
+					readOnly={readOnly}
+					wrote={wrote}
+				/>
+			) : null}
+			{enabled ? (
+				<Grants defaults={overview.defaults} grants={overview.grants} manage={manage} readOnly={readOnly} wrote={wrote} />
+			) : null}
 			{enabled && query !== undefined ? (
 				<Search key={overview.grants.map((grant) => grant.session).join(",")} device={overview.device} query={query} />
 			) : null}
@@ -278,48 +373,185 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 	);
 }
 
+type GlobalDefaultsProps = {
+	readonly defaults: Defaults;
+	readonly progress: Progress;
+	readonly manage: Manage;
+	readonly readOnly: boolean;
+	readonly wrote: (next: Overview) => void;
+};
+
+function GlobalDefaults({ defaults, progress, manage, readOnly, wrote }: GlobalDefaultsProps) {
+	const { t } = useMessages(words);
+	const action = useAction(manage);
+	const rescanning = useAction(manage);
+	const [asked, setAsked] = useState<Defaults>();
+	const change = (next: Defaults) => {
+		if ((next.archive && !defaults.archive) || (next.read && !defaults.read)) return setAsked(next);
+		void action.run(async (ctx) => wrote(await manage.defaults(next, ctx)));
+	};
+	const unfinished = progress.failed > 0 || (progress.total > 0 && progress.done < progress.total);
+	const showProgress = defaults.archive || progress.running || progress.total > 0 || progress.failed > 0;
+	const showRescan = !readOnly && (defaults.archive || unfinished);
+	const percent = progress.total > 0 ? Math.min(100, Math.max(0, Math.round((progress.done / progress.total) * 100))) : 0;
+	const progressValue =
+		progress.running && progress.total === 0
+			? t("progressRunning")
+			: progress.total > 0
+				? t("progressPair", progress.done, progress.total)
+				: progress.failed > 0
+					? t("progressFailedValue", progress.failed)
+					: t("count", 0);
+	const progressDescription = progress.running
+		? progress.failed > 0
+			? t("progressRunningFailed", progress.failed)
+			: t("progressRunningNote")
+		: progress.failed > 0
+			? t("progressFailedNote", progress.failed)
+			: unfinished
+				? t("progressUnfinishedNote")
+				: progress.total > 0
+					? t("progressDoneNote")
+					: t("progressEmptyNote");
+	const enablesArchive = Boolean(asked?.archive && !defaults.archive);
+	const enablesRead = Boolean(asked?.read && !defaults.read);
+	return (
+		<>
+			<RowHeading>{t("defaultsHeading")}</RowHeading>
+			<RowNote>{t("defaultsNote")}</RowNote>
+			<RowList>
+				<SwitchRow
+					checked={defaults.archive}
+					data={{ "data-chronicle-global-archive": "" }}
+					disabled={action.pending}
+					label={t("globalArchive")}
+					description={t("globalArchiveWhat")}
+					onChange={readOnly ? undefined : (archive) => change({ ...defaults, archive })}
+				/>
+				<SwitchRow
+					checked={defaults.read}
+					data={{ "data-chronicle-global-read": "" }}
+					disabled={action.pending}
+					Icon={WarningIcon}
+					label={t("globalRead")}
+					description={t("globalReadWhat")}
+					onChange={readOnly ? undefined : (read) => change({ ...defaults, read })}
+				/>
+				{showProgress ? (
+					<ValueRow
+						data={{ "data-chronicle-progress": progress.running ? "running" : progress.failed > 0 ? "failed" : "idle" }}
+						Icon={progress.failed > 0 ? WarningIcon : undefined}
+						label={t("progress")}
+						description={progressDescription}
+						value={progressValue}
+					/>
+				) : null}
+			</RowList>
+			{showProgress && progress.total > 0 ? (
+				<div
+					aria-label={t("progress")}
+					aria-valuemax={progress.total}
+					aria-valuemin={0}
+					aria-valuenow={Math.min(progress.done, progress.total)}
+					className={styles.progressTrack}
+					role="progressbar"
+				>
+					<div
+						className={
+							!progress.running && progress.failed > 0 ? `${styles.progressFill} ${styles.progressFillFailed}` : styles.progressFill
+						}
+						style={{ inlineSize: `${percent}%` }}
+					/>
+				</div>
+			) : null}
+			{showRescan ? (
+				<div className={styles.actions}>
+					<Button
+						data-chronicle-rescan=""
+						disabled={progress.running}
+						hierarchy="secondary"
+						pending={rescanning.pending}
+						onClick={() => void rescanning.run(async (ctx) => wrote(await manage.rescan({}, ctx)))}
+					>
+						{t(unfinished ? "retryScan" : "rescan")}
+					</Button>
+				</div>
+			) : null}
+			<ErrorLine text={rescanning.error ?? action.error} />
+			{asked === undefined ? null : (
+				<ConfirmSheet
+					title={t(enablesRead ? "globalReadTitle" : "globalArchiveTitle")}
+					text={
+						<>
+							{enablesArchive ? <span>{t("globalArchiveConfirm")} </span> : null}
+							{enablesRead ? <strong>{t("globalReadConfirm")}</strong> : null}
+						</>
+					}
+					act={t("enable")}
+					danger={enablesRead}
+					data={{ "data-chronicle-global-confirm": "" }}
+					onConfirm={async (ctx) => wrote(await manage.defaults(asked, ctx))}
+					onClose={() => setAsked(undefined)}
+				/>
+			)}
+		</>
+	);
+}
+
 const GRANT_SHEET = "grant";
 
 type GrantsProps = {
+	readonly defaults: Defaults;
 	readonly grants: readonly Grant[];
 	readonly manage: Manage;
 	readonly readOnly: boolean;
 	readonly wrote: (next: Overview) => void;
 };
 
-function Grants({ grants, manage, readOnly, wrote }: GrantsProps) {
+function Grants({ defaults, grants, manage, readOnly, wrote }: GrantsProps) {
 	const { t } = useMessages(words);
 	const nameOf = useSessionNames(grants.map((grant) => grant.session));
 	const sheet = useSheet();
 	const [picked, setPicked] = useState<Grant>();
-	// 禁录后该会话会从列表中消失，此时沿用打开时的授权，直到确认框和面板依次关闭。
+	const hasDefaults = defaults.archive || defaults.read;
+	// 禁录或恢复继承后该会话会从列表中消失，此时沿用打开时的授权，直到确认框和面板依次关闭。
 	const shown = grants.find((grant) => grant.session === picked?.session) ?? picked;
 	return (
 		<>
 			<RowHeading>{t("grants")}</RowHeading>
-			<RowNote>{t("grantsNote")}</RowNote>
-			{grants.length === 0 ? <RowNote>{t("noGrants")}</RowNote> : null}
+			<RowNote>{t(hasDefaults ? "grantsDefaultsNote" : "grantsNote")}</RowNote>
+			{grants.length === 0 ? <RowNote>{t(hasDefaults ? "noGrantsDefaults" : "noGrants")}</RowNote> : null}
 			<RowList>
-				{grants.map((grant) => (
-					<ValueRow
-						key={grant.session}
-						data={{ "data-chronicle-grant": grant.session }}
-						label={nameOf(grant.session)}
-						description={t("grantLine", t(grant.archive), t(grant.read ? "readOn" : "readOff"))}
-						onChoose={
-							readOnly
-								? undefined
-								: () => {
-										setPicked(grant);
-										sheet.open(GRANT_SHEET);
-									}
-						}
-					/>
-				))}
+				{grants.map((grant) => {
+					const excluded = grant.archive === "off" && !grant.read;
+					return (
+						<ValueRow
+							key={grant.session}
+							data={{ "data-chronicle-grant": grant.session }}
+							label={nameOf(grant.session)}
+							description={t(excluded ? "grantExcluded" : "grantLine", t(grant.archive), t(grant.read ? "readOn" : "readOff"))}
+							onChoose={
+								readOnly
+									? undefined
+									: () => {
+											setPicked(grant);
+											sheet.open(GRANT_SHEET);
+										}
+							}
+						/>
+					);
+				})}
 			</RowList>
 			{shown !== undefined && sheet.isOpen(GRANT_SHEET) ? (
 				<SheetFrame title={nameOf(shown.session)} onClose={sheet.close}>
-					<GrantEditor grant={shown} manage={manage} name={nameOf(shown.session)} wrote={wrote} onClose={sheet.close} />
+					<GrantEditor
+						defaults={defaults}
+						grant={shown}
+						manage={manage}
+						name={nameOf(shown.session)}
+						wrote={wrote}
+						onClose={sheet.close}
+					/>
 				</SheetFrame>
 			) : null}
 			{readOnly ? null : <AddGrant grants={grants} manage={manage} wrote={wrote} />}
@@ -328,6 +560,7 @@ function Grants({ grants, manage, readOnly, wrote }: GrantsProps) {
 }
 
 type GrantEditorProps = {
+	readonly defaults: Defaults;
 	readonly grant: Grant;
 	readonly name: string;
 	readonly manage: Manage;
@@ -335,22 +568,43 @@ type GrantEditorProps = {
 	readonly onClose: () => void;
 };
 
-function GrantEditor({ grant, name, manage, wrote, onClose }: GrantEditorProps) {
+function GrantEditor({ defaults, grant, name, manage, wrote, onClose }: GrantEditorProps) {
 	const { t } = useMessages(words);
 	const action = useAction(manage);
 	const [asked, setAsked] = useState<Grant>();
+	const [inheriting, setInheriting] = useState(false);
 	const [forgetting, setForgetting] = useState(false);
+	const inherited = useRef(false);
 	const forgotten = useRef(false);
+	const inheritedAccess: Access = { archive: defaults.archive ? "all" : "off", read: defaults.read };
 	const change = (access: Access) => {
 		const next = { ...grant, ...access };
 		if (widens(grant, next)) return setAsked(next);
 		void action.run(async (ctx) => wrote(await manage.grant(next, ctx)));
 	};
+	const askInherit = () => {
+		if (action.pending) return;
+		if (widens(grant, inheritedAccess)) return setInheriting(true);
+		void action
+			.run(async (ctx) => wrote(await manage.inherit({ session: grant.session }, ctx)))
+			.then((result) => {
+				if (result.kind === "done") onClose();
+			});
+	};
 	return (
 		<Stack align="stretch" gap="small">
-			<RowNote>{grant.session}</RowNote>
+			<RowNote>
+				<span className={styles.sessionId}>{grant.session}</span>
+			</RowNote>
 			<RowList>
 				<AccessRows access={grant} pending={action.pending} onChange={change} />
+				<ActionRow
+					Icon={UndoIcon}
+					data={{ "data-chronicle-inherit": "" }}
+					disabled={action.pending}
+					label={t("inherit")}
+					onChoose={askInherit}
+				/>
 				<ActionRow
 					danger
 					Icon={DeleteIcon}
@@ -364,6 +618,29 @@ function GrantEditor({ grant, name, manage, wrote, onClose }: GrantEditorProps) 
 			{asked === undefined ? null : (
 				<ConfirmAccess from={grant} manage={manage} name={name} next={asked} wrote={wrote} onClose={() => setAsked(undefined)} />
 			)}
+			{inheriting ? (
+				<ConfirmSheet
+					title={t("inheritTitle", name)}
+					text={
+						<>
+							{addsHistory(grant, inheritedAccess) ? <span>{t("inheritArchive")} </span> : null}
+							{addsRead(grant, inheritedAccess) ? <strong>{t("confirmRead")}</strong> : null}
+						</>
+					}
+					act={t("inheritAct")}
+					danger={addsRead(grant, inheritedAccess)}
+					data={{ "data-chronicle-inherit-confirm": "" }}
+					onConfirm={async (ctx) => {
+						const next = await manage.inherit({ session: grant.session }, ctx);
+						inherited.current = true;
+						wrote(next);
+					}}
+					onClose={() => {
+						setInheriting(false);
+						if (inherited.current) onClose();
+					}}
+				/>
+			) : null}
 			{forgetting ? (
 				<ConfirmSheet
 					title={t("forgetTitle", name)}
@@ -385,7 +662,7 @@ function GrantEditor({ grant, name, manage, wrote, onClose }: GrantEditorProps) 
 	);
 }
 
-type AddGrantProps = Omit<GrantsProps, "readOnly">;
+type AddGrantProps = Omit<GrantsProps, "readOnly" | "defaults">;
 
 function AddGrant({ grants, manage, wrote }: AddGrantProps) {
 	const { t } = useMessages(words);
@@ -394,6 +671,7 @@ function AddGrant({ grants, manage, wrote }: AddGrantProps) {
 	const [access, setAccess] = useState(NO_ACCESS);
 	const [problem, setProblem] = useState<string>();
 	const [asked, setAsked] = useState<Grant>();
+	const [forgetting, setForgetting] = useState<string>();
 	const session = sessionOf(input);
 	const names = useTargetNames({ workspaces: session === undefined ? [] : [session as WorkspaceId] });
 	const target = session === undefined ? undefined : names.workspaces.get(session as WorkspaceId);
@@ -408,8 +686,9 @@ function AddGrant({ grants, manage, wrote }: AddGrantProps) {
 		setInput("");
 		setAccess(NO_ACCESS);
 	};
+	const excluding = access.archive === "off" && !access.read;
 	const save = () => {
-		if (action.pending || (access.archive === "off" && !access.read)) return;
+		if (action.pending) return;
 		if (session === undefined) return setProblem(t("invalid"));
 		if (isWorkspace) return setProblem(t("notSession"));
 		if (grants.some((grant) => grant.session === session)) return setProblem(t("listed"));
@@ -418,9 +697,17 @@ function AddGrant({ grants, manage, wrote }: AddGrantProps) {
 		if (widens(NO_ACCESS, next)) return setAsked(next);
 		void action.run(async (ctx) => added(await manage.grant(next, ctx)));
 	};
+	const askForget = () => {
+		if (action.pending) return;
+		if (session === undefined) return setProblem(t("invalid"));
+		if (isWorkspace) return setProblem(t("notSession"));
+		setProblem(undefined);
+		setForgetting(session);
+	};
 	return (
 		<>
 			<RowHeading>{t("add")}</RowHeading>
+			<RowNote>{t("addDefaultsNote")}</RowNote>
 			<RowList>
 				<InputRow
 					data={{ "data-chronicle-session": "" }}
@@ -437,16 +724,26 @@ function AddGrant({ grants, manage, wrote }: AddGrantProps) {
 				<AccessRows access={access} pending={action.pending} onChange={setAccess} />
 			</RowList>
 			<ErrorLine text={problem ?? action.error} />
-			<Stack align="end">
+			<div className={styles.actions}>
 				<Button
-					disabled={input.trim() === "" || (access.archive === "off" && !access.read)}
+					data-chronicle-add-forget=""
+					disabled={input.trim() === "" || action.pending}
+					hierarchy="tertiary"
+					semantic="negative"
+					onClick={askForget}
+				>
+					{t("forgetAct")}
+				</Button>
+				<Button
+					disabled={input.trim() === ""}
+					data-chronicle-add-save=""
 					hierarchy="secondary"
 					pending={action.pending}
 					onClick={save}
 				>
-					{t("save")}
+					{t(excluding ? "exclude" : "save")}
 				</Button>
-			</Stack>
+			</div>
 			{asked === undefined ? null : (
 				<ConfirmAccess
 					from={NO_ACCESS}
@@ -455,6 +752,16 @@ function AddGrant({ grants, manage, wrote }: AddGrantProps) {
 					next={asked}
 					wrote={added}
 					onClose={() => setAsked(undefined)}
+				/>
+			)}
+			{forgetting === undefined ? null : (
+				<ConfirmSheet
+					title={t("forgetTitle", target?.name || forgetting)}
+					text={t("forgetText")}
+					act={t("forgetAct")}
+					data={{ "data-chronicle-forget-confirm": "" }}
+					onConfirm={async (ctx) => added(await manage.forget({ session: forgetting }, ctx))}
+					onClose={() => setForgetting(undefined)}
 				/>
 			)}
 		</>

@@ -55,6 +55,19 @@ test("手机设置页同时列出编年史和信使，初始化前后显示对�
 		for (const { row } of entries) await b.wait(`document.querySelector('${row}')?.checkVisibility()`);
 	};
 	const fits = async () => assert.ok(await b.evaluate("document.documentElement.scrollWidth <= innerWidth"), "页面不应横向溢出");
+	const unchecked = async (selector) =>
+		assert.equal(await b.evaluate(`document.querySelector('${selector}')?.getAttribute('aria-checked')`), "false", selector);
+	const enable = async (selector, sheet) => {
+		await unchecked(selector);
+		await b.click(selector);
+		await b.settled(sheet);
+		await fits();
+		await b.click(`${sheet} [data-things-confirm-go]`);
+		await b.wait(
+			`document.querySelector('${selector}')?.getAttribute('aria-checked') === 'true' && !document.querySelector('${sheet}')`,
+		);
+		await fits();
+	};
 	const shoot = async (name) => {
 		if (process.env.SETTINGS_SHOTS) await b.screenshot(join(process.env.SETTINGS_SHOTS, `${name}.png`));
 	};
@@ -93,6 +106,16 @@ test("手机设置页同时列出编年史和信使，初始化前后显示对�
 		await shoot(`${name}-ready`);
 		for (const selector of ready) await b.wait(`document.querySelector('${selector}')?.checkVisibility()`);
 		await fits();
+		if (name === "chronicle") {
+			await enable("[data-chronicle-global-archive]", "[data-chronicle-global-confirm]");
+			await unchecked("[data-chronicle-global-read]");
+			await b.wait("document.querySelector('[data-chronicle-progress=idle]')?.checkVisibility()");
+			await enable("[data-chronicle-global-read]", "[data-chronicle-global-confirm]");
+		} else {
+			await enable("[data-courier-topics]", "[data-courier-topics-confirm]");
+			await unchecked("[data-courier-notify]");
+		}
+		await shoot(`${name}-enabled`);
 	}
 	assert.deepEqual(b.errors, []);
 	assert.deepEqual(server.errors, []);

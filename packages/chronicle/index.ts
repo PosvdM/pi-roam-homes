@@ -48,6 +48,7 @@ export class SearchIndex {
 	readonly #upsert: StatementSync;
 	readonly #addGrams: StatementSync;
 	readonly #dropGrams: StatementSync;
+	readonly #dropSession: StatementSync;
 
 	constructor() {
 		this.#db = new DatabaseSync(":memory:");
@@ -62,6 +63,9 @@ export class SearchIndex {
 			RETURNING id`);
 		this.#addGrams = this.#db.prepare("INSERT INTO grams (rowid, folded) VALUES (?, ?)");
 		this.#dropGrams = this.#db.prepare("DELETE FROM grams WHERE rowid = ?");
+		this.#dropSession = this.#db.prepare("DELETE FROM grams WHERE rowid IN (SELECT id FROM rows WHERE device = ? AND session = ?)");
+		// FTS5 写入内部表后，run() 返回的 lastInsertRowid 可能超过 2^53，按 number 读取会抛出错误并回滚删除。
+		for (const statement of [this.#addGrams, this.#dropGrams, this.#dropSession]) statement.setReadBigInts(true);
 	}
 
 	/** 写入一批消息，任一条无效时整批回滚。同一位置的消息以最后写入的为准。 */
@@ -80,10 +84,11 @@ export class SearchIndex {
 
 	remove(device: string, session: string): void {
 		this.#transaction(() => {
-			this.#db
-				.prepare("DELETE FROM grams WHERE rowid IN (SELECT id FROM rows WHERE device = ? AND session = ?)")
-				.run(device, session);
-			this.#db.prepare("DELETE FROM rows WHERE device = ? AND session = ?").run(device, session);
+			this.#dropSession.run(device, session);
+			const dropRows = this.#db.prepare("DELETE FROM rows WHERE device = ? AND session = ?");
+			// lastInsertRowid 属于整个连接，此处仍是上一条语句留下的值。
+			dropRows.setReadBigInts(true);
+			dropRows.run(device, session);
 		});
 	}
 
