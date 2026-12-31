@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { connect } from "node:net";
 import { join } from "node:path";
@@ -36,14 +36,33 @@ function workspace(t, stop = async () => {}) {
 	});
 	return base;
 }
-function client(home, device, token) {
+/** 客户端只在状态码与错误码相符时才认定为 Homes 的拒绝。 */
+const errors = {
+	400: ["invalid"],
+	401: ["unauthorized"],
+	403: ["forbidden"],
+	404: ["missing"],
+	405: ["method"],
+	409: ["conflict", "forgotten", "history_changed"],
+	429: ["busy"],
+};
+/** checkpoint 是客户端已知的最大位置 { seq, anchor }。 */
+function client(home, device, token, checkpoint) {
 	const call = async (path, options = {}) => {
 		const response = await fetch(home.url + path, {
 			redirect: "error",
 			...options,
-			headers: { authorization: `Bearer ${token}`, ...options.headers },
+			headers: {
+				authorization: `Bearer ${token}`,
+				...(checkpoint ? { "x-homes-checkpoint": `${checkpoint.seq}:${checkpoint.anchor}` } : {}),
+				...options.headers,
+			},
 		});
-		return { status: response.status, body: await response.json() };
+		assert.equal(response.headers.get("x-homes-protocol"), "1");
+		assert.match(response.headers.get("content-type"), /^application\/json/);
+		const body = await response.json();
+		if (response.status !== 200) assert.ok(errors[response.status].includes(body.error), `${response.status} ${body.error}`);
+		return { status: response.status, body };
 	};
 	const post = (channel, key, data, extra = {}) =>
 		call(`/v1/${channel}`, { method: "POST", body: JSON.stringify({ key, data, ...extra }) });
@@ -52,6 +71,7 @@ function client(home, device, token) {
 		token,
 		call,
 		post,
+		knowing: (checkpoint) => client(home, device, token, checkpoint),
 		pull: async (channel, after = 0) => (await call(`/v1/${channel}?after=${after}`)).body,
 		async send(key, data) {
 			const { status, body } = await post("courier", key, data);
@@ -147,7 +167,8 @@ test("首次提交、重试和并发重试返回同一回执，键被占用时�
 	} = await setup(t, "desk", "laptop");
 	const session = randomUUID();
 	const first = await a.post("chronicle", "k", page(session));
-	assert.deepEqual(first, { status: 200, body: { id: "desk/k", seq: first.body.seq } });
+	assert.deepEqual(first, { status: 200, body: { id: "desk/k", seq: first.body.seq, anchor: first.body.anchor } });
+	assert.match(first.body.anchor, /^[a-f0-9]{32}$/);
 	const { kind, conversation, messages } = page(session);
 	assert.deepEqual(await a.post("chronicle", "k", { messages, conversation, session, kind }), first, "字段顺序不影响幂等");
 	const conflict = await a.post("chronicle", "k", page(randomUUID()));
@@ -208,7 +229,18 @@ test("拒绝错误结构、身份字段和超限内容，不写入任何记录",
 		assert.equal((await a.call("/v1/chronicle", { method: "POST", body })).status, 400);
 	for (const query of ["after=-1", "after=x", "after=1&after=2", "after=9007199254740993", "before=1", ""])
 		assert.equal((await a.call(`/v1/chronicle?${query}`)).status, 400, query);
-	assert.equal((await a.call("/v1/chronicle?after=1")).status, 409, "游标不能超出服务端记录");
+	assert.deepEqual(
+		await a.call("/v1/chronicle?after=1"),
+		{ status: 409, body: { error: "history_changed" } },
+		"游标超出服务端记录",
+	);
+	const anchor = "0".repeat(32);
+	for (const value of ["", "1", "x", `0:${anchor}`, "1:", `1:${"A".repeat(32)}`, `1:${anchor}0`, `9007199254740993:${anchor}`]) {
+		const headers = { "x-homes-checkpoint": value };
+		const body = JSON.stringify({ key: "k", data: page(session) });
+		for (const options of [{ headers }, { headers, method: "POST", body }])
+			assert.equal((await a.call("/v1/chronicle", options)).body.error, "invalid", value);
+	}
 	assert.deepEqual(readSnapshot(dir), { chronicle: [], courier: [] });
 	const large = await a.post(
 		"chronicle",
@@ -252,6 +284,159 @@ test("分批续读不漏项，归档由各设备共享，信件只交给双方",
 	assert.deepEqual((await c.pull("courier", outside.through)).items, []);
 	await b.send("mail", letter("tablet"));
 	assert.equal((await c.pull("courier", outside.through)).items[0].id, "laptop/mail");
+});
+
+/** 停止服务，用备份替换服务库后重新启动。 */
+async function restore(home, dir, backup) {
+	await home.stop();
+	for (const name of readdirSync(dir)) rmSync(join(dir, name));
+	copyFileSync(backup, join(dir, "homes-server.sqlite"));
+	await home.start();
+}
+function backUp(dir) {
+	const target = join(dir, "..", `backup-${randomUUID()}.sqlite`);
+	const db = new DatabaseSync(join(dir, "homes-server.sqlite"), { readOnly: true });
+	try {
+		db.prepare("VACUUM INTO ?").run(target);
+	} finally {
+		db.close();
+	}
+	return target;
+}
+const changed = { status: 409, body: { error: "history_changed" } };
+
+test("恢复旧库后，即使序号追平或超过，也拒绝见过后续历史的设备读写", async (t) => {
+	const {
+		home,
+		dir,
+		clients: [a, b],
+	} = await setup(t, "desk", "laptop");
+	const [kept, forgotten] = [randomUUID(), randomUUID()];
+	await a.post("chronicle", "secret", page(forgotten));
+	const mail = await b.send("mail", letter("desk"));
+	const early = await b.pull("chronicle");
+	const backup = backUp(dir);
+	for (let i = 1; i <= 3; i++) await a.post("chronicle", `after-${i}`, page(kept));
+	const forget = { kind: "forget", session: forgotten };
+	const { body: known } = await a.post("chronicle", "forget", forget);
+	const reply = { kind: "step", at, to: "laptop", letter: mail, parent: mail, action: "reply", text: "收到" };
+	await restore(home, dir, backup);
+
+	const seen = a.knowing(known);
+	const refused = async (stage) => {
+		const before = readSnapshot(dir);
+		for (const channel of ["chronicle", "courier"])
+			for (const after of [0, early.through, known.seq])
+				assert.deepEqual(await seen.call(`/v1/${channel}?after=${after}`), changed, `${stage} ${channel} ${after}`);
+		for (const [channel, key, data] of [
+			["chronicle", "new", page(kept)],
+			["chronicle", "secret", page(forgotten)],
+			["chronicle", "after-1", page(kept)],
+			["chronicle", "forget", forget],
+			["courier", "reply", reply],
+			// 原信只存在于恢复前的库中时，不能返回 403 使客户端丢弃待发内容。
+			["courier", "lost", { ...reply, letter: "laptop/lost", parent: "laptop/lost" }],
+		])
+			assert.deepEqual(await seen.post(channel, key, data), changed, `${stage} ${key}`);
+		assert.deepEqual(readSnapshot(dir), before, "被拒绝的请求不能写入");
+	};
+	await refused("序号落后");
+	const other = b.knowing({ seq: early.through, anchor: early.anchor });
+	let last = 0;
+	while (last < known.seq + 3) {
+		const { status, body } = await other.post("chronicle", `lap-${last}`, page(randomUUID()));
+		assert.equal(status, 200, "只见过共同历史的设备可以继续");
+		last = body.seq;
+		if (last === known.seq) await refused("序号追平");
+	}
+	await refused("序号超过");
+	assert.equal((await other.pull("chronicle", early.through)).items.length, last - early.through);
+	await home.stop();
+	await home.start();
+	await refused("再次重启");
+	assert.equal((await client(home, "desk", "x".repeat(43), known).call("/v1/chronicle")).status, 401);
+});
+
+test("恢复旧库后按原顺序重放相同内容，仍能识别为另一段历史", async (t) => {
+	const {
+		home,
+		dir,
+		clients: [a],
+	} = await setup(t, "desk");
+	const backup = backUp(dir);
+	const data = page(randomUUID());
+	const { body: first } = await a.post("chronicle", "same", data);
+	await restore(home, dir, backup);
+	const { body: second } = await a.post("chronicle", "same", data);
+	assert.equal(second.seq, first.seq);
+	assert.notEqual(second.anchor, first.anchor);
+	assert.deepEqual(await a.knowing(first).call("/v1/chronicle"), changed);
+	assert.equal((await a.knowing(second).call("/v1/chronicle")).status, 200);
+});
+
+test("水位在重试、重启和禁录后保持不变，也不透露其他设备的事件", async (t) => {
+	const {
+		home,
+		clients: [a, b, c],
+	} = await setup(t, "desk", "laptop", "tablet");
+	assert.deepEqual(await c.pull("courier"), { items: [], through: 0, anchor: "", more: false });
+	const session = randomUUID();
+	const text = "x".repeat(100_000);
+	const receipts = [];
+	for (let i = 1; i <= 15; i++)
+		receipts.push((await a.post("chronicle", `p${i}`, page(session, [{ entry: i, at, role: "user", text }]))).body);
+	const first = await c.pull("chronicle");
+	assert.ok(first.more);
+	assert.equal(first.anchor, receipts.find(({ seq }) => seq === first.through).anchor, "分页水位对应本页末尾");
+	const data = letter("laptop");
+	const { body: mail } = await a.post("courier", "private-key", data);
+	const outside = await c.call("/v1/courier?after=0");
+	assert.deepEqual(outside.body, { items: [], through: mail.seq, anchor: mail.anchor, more: false });
+	assert.ok(!/desk|private/.test(JSON.stringify(outside.body)));
+	assert.equal(new Set([...receipts, mail].map(({ anchor }) => anchor)).size, 16);
+
+	const check = async () => {
+		for (const receipt of [receipts[0], receipts[14], mail])
+			for (const party of [a, b, c]) {
+				const { status } = await party.knowing(receipt).call(`/v1/chronicle?after=${receipts[0].seq}`);
+				assert.equal(status, 200, "水位可以大于已读游标");
+			}
+		assert.deepEqual((await a.knowing(mail).post("courier", "private-key", data)).body, mail);
+		assert.equal((await a.knowing(receipts[0]).call(`/v1/chronicle?after=${mail.seq}`)).status, 400, "游标不能超出水位");
+	};
+	await check();
+	assert.deepEqual((await a.post("chronicle", "p1", page(session, [{ entry: 1, at, role: "user", text }]))).body, receipts[0]);
+	const { body: forget } = await a.knowing(mail).post("chronicle", "forget", { kind: "forget", session });
+	await check();
+	await home.stop();
+	await home.start();
+	await check();
+	assert.deepEqual((await a.knowing(receipts[14]).post("chronicle", "forget", { kind: "forget", session })).body, forget);
+	assert.deepEqual((await a.knowing(receipts[14]).post("chronicle", "p1", page(session))).body, { error: "forgotten" });
+	const rest = await c.knowing({ seq: first.through, anchor: first.anchor }).pull("chronicle", first.through);
+	assert.deepEqual(
+		rest.items.map(({ id }) => id),
+		["desk/forget"],
+	);
+	assert.equal(rest.anchor, forget.anchor);
+});
+
+test("拒绝打开没有水位的旧版数据库，保留原有数据", async (t) => {
+	const dir = workspace(t);
+	const file = join(dir, "homes-server.sqlite");
+	const db = new DatabaseSync(file);
+	db.exec("CREATE TABLE updates (seq INTEGER PRIMARY KEY,data TEXT); INSERT INTO updates VALUES (1,'虚构'); PRAGMA user_version=1");
+	db.close();
+	await assert.rejects(startHomes({ dir, port: 0 }), /版本不受支持/);
+	assert.throws(() => registerDevice(dir, "desk"), /版本不受支持/);
+	assert.throws(() => readSnapshot(dir), /版本不受支持/);
+	const after = new DatabaseSync(file, { readOnly: true });
+	try {
+		assert.equal(after.prepare("SELECT data FROM updates").get().data, "虚构");
+		assert.equal(after.prepare("PRAGMA user_version").get().user_version, 1);
+	} finally {
+		after.close();
+	}
 });
 
 test("永久禁录清除已有归档，拒绝新旧页面，重试禁录仍成功", async (t) => {

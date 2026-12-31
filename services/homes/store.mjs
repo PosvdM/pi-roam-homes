@@ -3,11 +3,12 @@ import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { checkDevice } from "../../packages/core/device.ts";
-import { Forgotten, originOf, Refusal } from "./protocol.mjs";
+import { originOf, Refusal } from "./protocol.mjs";
 
 /** @typedef {import("../../packages/core/homes.ts").Channel} Channel */
+/** @typedef {{seq:number,anchor:string}|undefined} Checkpoint */
 
-const version = 1;
+const version = 2;
 const file = (dir) => join(dir, "homes-server.sqlite");
 const pageItems = 200;
 const pageBytes = 1024 * 1024;
@@ -24,6 +25,7 @@ function transaction(db, begin, fn) {
 		throw error;
 	}
 }
+const changed = () => new Refusal(409, "服务端历史与客户端已知的记录不一致", "history_changed");
 const stored = (row) => ({
 	key: row.key,
 	data: JSON.parse(row.data),
@@ -50,9 +52,10 @@ export class Store {
 				const found = db.prepare("PRAGMA user_version").get().user_version;
 				if (found === version) return;
 				if (found !== 0) throw new Error("数据库版本不受支持");
-				// kind 为 page 且 data 为 NULL 的行是已清除的归档，只保留幂等键。
+				// kind 为 page 且 data 为 NULL 的行是已清除的归档，只保留幂等键和位置标识。
+				// anchor 是每个位置的随机标识。恢复旧库后，即使 seq 重新追平，标识也不同，客户端可据此发现历史已改变。
 				db.exec(`CREATE TABLE devices (name TEXT PRIMARY KEY,token TEXT UNIQUE,seen INTEGER NOT NULL) STRICT;
-   CREATE TABLE updates (seq INTEGER PRIMARY KEY AUTOINCREMENT,channel TEXT NOT NULL,device TEXT NOT NULL,key TEXT NOT NULL,
+   CREATE TABLE updates (seq INTEGER PRIMARY KEY AUTOINCREMENT,anchor TEXT NOT NULL,channel TEXT NOT NULL,device TEXT NOT NULL,key TEXT NOT NULL,
     kind TEXT NOT NULL,data TEXT,session TEXT,recipient TEXT,topic TEXT,letter TEXT,action TEXT,UNIQUE(channel,device,key)) STRICT;
    CREATE INDEX feed ON updates(channel,seq);
    CREATE INDEX pages ON updates(device,session) WHERE session IS NOT NULL;
@@ -105,31 +108,44 @@ export class Store {
 		return this.#db.prepare("SELECT name,seen FROM devices WHERE token IS NOT NULL ORDER BY name").all();
 	}
 
+	/** @param {number} seq @returns {string} 没有该位置时为空。 */
+	#anchor(seq) {
+		return this.#db.prepare("SELECT anchor FROM updates WHERE seq=?").get(seq)?.anchor ?? "";
+	}
+	/** 须在读写所用的事务内调用。 @param {Checkpoint} checkpoint */
+	#verify(checkpoint) {
+		if (checkpoint && this.#anchor(checkpoint.seq) !== checkpoint.anchor) throw changed();
+	}
+
 	/**
 	 * 身份在写入事务内重新核对，请求体上传期间撤销的设备不能写入。
-	 * @param {string} grant @param {Channel} channel
-	 * @returns {{receipt:{id:string,seq:number},audience?:string[]|"all"}} 幂等重试没有 audience。
+	 * 水位先于其他条件核对：恢复旧库后可能缺少原信等记录，据此拒绝会使客户端误删待发内容。
+	 * @param {string} grant @param {Channel} channel @param {{key:string,data:any}} submission @param {Checkpoint} checkpoint
+	 * @returns {{receipt:{id:string,seq:number,anchor:string},audience?:string[]|"all"}} 幂等重试没有 audience。
 	 */
-	submit(grant, channel, { key, data }) {
+	submit(grant, channel, { key, data }, checkpoint) {
 		const json = JSON.stringify(data);
 		const result = transaction(this.#db, "BEGIN IMMEDIATE", () => {
 			const device = this.identify(grant);
+			this.#verify(checkpoint);
 			const id = `${device}/${key}`;
-			if (data.kind === "page" && this.#forgotten(device, data.session)) throw new Forgotten();
+			if (data.kind === "page" && this.#forgotten(device, data.session)) throw new Refusal(409, "会话已永久禁录", "forgotten");
 			const prior = this.#db
-				.prepare("SELECT seq,data FROM updates WHERE channel=? AND device=? AND key=?")
+				.prepare("SELECT seq,anchor,data FROM updates WHERE channel=? AND device=? AND key=?")
 				.get(channel, device, key);
 			if (prior) {
 				if (prior.data !== json) throw new Refusal(409, "幂等键已用于其他内容");
-				return { receipt: { id, seq: prior.seq } };
+				return { receipt: { id, seq: prior.seq, anchor: prior.anchor } };
 			}
 			if (channel === "courier") this.#mail(device, data);
 			else if (data.kind === "forget") this.#forget(device, data.session);
+			const anchor = randomBytes(16).toString("hex");
 			const { lastInsertRowid } = this.#db
 				.prepare(
-					"INSERT INTO updates(channel,device,key,kind,data,session,recipient,topic,letter,action) VALUES (?,?,?,?,?,?,?,?,?,?)",
+					"INSERT INTO updates(anchor,channel,device,key,kind,data,session,recipient,topic,letter,action) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
 				)
 				.run(
+					anchor,
 					channel,
 					device,
 					key,
@@ -142,7 +158,7 @@ export class Store {
 					data.action ?? null,
 				);
 			const audience = channel === "chronicle" ? /** @type {const} */ ("all") : [device, data.to];
-			return { receipt: { id, seq: Number(lastInsertRowid) }, audience };
+			return { receipt: { id, seq: Number(lastInsertRowid), anchor }, audience };
 		});
 		if (data.kind === "forget" && result.audience) {
 			this.#scrub = true;
@@ -208,11 +224,14 @@ export class Store {
 		if (!allowed[action] || parent !== expected) throw new Refusal(409, "信件状态已变化，不能执行该步骤");
 	}
 
-	/** @param {string} device @param {Channel} channel @param {number} after */
-	changes(device, channel, after) {
+	/** @param {string} device @param {Channel} channel @param {number} after @param {Checkpoint} checkpoint */
+	changes(device, channel, after, checkpoint) {
+		if (checkpoint && after > checkpoint.seq) throw new Refusal(400, "同步游标超出已知水位");
 		return transaction(this.#db, "BEGIN", () => {
+			this.#verify(checkpoint);
 			const last = Number(this.#db.prepare("SELECT max(seq) AS last FROM updates").get().last ?? 0);
-			if (after > last) throw new Refusal(409, "同步游标超出服务端记录，请检查服务端数据是否恢复自旧备份");
+			if (after > last) throw changed();
+			const page = (items, through, more) => ({ items, through, anchor: this.#anchor(through), more });
 			const rows = this.#db
 				.prepare(
 					`SELECT seq,device,key,data FROM updates WHERE channel=? AND seq>? AND data IS NOT NULL
@@ -223,11 +242,10 @@ export class Store {
 			let bytes = 0;
 			for (const row of rows) {
 				bytes += Buffer.byteLength(row.data);
-				if (items.length && (items.length >= pageItems || bytes > pageBytes))
-					return { items, through: items.at(-1).seq, more: true };
+				if (items.length && (items.length >= pageItems || bytes > pageBytes)) return page(items, items.at(-1).seq, true);
 				items.push(stored(row));
 			}
-			return { items, through: last, more: false };
+			return page(items, last, false);
 		});
 	}
 	/**

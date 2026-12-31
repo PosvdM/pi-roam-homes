@@ -19,21 +19,17 @@ const codes = {
 	429: "busy",
 };
 
-/** 可以直接返回给客户端的错误。message 不得包含消息正文、题名或凭据。 */
+/**
+ * 可以直接返回给客户端的错误。message 不得包含消息正文、题名或凭据。
+ * 客户端需要专门处理的错误另传 code，响应中只有该错误码。
+ */
 export class Refusal extends Error {
-	/** @param {number} status @param {string} message */
-	constructor(status, message) {
+	/** @param {number} status @param {string} message @param {string} [code] */
+	constructor(status, message, code) {
 		super(message);
 		this.status = status;
 		/** @type {{error:string,message?:string}} */
-		this.body = { error: codes[status] ?? "unavailable", message };
-	}
-}
-/** 客户端收到此错误后清除本地待发的归档，因此响应与其他 409 冲突不同。 */
-export class Forgotten extends Refusal {
-	constructor() {
-		super(409, "会话已永久禁录");
-		this.body = { error: "forgotten" };
+		this.body = code ? { error: code } : { error: codes[status] ?? "unavailable", message };
 	}
 }
 /** @returns {asserts ok} */
@@ -144,6 +140,18 @@ function parseMail(input) {
 		...checklist,
 		...(topic === undefined ? {} : { topic, title }),
 	};
+}
+
+/**
+ * 客户端已知的最大位置及其标识。没有请求头时返回 undefined，此时无法发现服务端数据已回退。
+ * @param {string|string[]|undefined} header @returns {{seq:number,anchor:string}|undefined}
+ */
+export function parseCheckpoint(header) {
+	if (header === undefined) return;
+	const [, position, anchor] = /^([1-9]\d{0,15}):([a-f0-9]{32})$/.exec(String(header)) ?? [];
+	const seq = Number(position);
+	need(anchor && Number.isSafeInteger(seq), "同步水位格式错误");
+	return { seq, anchor };
 }
 
 /**

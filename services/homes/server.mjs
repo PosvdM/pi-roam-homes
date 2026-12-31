@@ -2,13 +2,15 @@ import { closeSync, fsyncSync, openSync, rmSync, writeSync } from "node:fs";
 import { createServer } from "node:http";
 import { WebSocketServer } from "ws";
 import { homesPaths } from "../../packages/core/homes.ts";
-import { maxBody, parseSubmission, Refusal } from "./protocol.mjs";
+import { maxBody, parseCheckpoint, parseSubmission, Refusal } from "./protocol.mjs";
 import { Store } from "./store.mjs";
 
 export { readSnapshot } from "./store.mjs";
 
 /** @typedef {import("../../packages/core/homes.ts").Channel} Channel */
 
+/** 客户端据此区分 Homes 自身的错误和反向代理生成的错误。 */
+const protocolHeader = { "x-homes-protocol": "1" };
 // 每台设备可连续发送 1200 个请求，之后每秒恢复 50 个，足够首次补录使用。
 const burst = 1200;
 const refill = 50;
@@ -118,14 +120,15 @@ class Homes {
 		this.#saw(device);
 		const { method } = request;
 		if (method !== "GET" && !(channel && method === "POST")) throw new Refusal(405, "请求方法不受支持");
+		const checkpoint = channel && parseCheckpoint(request.headers["x-homes-checkpoint"]);
 		if (channel && method === "GET") {
 			if (rest.length) throw new Refusal(400, "同步游标格式错误");
-			return this.#store.changes(device, channel, afterOf(query ?? "after=0"));
+			return this.#store.changes(device, channel, afterOf(query ?? "after=0"), checkpoint);
 		}
 		if (query !== undefined) throw new Refusal(400, "该接口不接受查询参数");
 		if (!channel) return this.#presence(device);
 		const submission = parseSubmission(channel, await readJson(request));
-		const { receipt, audience } = this.#store.submit(grant, channel, submission);
+		const { receipt, audience } = this.#store.submit(grant, channel, submission, checkpoint);
 		if (audience) this.#wake(channel, audience);
 		return receipt;
 	}
@@ -163,6 +166,7 @@ class Homes {
 			"content-length": bytes.length,
 			"cache-control": "no-store",
 			"x-content-type-options": "nosniff",
+			...protocolHeader,
 			...(status === 429 ? { "retry-after": "5" } : {}),
 		});
 		response.end(bytes);
