@@ -159,9 +159,10 @@ async function createHomesFixture(t) {
 	return fixture;
 }
 
-/** 创建仅转发 HTTP 请求的回环代理（透传授权与水位头），可按需注入非协议响应。 */
+/** 创建仅转发 HTTP 请求的回环代理（默认两向透传授权与水位头），可按需注入非协议响应或抹除/篡改水位头。 */
 async function createHttpProxy(t, targetUrl) {
 	let fault;
+	let rewrite;
 	const seenRequests = [];
 	const proxy = createServer(async (req, res) => {
 		const chunks = [];
@@ -183,8 +184,11 @@ async function createHttpProxy(t, targetUrl) {
 			if (req.headers[name] !== undefined) headers[name] = req.headers[name];
 		}
 		if (body.length > 0) headers["content-length"] = String(body.length);
+		rewrite?.onRequest?.(req, headers);
 		const upstream = httpRequest(`${targetUrl}${req.url}`, { method: req.method, headers }, (upRes) => {
-			res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+			const resHeaders = { ...upRes.headers };
+			rewrite?.onResponse?.(req, upRes, resHeaders);
+			res.writeHead(upRes.statusCode ?? 502, resHeaders);
 			upRes.pipe(res);
 		});
 		upstream.on("error", () => {
@@ -207,6 +211,9 @@ async function createHttpProxy(t, targetUrl) {
 		seenRequests,
 		setFault(fn) {
 			fault = fn;
+		},
+		setRewrite(hooks) {
+			rewrite = hooks;
 		},
 	};
 }
@@ -456,48 +463,111 @@ test("Homes 旧库恢复（在线客户端先遇 after>last 后被对端追平 s
 	);
 });
 
-test("Homes 协议水位锚点与 POST 回执水位持久化：anchor 格式、先于幂等/禁录校验与水位高于已读游标", async (t) => {
+test("Homes 协议水位锚点与 POST 回执水位持久化：anchor 格式、必传与回传 X-Homes-Checkpoint、先于幂等/禁录校验与水位高于已读游标", async (t) => {
 	const fx = await createHomesFixture(t);
 	const s1 = sessionId(21);
 
-	// 1. 空库 GET：through=0 且 anchor=""。
-	const empty = await rawRequest(fx.url, `${homesPaths.chronicle}?after=0`, { token: fx.tokens.desk });
+	// 0. 未授权请求不依赖水位头仍返回 401；已认证请求缺头返回 428 且不写入；错格式返回 400 且不写入。
+	const unauth = await rawRequest(fx.url, `${homesPaths.chronicle}?after=0`);
+	assert.equal(unauth.status, 401);
+	assert.equal(unauth.headers.get("x-homes-protocol"), "1");
+	assert.deepEqual(unauth.json, { error: "unauthorized" });
+
+	const missingGet = await rawRequest(fx.url, `${homesPaths.chronicle}?after=0`, { token: fx.tokens.desk });
+	assert.equal(missingGet.status, 428);
+	assert.equal(missingGet.headers.get("x-homes-protocol"), "1");
+	assert.deepEqual(missingGet.json, { error: "checkpoint_required" });
+
+	const missingPost = await rawRequest(fx.url, homesPaths.chronicle, {
+		method: "POST",
+		token: fx.tokens.desk,
+		body: pageSubmission(s1, 1, "缺头不得写入", "no-cp-1"),
+	});
+	assert.equal(missingPost.status, 428);
+	assert.equal(missingPost.headers.get("x-homes-protocol"), "1");
+	assert.deepEqual(missingPost.json, { error: "checkpoint_required" });
+	assert.equal(readSnapshot(fx.srvDir).chronicle.length, 0, "缺头 428 不得发生写入");
+
+	for (const badHeader of ["bad", "0:abc", "1:nothex"]) {
+		const badGet = await rawRequest(fx.url, `${homesPaths.chronicle}?after=0`, {
+			token: fx.tokens.desk,
+			checkpoint: badHeader,
+		});
+		assert.equal(badGet.status, 400);
+		assert.equal(badGet.headers.get("x-homes-protocol"), "1");
+		assert.deepEqual(badGet.json, { error: "invalid" });
+
+		const badPost = await rawRequest(fx.url, homesPaths.chronicle, {
+			method: "POST",
+			token: fx.tokens.desk,
+			checkpoint: badHeader,
+			body: pageSubmission(s1, 1, "错格式头不得写入", "bad-cp-1"),
+		});
+		assert.equal(badPost.status, 400);
+		assert.equal(badPost.headers.get("x-homes-protocol"), "1");
+		assert.deepEqual(badPost.json, { error: "invalid" });
+	}
+	assert.equal(readSnapshot(fx.srvDir).chronicle.length, 0, "错格式头 400 不得发生写入");
+
+	// 无历史头 "0" 且 GET after>0 返回 400 invalid，并原样回传合法头 "0"。
+	const zeroWithAfter = await rawRequest(fx.url, `${homesPaths.chronicle}?after=1`, {
+		token: fx.tokens.desk,
+		checkpoint: "0",
+	});
+	assert.equal(zeroWithAfter.status, 400);
+	assert.equal(zeroWithAfter.headers.get("x-homes-protocol"), "1");
+	assert.equal(zeroWithAfter.headers.get("x-homes-checkpoint"), "0");
+	assert.deepEqual(zeroWithAfter.json, { error: "invalid" });
+
+	// 1. 空库 GET 显式传 "0"：through=0、anchor=""，且 200 原样回传 X-Homes-Checkpoint: 0。
+	const empty = await rawRequest(fx.url, `${homesPaths.chronicle}?after=0`, { token: fx.tokens.desk, checkpoint: "0" });
 	assert.equal(empty.status, 200);
+	assert.equal(empty.headers.get("x-homes-checkpoint"), "0");
 	assert.equal(empty.json.through, 0);
 	assert.equal(empty.json.anchor, "");
 	assert.deepEqual(empty.json.items, []);
 
-	// 2. POST 回执与 GET Changes 返回 32 位小写 hex anchor，且禁录抹去正文后原位置水位仍有效。
+	// 2. POST 回执与 GET Changes 返回 32 位小写 hex anchor 并原样回传水位头，禁录抹去正文后原位置水位仍有效。
 	const pageSub = pageSubmission(s1, 1, "锚点校验原文-山岚", "anchor-page-1");
 	const pagePost = await rawRequest(fx.url, homesPaths.chronicle, {
 		method: "POST",
 		token: fx.tokens.desk,
+		checkpoint: "0",
 		body: pageSub,
 	});
 	assert.equal(pagePost.status, 200);
+	assert.equal(pagePost.headers.get("x-homes-checkpoint"), "0");
 	assert.match(pagePost.json.anchor, ANCHOR_HEX);
+	const pageCheckpoint = `${pagePost.json.seq}:${pagePost.json.anchor}`;
 
-	const afterPage = await rawRequest(fx.url, `${homesPaths.chronicle}?after=0`, { token: fx.tokens.desk });
+	const afterPage = await rawRequest(fx.url, `${homesPaths.chronicle}?after=0`, {
+		token: fx.tokens.desk,
+		checkpoint: "0",
+	});
 	assert.equal(afterPage.status, 200);
+	assert.equal(afterPage.headers.get("x-homes-checkpoint"), "0");
 	assert.equal(afterPage.json.through, pagePost.json.seq);
 	assert.equal(afterPage.json.anchor, pagePost.json.anchor);
 
 	const forgetPost = await rawRequest(fx.url, homesPaths.chronicle, {
 		method: "POST",
 		token: fx.tokens.desk,
-		checkpoint: `${pagePost.json.seq}:${pagePost.json.anchor}`,
+		checkpoint: pageCheckpoint,
 		body: forgetSubmission(s1),
 	});
 	assert.equal(forgetPost.status, 200);
+	assert.equal(forgetPost.headers.get("x-homes-checkpoint"), pageCheckpoint);
 	assert.match(forgetPost.json.anchor, ANCHOR_HEX);
 	assert.notEqual(forgetPost.json.anchor, pagePost.json.anchor);
+	const forgetCheckpoint = `${forgetPost.json.seq}:${forgetPost.json.anchor}`;
 
-	// 原页被禁录抹去正文后，仍保留持久位置标识，用旧页 seq:anchor 校验可通过。
+	// 原页被禁录抹去正文后，仍保留持久位置标识，用旧页 seq:anchor 校验可通过并原样回传该头。
 	const withWipedCheckpoint = await rawRequest(fx.url, `${homesPaths.chronicle}?after=0`, {
 		token: fx.tokens.desk,
-		checkpoint: `${pagePost.json.seq}:${pagePost.json.anchor}`,
+		checkpoint: pageCheckpoint,
 	});
 	assert.equal(withWipedCheckpoint.status, 200);
+	assert.equal(withWipedCheckpoint.headers.get("x-homes-checkpoint"), pageCheckpoint);
 	assert.equal(withWipedCheckpoint.json.through, forgetPost.json.seq);
 	assert.equal(withWipedCheckpoint.json.anchor, forgetPost.json.anchor);
 
@@ -506,16 +576,20 @@ test("Homes 协议水位锚点与 POST 回执水位持久化：anchor 格式、�
 	const mailPost = await rawRequest(fx.url, homesPaths.courier, {
 		method: "POST",
 		token: fx.tokens.laptop,
+		checkpoint: "0",
 		body: mailSubmission("desk", "cross-channel-mail", mailSecretText),
 	});
 	assert.equal(mailPost.status, 200);
+	assert.equal(mailPost.headers.get("x-homes-checkpoint"), "0");
 	assert.match(mailPost.json.anchor, ANCHOR_HEX);
+	const mailCheckpoint = `${mailPost.json.seq}:${mailPost.json.anchor}`;
 
 	const crossGet = await rawRequest(fx.url, `${homesPaths.chronicle}?after=0`, {
 		token: fx.tokens.desk,
-		checkpoint: `${forgetPost.json.seq}:${forgetPost.json.anchor}`,
+		checkpoint: forgetCheckpoint,
 	});
 	assert.equal(crossGet.status, 200);
+	assert.equal(crossGet.headers.get("x-homes-checkpoint"), forgetCheckpoint);
 	assert.match(crossGet.json.anchor, ANCHOR_HEX);
 	assert.equal(crossGet.text.includes(mailSecretText), false);
 	assert.equal(crossGet.text.includes("cross-channel-mail"), false);
@@ -526,32 +600,47 @@ test("Homes 协议水位锚点与 POST 回执水位持久化：anchor 格式、�
 		assert.equal(crossGet.json.anchor, forgetPost.json.anchor);
 	}
 
-	// 4. 水位不符与 after>last 均返回 409 + X-Homes-Protocol: 1 + {error:"history_changed"}，且水位核对先于幂等与禁录判断。
-	const badAnchor = wrongAnchor(pagePost.json.anchor);
-	for (const req of [
-		rawRequest(fx.url, `${homesPaths.chronicle}?after=0`, {
-			token: fx.tokens.desk,
-			checkpoint: `${pagePost.json.seq}:${badAnchor}`,
-		}),
-		rawRequest(fx.url, `${homesPaths.chronicle}?after=${mailPost.json.seq + 5}`, {
-			token: fx.tokens.desk,
-		}),
-		rawRequest(fx.url, homesPaths.chronicle, {
-			method: "POST",
-			token: fx.tokens.desk,
-			checkpoint: `${pagePost.json.seq}:${badAnchor}`,
-			body: pageSub,
-		}),
-		rawRequest(fx.url, homesPaths.chronicle, {
-			method: "POST",
-			token: fx.tokens.desk,
-			checkpoint: `${pagePost.json.seq}:${badAnchor}`,
-			body: pageSubmission(s1, 2, "禁录会话在错误水位下的提交", "anchor-page-2"),
-		}),
+	// 4. 水位不符与带合法非零水位的 after>last 均返回 409 + X-Homes-Protocol: 1 + 原样回传水位头 + {error:"history_changed"}，
+	// 且水位核对先于幂等与禁录判断。
+	const badCheckpoint = `${pagePost.json.seq}:${wrongAnchor(pagePost.json.anchor)}`;
+	for (const { sentCheckpoint, req } of [
+		{
+			sentCheckpoint: badCheckpoint,
+			req: rawRequest(fx.url, `${homesPaths.chronicle}?after=0`, {
+				token: fx.tokens.desk,
+				checkpoint: badCheckpoint,
+			}),
+		},
+		{
+			sentCheckpoint: mailCheckpoint,
+			req: rawRequest(fx.url, `${homesPaths.chronicle}?after=${mailPost.json.seq + 5}`, {
+				token: fx.tokens.desk,
+				checkpoint: mailCheckpoint,
+			}),
+		},
+		{
+			sentCheckpoint: badCheckpoint,
+			req: rawRequest(fx.url, homesPaths.chronicle, {
+				method: "POST",
+				token: fx.tokens.desk,
+				checkpoint: badCheckpoint,
+				body: pageSub,
+			}),
+		},
+		{
+			sentCheckpoint: badCheckpoint,
+			req: rawRequest(fx.url, homesPaths.chronicle, {
+				method: "POST",
+				token: fx.tokens.desk,
+				checkpoint: badCheckpoint,
+				body: pageSubmission(s1, 2, "禁录会话在错误水位下的提交", "anchor-page-2"),
+			}),
+		},
 	]) {
 		const res = await req;
 		assert.equal(res.status, 409);
 		assert.equal(res.headers.get("x-homes-protocol"), "1");
+		assert.equal(res.headers.get("x-homes-checkpoint"), sentCheckpoint);
 		assert.deepEqual(res.json, { error: "history_changed" });
 	}
 
@@ -655,6 +744,28 @@ test("Homes 反代非协议错误与 413 保护队列：无 X-Homes-Protocol 头
 				body: JSON.stringify({ error: "history_changed" }),
 			},
 		},
+		{
+			name: "带协议头但漏回传水位头的 GET 409 history_changed",
+			match: (req) => req.method === "GET" && req.url?.startsWith(homesPaths.chronicle),
+			reply: {
+				status: 409,
+				headers: { "content-type": "application/json", "x-homes-protocol": "1" },
+				body: JSON.stringify({ error: "history_changed" }),
+			},
+		},
+		{
+			name: "带协议头但错回传水位头的 POST 409 history_changed",
+			match: (req) => req.method === "POST",
+			reply: {
+				status: 409,
+				headers: {
+					"content-type": "application/json",
+					"x-homes-protocol": "1",
+					"x-homes-checkpoint": "999999:00000000000000000000000000000000",
+				},
+				body: JSON.stringify({ error: "history_changed" }),
+			},
+		},
 	];
 
 	for (const item of faults) {
@@ -693,5 +804,164 @@ test("Homes 反代非协议错误与 413 保护队列：无 X-Homes-Protocol 头
 	}
 	for (const r of channelReqs) {
 		assert.match(String(r.checkpoint ?? ""), /^[1-9]\d*:[0-9a-f]{32}$/, "频道请求应附 <seq>:<anchor> 水位头");
+	}
+});
+
+test("Homes 真实反代去头与恢复两向透传：缺请求头 428 不发生写入、漏回传不推进游标与回执、暂停期间不解封", async (t) => {
+	const fx = await createHomesFixture(t);
+	const secrets = [fx.tokens.desk, fx.tokens.laptop];
+	const proxy = await createHttpProxy(t, fx.url);
+	const s1 = sessionId(41);
+	const s2 = sessionId(42);
+	const s3 = sessionId(43);
+
+	// 1. 首次无历史阶段：反代剥离请求 X-Homes-Checkpoint，服务端返回 428 且不发生写入；恢复两向透传后写入成功。
+	proxy.setRewrite({
+		onRequest(_req, headers) {
+			delete headers["x-homes-checkpoint"];
+		},
+	});
+	let desk = await fx.openClient("desk", "chronicle", { url: proxy.url });
+	let laptop = await fx.openClient("laptop", "chronicle");
+	desk.hub.publish(pageSubmission(s1, 1, "首次请求去头保护-云杉", "strip-req-initial"));
+	await desk.hub.sync();
+	assert.equal(desk.hub.status().status, "error");
+	assert.equal(desk.hub.status().pending, 1, "428 缺头应视为临时代理错误并保留队列");
+	assertNoSecrets(desk.hub.status().problem, secrets);
+	assert.equal(readSnapshot(fx.srvDir).chronicle.length, 0, "反代剥离请求水位头时服务端不得发生任何写入");
+
+	// 恢复两向透传：未被持久暂停，待发内容写入并同步到对端。
+	proxy.setRewrite(undefined);
+	await desk.hub.sync();
+	assert.equal(desk.hub.status().status, "ready", `恢复两向透传后应恢复正常，实际：${desk.hub.status().problem}`);
+	assert.equal(desk.hub.status().pending, 0);
+	assert.equal(
+		readSnapshot(fx.srvDir).chronicle.some((u) => u.key === "strip-req-initial"),
+		true,
+	);
+	await laptop.hub.sync();
+	assert.equal(laptop.seen.has("desk/strip-req-initial"), true);
+
+	// 2. 已有历史水位后：分别测试反代剥离请求头、剥离响应回传头、篡改响应回传头，均不得写入新页也不得推进游标。
+	laptop.hub.publish(pageSubmission(s2, 1, "对端消息-反代去头前", "lap-before-strip"));
+	await laptop.hub.sync();
+	desk.hub.publish(pageSubmission(s1, 2, "已有历史去头保护-云杉", "strip-after-history"));
+
+	for (const scenario of [
+		{
+			name: "已有历史后剥离请求 X-Homes-Checkpoint",
+			rewrite: {
+				onRequest(_req, headers) {
+					delete headers["x-homes-checkpoint"];
+				},
+			},
+		},
+		{
+			name: "剥离响应 X-Homes-Checkpoint",
+			rewrite: {
+				onResponse(_req, _upRes, resHeaders) {
+					delete resHeaders["x-homes-checkpoint"];
+				},
+			},
+		},
+		{
+			name: "篡改响应 X-Homes-Checkpoint 为 0",
+			rewrite: {
+				onResponse(_req, _upRes, resHeaders) {
+					resHeaders["x-homes-checkpoint"] = "0";
+				},
+			},
+		},
+	]) {
+		proxy.setRewrite(scenario.rewrite);
+		await desk.hub.sync();
+		const status = desk.hub.status();
+		assert.equal(status.status, "error", `${scenario.name} 应报告代理错误`);
+		assert.equal(status.pending, 1, `${scenario.name} 应保留待发队列`);
+		assertNoSecrets(status.problem, secrets);
+		assert.equal(
+			readSnapshot(fx.srvDir).chronicle.some((u) => u.key === "strip-after-history"),
+			false,
+			`${scenario.name} 时服务端不得写入 strip-after-history`,
+		);
+	}
+
+	// 恢复两向透传：此前未推进游标的对端消息与保留的待发页均正常完成同步。
+	proxy.setRewrite(undefined);
+	await desk.hub.sync();
+	assert.equal(desk.hub.status().status, "ready", `恢复两向透传后应正常同步，实际：${desk.hub.status().problem}`);
+	assert.equal(desk.hub.status().pending, 0);
+	assert.equal(desk.seen.has("laptop/lap-before-strip"), true, "漏回传期间不得推进游标，恢复后应完整拉取对端消息");
+	assert.equal(
+		readSnapshot(fx.srvDir).chronicle.some((u) => u.key === "strip-after-history"),
+		true,
+	);
+	await laptop.hub.sync();
+	assert.equal(laptop.seen.has("desk/strip-after-history"), true);
+
+	// 3. 仅 POST 响应剥离 X-Homes-Checkpoint：客户端不得确认回执，恢复两向透传后幂等重试确认完成。
+	desk.hub.publish(pageSubmission(s1, 3, "回执漏回传保护-云杉", "strip-res-post-only"));
+	proxy.setRewrite({
+		onResponse(req, _upRes, resHeaders) {
+			if (req.method === "POST") delete resHeaders["x-homes-checkpoint"];
+		},
+	});
+	await desk.hub.sync();
+	assert.equal(desk.hub.status().status, "error");
+	assert.equal(desk.hub.status().pending, 1, "POST 响应缺少 X-Homes-Checkpoint 回传时不得确认回执");
+	assertNoSecrets(desk.hub.status().problem, secrets);
+
+	proxy.setRewrite(undefined);
+	await desk.hub.sync();
+	assert.equal(desk.hub.status().status, "ready");
+	assert.equal(desk.hub.status().pending, 0);
+
+	// 4. 持久暂停状态下，反代去头（428 或去响应头）与随后恢复两向透传均不得解除暂停，也不得发生写入。
+	await laptop.close();
+	fx.backup();
+	desk.hub.publish(pageSubmission(s1, 4, "暂停前推进历史-云杉", "before-pause-4"));
+	await desk.hub.sync();
+	assert.equal(desk.hub.status().status, "ready");
+	await desk.close();
+
+	await fx.restoreAndRestart();
+	laptop = await fx.openClient("laptop", "chronicle", { configure: false });
+	for (let i = 1; i <= 3; i++) {
+		laptop.hub.publish(pageSubmission(s3, i, `暂停对照补发-${i}`, `lap-pause-${i}`));
+	}
+	await laptop.hub.sync();
+
+	desk = await fx.openClient("desk", "chronicle", { url: proxy.url, configure: false });
+	desk.hub.publish(pageSubmission(s1, 5, "暂停期间去头待发-云杉", "strip-paused-5"));
+	await desk.hub.sync();
+	assert.equal(desk.hub.status().status, "error");
+	assert.equal(desk.hub.status().pending, 1);
+	assert.equal(
+		readSnapshot(fx.srvDir).chronicle.some((u) => u.key === "strip-paused-5"),
+		false,
+	);
+
+	for (const rewrite of [
+		{
+			onRequest(_req, headers) {
+				delete headers["x-homes-checkpoint"];
+			},
+		},
+		{
+			onResponse(_req, _upRes, resHeaders) {
+				delete resHeaders["x-homes-checkpoint"];
+			},
+		},
+		undefined,
+	]) {
+		proxy.setRewrite(rewrite);
+		await desk.hub.sync();
+		assert.equal(desk.hub.status().status, "error", "暂停状态下反代去头或恢复均不得解除暂停");
+		assert.equal(desk.hub.status().pending, 1);
+		assert.equal(
+			readSnapshot(fx.srvDir).chronicle.some((u) => u.key === "strip-paused-5"),
+			false,
+			"暂停状态下不得写入 strip-paused-5",
+		);
 	}
 });

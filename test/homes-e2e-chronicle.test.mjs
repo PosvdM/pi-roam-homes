@@ -57,18 +57,20 @@ function linkedPaths(fromPath, markdown) {
 	return results;
 }
 
-async function postHomes(url, path, token, submission) {
+async function postHomes(url, path, token, submission, checkpoint = "0") {
 	const response = await fetch(`${url}${path}`, {
 		method: "POST",
 		redirect: "error",
 		headers: {
 			authorization: `Bearer ${token}`,
 			"content-type": "application/json",
+			"x-homes-checkpoint": checkpoint,
 		},
 		body: JSON.stringify(submission),
 	});
 	const text = await response.text();
 	assert.equal(response.status, 200, `POST ${path} 失败：${response.status} ${text}`);
+	assert.equal(response.headers.get("x-homes-checkpoint"), checkpoint, `POST ${path} 应原样回传 X-Homes-Checkpoint`);
 	return JSON.parse(text);
 }
 
