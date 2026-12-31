@@ -34,7 +34,7 @@
 
 每台设备可单独选择。切换认证不改变设备身份、配对、归档或信箱。通过 `node setup.mjs info DATA` 查看配置目录、认证方式和受信公钥。切换后重启对应实例，认证失败时插件不会尝试另一种方式。
 
-- **复用 GitHub CLI 登录**：用运行 Pi Roam 的系统账户执行 `gh auth status --hostname github.com`，确认当前账号可读写目标私库。然后在插件目录运行 `node setup.mjs auth DATA gh`。无需复制令牌。插件会使用本机 `gh` 的当前登录，权限可能覆盖其他仓库。更换账号会影响后续同步。请确保服务进程也能访问凭据存储，且配置时的 PATH 可信。移动或重装 `gh` 后若路径变化，请重新执行配置命令。
+- **复用 GitHub CLI 登录**：需要 GitHub CLI [2.17.0](https://github.com/cli/cli/releases/tag/v2.17.0) 或更高版本。用运行 Pi Roam 的系统账户执行 `gh auth status --hostname github.com`，确认当前账号可读写目标私库。然后在插件目录运行 `node setup.mjs auth DATA gh`。无需复制令牌。插件会使用本机 `gh` 的当前登录，权限可能覆盖其他仓库。更换账号会影响后续同步。请确保服务进程也能访问凭据存储，且配置时的 PATH 可信。移动或重装 `gh` 后若路径变化，请重新执行配置命令。
 - **专用令牌（默认）**：为此设备创建仅限该仓库的细粒度访问令牌，授予 `Contents: Read and write`。将令牌保存到配置目录下的 `github.token`，不要带引号或 `Bearer` 前缀。限制文件权限。若从 CLI 模式切回，运行 `node setup.mjs auth DATA token`。切换到 CLI 模式不会删除或吊销旧令牌，不用时请自行撤销并移除文件。
 
 ## 密钥、授权与恢复
