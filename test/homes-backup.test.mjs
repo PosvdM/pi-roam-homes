@@ -88,6 +88,10 @@ function createFakeGitHub({
 	branch = "main",
 	initialFiles = { ".gitkeep": "" },
 	truncatedRecursive = false,
+	truncatedPostTree = false,
+	writeQuota = Number.POSITIVE_INFINITY,
+	maxRequestBytes = Number.POSITIVE_INFINITY,
+	maxTreeRequestBytes = Number.POSITIVE_INFINITY,
 	failOn = undefined,
 } = {}) {
 	const blobs = new Map();
@@ -95,6 +99,7 @@ function createFakeGitHub({
 	const commits = new Map();
 	const calls = [];
 	const normalizedRepo = repo.toLowerCase();
+	let writesUsed = 0;
 
 	function storeBlob(content) {
 		const buf = Buffer.from(content, "utf8");
@@ -164,10 +169,22 @@ function createFakeGitHub({
 	}
 
 	async function api(method, endpoint, body) {
-		calls.push({ method, endpoint, body });
+		const requestBytes = body !== undefined ? Buffer.byteLength(JSON.stringify(body), "utf8") : 0;
+		calls.push({ method, endpoint, body, requestBytes });
 		if (failOn) {
-			const override = failOn({ method, endpoint, body, calls });
+			const override = failOn({ method, endpoint, body, calls, requestBytes });
 			if (override) return override;
+		}
+		if (method !== "GET") {
+			if (requestBytes > maxRequestBytes) {
+				return { status: 413, data: { message: "Payload Too Large" } };
+			}
+			if (method === "POST" && endpoint.endsWith("/git/trees") && requestBytes > maxTreeRequestBytes) {
+				return { status: 413, data: { message: "Tree Payload Too Large" } };
+			}
+			if (++writesUsed > writeQuota) {
+				return { status: 403, data: { message: "Secondary rate limit exceeded" } };
+			}
 		}
 		const base = `/repos/${repo}`;
 		if (!endpoint.toLowerCase().startsWith(base.toLowerCase())) {
@@ -226,6 +243,7 @@ function createFakeGitHub({
 		if (method === "POST" && sub === "/git/trees") {
 			const baseMap = new Map();
 			if (body.base_tree) {
+				assert.ok(trees.has(body.base_tree), `未知的 base_tree：${body.base_tree}`);
 				for (const item of flattenTree(body.base_tree)) {
 					if (item.type === "blob") baseMap.set(item.path, item.sha);
 				}
@@ -233,7 +251,13 @@ function createFakeGitHub({
 			for (const entry of body.tree) {
 				assert.equal(entry.mode, "100644");
 				assert.equal(entry.type, "blob");
-				if (entry.sha === null) {
+				const hasContent = Object.hasOwn(entry, "content");
+				const hasSha = Object.hasOwn(entry, "sha");
+				assert.notEqual(hasContent, hasSha, "GitHub Create a tree 的 content 与 sha 必须二选一");
+				if (hasContent) {
+					assert.equal(typeof entry.content, "string");
+					baseMap.set(entry.path, storeBlob(entry.content));
+				} else if (entry.sha === null) {
 					baseMap.delete(entry.path);
 				} else {
 					assert.ok(blobs.has(entry.sha));
@@ -241,7 +265,14 @@ function createFakeGitHub({
 				}
 			}
 			const newSha = buildTreeFromMap(baseMap);
-			return { status: 201, data: { sha: newSha } };
+			return {
+				status: 201,
+				data: {
+					sha: newSha,
+					truncated: truncatedPostTree,
+					tree: truncatedPostTree ? [] : trees.get(newSha),
+				},
+			};
 		}
 
 		if (method === "POST" && sub === "/git/commits") {
@@ -271,8 +302,18 @@ function createFakeGitHub({
 		api,
 		calls,
 		commits,
+		trees,
+		blobs,
+		storeBlob,
+		buildTreeFromMap,
+		flattenTree,
 		currentFiles,
 		getHead: () => headSha,
+		getWritesUsed: () => writesUsed,
+		resetWriteQuota: (nextQuota = writeQuota) => {
+			writesUsed = 0;
+			writeQuota = nextQuota;
+		},
 		advanceHead: (extraPath, extraText) => {
 			const map = new Map();
 			for (const item of flattenTree(commits.get(headSha).tree)) {
@@ -930,8 +971,14 @@ test("单次原子增量提交、保留仓库原有文件、二次无变化不�
 	assert.equal(r3.uploaded, files2.size - 1);
 	assert.equal(
 		fake.calls.slice(beforeIncCalls).filter((c) => c.method === "POST" && c.endpoint.endsWith("/git/blobs")).length,
-		r3.uploaded,
+		0,
+		"常规大小文件应通过 git/trees 内联 content 上传，不逐个调用 git/blobs",
 	);
+	const inlineUploadedCount = fake.calls
+		.slice(beforeIncCalls)
+		.filter((c) => c.method === "POST" && c.endpoint.endsWith("/git/trees"))
+		.reduce((sum, c) => sum + c.body.tree.filter((entry) => Object.hasOwn(entry, "content")).length, 0);
+	assert.equal(inlineUploadedCount, r3.uploaded);
 	assert.equal(fake.currentFiles().get("notes/personal.md"), "用户自留笔记，绝不能被清理。\n");
 
 	// 再新增第三天会话时，8 月 1 日的会话文件和日索引都不再变化（已有后一日 08-02），两者均跳过上传
@@ -1296,6 +1343,7 @@ test("会话重命名取最后可用非敏感标题并清理旧托管文件，�
 	const r1b = await pushBackup({ repo: "alice/homes-backup", files: files1b, api: fake.api });
 	assert.equal(r1b.committed, true);
 	assert.equal(r1b.deleted, 1);
+	assert.ok(r1b.treeBatches >= 2, "大小写重命名应先单独提交删除批次再链式提交上传批次");
 	assert.ok(!fake.currentFiles().has(oldDay1Path), "旧小写托管文件应被清理");
 	assert.ok(fake.currentFiles().has(upperPath));
 
@@ -1736,4 +1784,469 @@ test("其他来源的托管文件与损坏远端状态标记：不误删异源�
 		return true;
 	});
 	assert.equal(brokenFake.calls.filter((c) => c.method !== "GET").length, 0);
+});
+
+test("600 会话首次备份在极小写请求额度下通过内联 git/trees 分批链式单次提交成功", async () => {
+	const chronicle = [];
+	const baseAt = bjt("2026-01-01T08:00:00");
+	for (let i = 1; i <= 600; i++) {
+		const key = `k${i}`;
+		chronicle.push({
+			id: `desk/${key}`,
+			key,
+			device: "desk",
+			seq: i,
+			data: {
+				kind: "page",
+				session: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+				conversation: "main",
+				title: `批量会话-${i}`,
+				messages: [
+					{
+						entry: 1,
+						at: baseAt + Math.floor((i - 1) / 10) * 86_400_000 + (i % 10) * 60_000,
+						role: "user",
+						text: `第 ${i} 条对话记录。`,
+					},
+				],
+			},
+		});
+	}
+	const files = renderBackup({ chronicle, courier: [] });
+	assert.ok(files.size > 650, `预期超过 650 个文件，实际 ${files.size}`);
+
+	// 严格限制写请求额度仅 12 次（远低于 665+ 文件数），单次请求体不超过 1 MiB UTF-8 JSON
+	const fake = createFakeGitHub({
+		initialFiles: {
+			".gitkeep": "",
+			"notes/personal.md": "非托管笔记保持原样\n",
+		},
+		writeQuota: 12,
+		maxRequestBytes: 1024 * 1024,
+	});
+
+	const res = await pushBackup({ repo: "alice/homes-backup", files, api: fake.api });
+	assert.equal(res.committed, true);
+	assert.equal(res.uploaded, files.size);
+	assert.equal(res.blobUploads, 0, "常规大小文件不应调用 POST /git/blobs");
+	assert.ok(res.treeBatches >= 4 && res.treeBatches <= 8, `应按批次拆分为少量树请求，实际 ${res.treeBatches}`);
+	assert.ok(fake.getWritesUsed() <= 12, `实际写请求数 ${fake.getWritesUsed()} 应远低于文件数`);
+
+	const blobCalls = fake.calls.filter((c) => c.method === "POST" && c.endpoint.endsWith("/git/blobs"));
+	const treeCalls = fake.calls.filter((c) => c.method === "POST" && c.endpoint.endsWith("/git/trees"));
+	const commitCalls = fake.calls.filter((c) => c.method === "POST" && c.endpoint.endsWith("/git/commits"));
+	const patchCalls = fake.calls.filter((c) => c.method === "PATCH");
+	assert.equal(blobCalls.length, 0);
+	assert.equal(treeCalls.length, res.treeBatches);
+	assert.equal(commitCalls.length, 1, "数百文件仍须单次原子提交");
+	assert.equal(patchCalls.length, 1);
+	assert.equal(patchCalls[0].body.force, false);
+
+	// 核验每个 POST /git/trees 的 UTF-8 JSON 体积、条数与 base_tree 串联
+	for (const call of treeCalls) {
+		assert.ok(call.body.tree.length <= 200);
+		assert.ok(call.requestBytes <= 1024 * 1024);
+	}
+	assert.notEqual(treeCalls[0].body.base_tree, treeCalls[1].body.base_tree, "后续批次必须串联前一批生成的 base_tree");
+
+	// 核验全部渲染文件、根 README 状态标记和非托管文件均完整落地
+	const landed = fake.currentFiles();
+	assert.equal(landed.get("notes/personal.md"), "非托管笔记保持原样\n");
+	assert.equal(parseBackupState(landed.get("README.md")).state.maxSeq, 600);
+	for (const [filePath, content] of files.entries()) {
+		assert.equal(landed.get(filePath), content);
+	}
+
+	// 二次无变化零写入
+	const beforeNoop = fake.calls.length;
+	const noop = await pushBackup({ repo: "alice/homes-backup", files, api: fake.api });
+	assert.equal(noop.committed, false);
+	assert.equal(fake.calls.slice(beforeNoop).filter((c) => c.method !== "GET").length, 0);
+});
+
+test("按 UTF-8 JSON 实测字节拆批、超大单文件回退 git/blobs 与大小写重命名分批隔离", async () => {
+	const sBig = "aaaa0000-0000-4000-8000-000000000001";
+	const sSmall1 = "aaaa0000-0000-4000-8000-000000000002";
+	const sSmall2 = "aaaa0000-0000-4000-8000-000000000003";
+	const sCase = "aaaa0000-0000-4000-8000-000000000004";
+
+	// 构造含多字节中文的超大单文件（约 18 KiB UTF-8），配合较小阈值验证字节拆批与单文件 blob 回退
+	const bigText = "多字节中文超长记录内容。".repeat(550);
+	const files1 = renderBackup({
+		chronicle: [
+			{
+				id: "desk/1",
+				key: "1",
+				device: "desk",
+				seq: 1,
+				data: {
+					kind: "page",
+					session: sBig,
+					conversation: "main",
+					title: "超大文件会话",
+					messages: [{ entry: 1, at: bjt("2026-02-01T09:00:00"), role: "user", text: bigText }],
+				},
+			},
+			{
+				id: "desk/2",
+				key: "2",
+				device: "desk",
+				seq: 2,
+				data: {
+					kind: "page",
+					session: sSmall1,
+					conversation: "main",
+					title: "中文小文件甲",
+					messages: [{ entry: 1, at: bjt("2026-02-01T09:05:00"), role: "user", text: "普通中文内容甲。".repeat(40) }],
+				},
+			},
+			{
+				id: "desk/3",
+				key: "3",
+				device: "desk",
+				seq: 3,
+				data: {
+					kind: "page",
+					session: sSmall2,
+					conversation: "main",
+					title: "中文小文件乙",
+					messages: [{ entry: 1, at: bjt("2026-02-01T09:10:00"), role: "user", text: "普通中文内容乙。".repeat(40) }],
+				},
+			},
+			{
+				id: "desk/4",
+				key: "4",
+				device: "desk",
+				seq: 4,
+				data: {
+					kind: "page",
+					session: sCase,
+					conversation: "main",
+					title: "case测试",
+					messages: [{ entry: 1, at: bjt("2026-02-01T09:15:00"), role: "user", text: "大小写重命名测试。" }],
+				},
+			},
+		],
+		courier: [],
+	});
+
+	const fake = createFakeGitHub({
+		initialFiles: { ".gitkeep": "" },
+		maxTreeRequestBytes: 4096,
+	});
+	const r1 = await pushBackup({
+		repo: "alice/homes-backup",
+		files: files1,
+		api: fake.api,
+		maxTreeBatchItems: 100,
+		maxTreeBatchBytes: 4096,
+		maxInlineEntryBytes: 3000,
+	});
+	assert.equal(r1.committed, true);
+	assert.equal(r1.blobUploads, 1, "仅超大单文件应回退 POST /git/blobs");
+	assert.ok(r1.treeBatches >= 2, "按 UTF-8 JSON 实测字节应自动拆分多批");
+	for (const call of fake.calls.filter((c) => c.method === "POST" && c.endpoint.endsWith("/git/trees"))) {
+		assert.ok(call.requestBytes <= 4096, `单批 POST /git/trees 超过字节上限：${call.requestBytes}`);
+	}
+	assert.equal(fake.calls.filter((c) => c.method === "POST" && c.endpoint.endsWith("/git/commits")).length, 1);
+	for (const [filePath, content] of files1.entries()) {
+		assert.equal(fake.currentFiles().get(filePath), content);
+	}
+
+	// 大小写重命名（case测试 -> CASE测试）：核验删除批与上传批严格分离，且绝不出现在同一树请求中
+	const files2 = renderBackup({
+		chronicle: [
+			{
+				id: "desk/1",
+				key: "1",
+				device: "desk",
+				seq: 1,
+				data: {
+					kind: "page",
+					session: sBig,
+					conversation: "main",
+					title: "超大文件会话",
+					messages: [{ entry: 1, at: bjt("2026-02-01T09:00:00"), role: "user", text: bigText }],
+				},
+			},
+			{
+				id: "desk/2",
+				key: "2",
+				device: "desk",
+				seq: 2,
+				data: {
+					kind: "page",
+					session: sSmall1,
+					conversation: "main",
+					title: "中文小文件甲",
+					messages: [{ entry: 1, at: bjt("2026-02-01T09:05:00"), role: "user", text: "普通中文内容甲。".repeat(40) }],
+				},
+			},
+			{
+				id: "desk/3",
+				key: "3",
+				device: "desk",
+				seq: 3,
+				data: {
+					kind: "page",
+					session: sSmall2,
+					conversation: "main",
+					title: "中文小文件乙",
+					messages: [{ entry: 1, at: bjt("2026-02-01T09:10:00"), role: "user", text: "普通中文内容乙。".repeat(40) }],
+				},
+			},
+			{
+				id: "desk/4",
+				key: "4",
+				device: "desk",
+				seq: 4,
+				data: {
+					kind: "page",
+					session: sCase,
+					conversation: "main",
+					title: "case测试",
+					messages: [{ entry: 1, at: bjt("2026-02-01T09:15:00"), role: "user", text: "大小写重命名测试。" }],
+				},
+			},
+			{
+				id: "desk/5",
+				key: "5",
+				device: "desk",
+				seq: 5,
+				data: {
+					kind: "page",
+					session: sCase,
+					conversation: "main",
+					title: "CASE测试",
+					messages: [{ entry: 2, at: bjt("2026-02-01T09:16:00"), role: "assistant", text: "改为大写标题。" }],
+				},
+			},
+		],
+		courier: [],
+	});
+	const beforeRename = fake.calls.length;
+	const r2 = await pushBackup({ repo: "alice/homes-backup", files: files2, api: fake.api });
+	assert.equal(r2.committed, true);
+	assert.equal(r2.deleted, 1);
+	const renameTreeCalls = fake.calls.slice(beforeRename).filter((c) => c.method === "POST" && c.endpoint.endsWith("/git/trees"));
+	assert.equal(renameTreeCalls.length, 2, "大小写重命名应先发删除批再发上传批");
+	assert.ok(renameTreeCalls[0].body.tree.every((e) => e.sha === null));
+	assert.ok(renameTreeCalls[1].body.tree.every((e) => e.sha !== null));
+	assert.equal(fake.calls.slice(beforeRename).filter((c) => c.method === "POST" && c.endpoint.endsWith("/git/commits")).length, 1);
+});
+
+test("树完整性核验、截断树安全中止与中途失败/并发防回退", async () => {
+	const s1 = "bbbb0000-0000-4000-8000-000000000001";
+	const s2 = "bbbb0000-0000-4000-8000-000000000002";
+	const files1 = renderBackup({
+		chronicle: [
+			{
+				id: "desk/1",
+				key: "1",
+				device: "desk",
+				seq: 1,
+				data: {
+					kind: "page",
+					session: s1,
+					conversation: "main",
+					title: "完整核验甲",
+					messages: [{ entry: 1, at: bjt("2026-03-01T10:00:00"), role: "user", text: "内容甲" }],
+				},
+			},
+			{
+				id: "desk/2",
+				key: "2",
+				device: "desk",
+				seq: 2,
+				data: {
+					kind: "page",
+					session: s2,
+					conversation: "main",
+					title: "完整核验乙",
+					messages: [{ entry: 1, at: bjt("2026-03-02T10:00:00"), role: "user", text: "内容乙" }],
+				},
+			},
+		],
+		courier: [],
+	});
+
+	// 1. POST /git/trees 与 GET ?recursive=1 均截断时，逐级核验仍可安全通过
+	const truncOk = createFakeGitHub({
+		initialFiles: { ".gitkeep": "", "notes/personal.md": "非托管笔记\n" },
+		truncatedRecursive: true,
+		truncatedPostTree: true,
+	});
+	const rTrunc = await pushBackup({ repo: "alice/homes-backup", files: files1, api: truncOk.api });
+	assert.equal(rTrunc.committed, true);
+	assert.equal(truncOk.currentFiles().get("notes/personal.md"), "非托管笔记\n");
+
+	// 2. 复核阶段若单级目录也返回 truncated: true，必须以 TREE_TRUNCATED 中止，不能创建 commit 或推进分支
+	let postTreeSeen = false;
+	const truncLevelFail = createFakeGitHub({
+		initialFiles: { ".gitkeep": "" },
+		truncatedRecursive: true,
+		failOn: ({ method, endpoint }) => {
+			if (method === "POST" && endpoint.endsWith("/git/trees")) {
+				postTreeSeen = true;
+				return undefined;
+			}
+			if (postTreeSeen && method === "GET" && /\/git\/trees\/[0-9a-f]{40}$/.test(endpoint)) {
+				return { status: 200, data: { sha: "0".repeat(40), truncated: true, tree: [] } };
+			}
+			return undefined;
+		},
+	});
+	await assert.rejects(pushBackup({ repo: "alice/homes-backup", files: files1, api: truncLevelFail.api }), (err) => {
+		assert.ok(err instanceof BackupError);
+		assert.equal(err.code, "TREE_TRUNCATED");
+		return true;
+	});
+	assert.equal(truncLevelFail.calls.filter((c) => c.method === "POST" && c.endpoint.endsWith("/git/commits")).length, 0);
+	assert.equal(truncLevelFail.calls.filter((c) => c.method === "PATCH").length, 0);
+
+	// 3. 若远端静默篡改某个内联文件内容（SHA 不符），复核必须拦截并报 SHA_MISMATCH，避免 silent failure
+	const corruptFake = createFakeGitHub({ initialFiles: { ".gitkeep": "" } });
+	const corruptApi = async (method, endpoint, body, signal) => {
+		if (method === "POST" && endpoint.endsWith("/git/trees")) {
+			const tampered = {
+				...body,
+				tree: body.tree.map((entry) =>
+					entry.path.startsWith("2026/03/01/desk/") && Object.hasOwn(entry, "content")
+						? { ...entry, content: `${entry.content}\n被静默损坏` }
+						: entry,
+				),
+			};
+			return corruptFake.api(method, endpoint, tampered, signal);
+		}
+		return corruptFake.api(method, endpoint, body, signal);
+	};
+	await assert.rejects(pushBackup({ repo: "alice/homes-backup", files: files1, api: corruptApi }), (err) => {
+		assert.ok(err instanceof BackupError);
+		assert.equal(err.code, "SHA_MISMATCH");
+		return true;
+	});
+	assert.equal(corruptFake.calls.filter((c) => c.method === "POST" && c.endpoint.endsWith("/git/commits")).length, 0);
+
+	// 4. 若远端静默丢弃非托管文件（notes/personal.md 被改写），复核必须以 TREE_VERIFY_FAILED 中止
+	const dropUserFileFake = createFakeGitHub({ initialFiles: { ".gitkeep": "", "notes/personal.md": "原始笔记\n" } });
+	const dropUserFileApi = async (method, endpoint, body, signal) => {
+		if (method === "POST" && endpoint.endsWith("/git/trees")) {
+			const tampered = {
+				...body,
+				tree: [...body.tree, { path: "notes/personal.md", mode: "100644", type: "blob", sha: null }],
+			};
+			return dropUserFileFake.api(method, endpoint, tampered, signal);
+		}
+		return dropUserFileFake.api(method, endpoint, body, signal);
+	};
+	await assert.rejects(pushBackup({ repo: "alice/homes-backup", files: files1, api: dropUserFileApi }), (err) => {
+		assert.ok(err instanceof BackupError);
+		assert.equal(err.code, "TREE_VERIFY_FAILED");
+		return true;
+	});
+	assert.equal(dropUserFileFake.currentFiles().get("notes/personal.md"), "原始笔记\n");
+
+	// 4b. 若远端静默忽略删除项（sha: null 未生效），复核必须以 TREE_VERIFY_FAILED 拦截
+	const ignoreDeleteFake = createFakeGitHub({ initialFiles: { ".gitkeep": "" } });
+	await pushBackup({ repo: "alice/homes-backup", files: files1, api: ignoreDeleteFake.api });
+	const forgotS1 = renderBackup({
+		chronicle: [
+			{ id: "desk/forget1", key: "forget1", device: "desk", seq: 3, data: { kind: "forget", session: s1 } },
+			{
+				id: "desk/2",
+				key: "2",
+				device: "desk",
+				seq: 2,
+				data: {
+					kind: "page",
+					session: s2,
+					conversation: "main",
+					title: "完整核验乙",
+					messages: [{ entry: 1, at: bjt("2026-03-02T10:00:00"), role: "user", text: "内容乙" }],
+				},
+			},
+		],
+		courier: [],
+	});
+	const ignoreDeleteApi = async (method, endpoint, body, signal) => {
+		if (method === "POST" && endpoint.endsWith("/git/trees")) {
+			return ignoreDeleteFake.api(method, endpoint, { ...body, tree: body.tree.filter((entry) => entry.sha !== null) }, signal);
+		}
+		return ignoreDeleteFake.api(method, endpoint, body, signal);
+	};
+	const commitsBeforeIgnore = ignoreDeleteFake.calls.filter(
+		(c) => c.method === "POST" && c.endpoint.endsWith("/git/commits"),
+	).length;
+	await assert.rejects(pushBackup({ repo: "alice/homes-backup", files: forgotS1, api: ignoreDeleteApi }), (err) => {
+		assert.ok(err instanceof BackupError);
+		assert.equal(err.code, "TREE_VERIFY_FAILED");
+		return true;
+	});
+	assert.equal(
+		ignoreDeleteFake.calls.filter((c) => c.method === "POST" && c.endpoint.endsWith("/git/commits")).length,
+		commitsBeforeIgnore,
+	);
+
+	// 5. 多批中途失败（第 2 批遇限流 403）分支 HEAD 纹丝不动；期间若有更新快照推进，旧快照重试仍被 STALE_SNAPSHOT 拦截
+	const midFailFake = createFakeGitHub({ initialFiles: { ".gitkeep": "" }, writeQuota: 1 });
+	const headBefore = midFailFake.getHead();
+	await assert.rejects(
+		pushBackup({ repo: "alice/homes-backup", files: files1, api: midFailFake.api, maxTreeBatchItems: 2 }),
+		/403/,
+	);
+	assert.equal(midFailFake.getHead(), headBefore, "中途失败不得推进分支");
+
+	// 额度恢复后，较新快照（seq=3）先成功推进
+	midFailFake.resetWriteQuota(50);
+	const filesNewer = renderBackup({
+		chronicle: [
+			{
+				id: "desk/1",
+				key: "1",
+				device: "desk",
+				seq: 1,
+				data: {
+					kind: "page",
+					session: s1,
+					conversation: "main",
+					title: "完整核验甲",
+					messages: [{ entry: 1, at: bjt("2026-03-01T10:00:00"), role: "user", text: "内容甲" }],
+				},
+			},
+			{
+				id: "desk/2",
+				key: "2",
+				device: "desk",
+				seq: 2,
+				data: {
+					kind: "page",
+					session: s2,
+					conversation: "main",
+					title: "完整核验乙",
+					messages: [{ entry: 1, at: bjt("2026-03-02T10:00:00"), role: "user", text: "内容乙" }],
+				},
+			},
+			{
+				id: "desk/3",
+				key: "3",
+				device: "desk",
+				seq: 3,
+				data: {
+					kind: "page",
+					session: s2,
+					conversation: "main",
+					title: "完整核验乙",
+					messages: [{ entry: 2, at: bjt("2026-03-02T10:05:00"), role: "assistant", text: "较新回复" }],
+				},
+			},
+		],
+		courier: [],
+	});
+	const newerRes = await pushBackup({ repo: "alice/homes-backup", files: filesNewer, api: midFailFake.api, maxTreeBatchItems: 2 });
+	assert.equal(newerRes.committed, true);
+	// 此时旧快照 files1（seq=2）重试，必须被 STALE_SNAPSHOT 拒绝
+	await assert.rejects(
+		pushBackup({ repo: "alice/homes-backup", files: files1, api: midFailFake.api, maxTreeBatchItems: 2 }),
+		(err) => err instanceof BackupSafetyError && err.code === "STALE_SNAPSHOT",
+	);
 });

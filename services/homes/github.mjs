@@ -9,6 +9,9 @@ const GIT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
 const MAX_CONFLICT_BLOB_BYTES = 16 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_TREE_BATCH_ITEMS = 200;
+const DEFAULT_MAX_TREE_BATCH_BYTES = 1024 * 1024;
+const DEFAULT_MAX_INLINE_ENTRY_BYTES = 512 * 1024;
 
 const windows = process.platform === "win32";
 const ghBinary = windows ? "gh.exe" : "gh";
@@ -382,14 +385,138 @@ function verifyRemoteProgression(localLineage, remoteState) {
 	}
 }
 
+function hasCaseRenameOverlap(deletePaths, uploadItems) {
+	if (deletePaths.length === 0 || uploadItems.length === 0) return false;
+	const deleteExact = new Set(deletePaths);
+	const deleteLower = new Set(deletePaths.map((p) => p.toLowerCase()));
+	for (const item of uploadItems) {
+		if (deleteLower.has(item.filePath.toLowerCase()) && !deleteExact.has(item.filePath)) return true;
+	}
+	const delDirExact = new Set();
+	const delDirLower = new Set();
+	for (const p of deletePaths) {
+		const parts = p.split("/");
+		for (let i = 1; i < parts.length; i++) {
+			const dir = parts.slice(0, i).join("/");
+			delDirExact.add(dir);
+			delDirLower.add(dir.toLowerCase());
+		}
+	}
+	for (const item of uploadItems) {
+		const parts = item.filePath.split("/");
+		for (let i = 1; i < parts.length; i++) {
+			const dir = parts.slice(0, i).join("/");
+			if (delDirLower.has(dir.toLowerCase()) && !delDirExact.has(dir)) return true;
+		}
+	}
+	return false;
+}
+
+function packTreeBatches(entries, maxItems, maxBytes, envelopeBytes) {
+	const batches = [];
+	let current = [];
+	let currentBytes = envelopeBytes;
+
+	for (const entry of entries) {
+		const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8");
+		const nextBytes = current.length === 0 ? envelopeBytes + entryBytes : currentBytes + 1 + entryBytes;
+		if (current.length > 0 && (current.length >= maxItems || nextBytes > maxBytes)) {
+			batches.push(current);
+			current = [entry];
+			currentBytes = envelopeBytes + entryBytes;
+		} else {
+			current.push(entry);
+			currentBytes = nextBytes;
+		}
+	}
+	if (current.length > 0) batches.push(current);
+	return batches;
+}
+
+function verifyBatchRootEntries(createdTree, batch, expectedShaByPath) {
+	if (!Array.isArray(createdTree?.tree) || createdTree.truncated === true) return;
+	const rootMap = new Map();
+	for (const item of createdTree.tree) {
+		if (item && typeof item.path === "string" && typeof item.type === "string" && typeof item.sha === "string") {
+			rootMap.set(item.path, item);
+		}
+	}
+	for (const entry of batch) {
+		if (entry.path.includes("/")) continue;
+		const landed = rootMap.get(entry.path);
+		if (entry.sha === null) {
+			if (landed) throw new BackupError(`根路径清理核验失败：${entry.path}`, "TREE_VERIFY_FAILED");
+			continue;
+		}
+		const expectedSha = expectedShaByPath.get(entry.path);
+		if (!landed || landed.type !== "blob" || landed.sha !== expectedSha) {
+			throw new BackupError(`根路径内容校验不一致：${entry.path}`, "SHA_MISMATCH");
+		}
+	}
+}
+
+function verifyFinalTreeIntegrity(verifiedEntries, remoteEntries, toUpload, toDelete) {
+	for (const item of toUpload) {
+		const landed = verifiedEntries.get(item.filePath);
+		if (!landed || landed.type !== "blob" || landed.sha !== item.expectedSha) {
+			throw new BackupError(`备份文件树完整性核验失败：${item.filePath}`, "SHA_MISMATCH");
+		}
+	}
+
+	for (const obsoletePath of toDelete) {
+		if (verifiedEntries.has(obsoletePath)) {
+			throw new BackupError(`旧托管文件清理核验失败：${obsoletePath}`, "TREE_VERIFY_FAILED");
+		}
+	}
+
+	const uploadedPaths = new Set(toUpload.map((item) => item.filePath));
+	const deletedPaths = new Set(toDelete);
+	for (const [remotePath, prevEntry] of remoteEntries.entries()) {
+		// 根目录的非年份目录（如 notes/）按顶层 tree SHA 核验，即使递归树被截断也能保证其内部零改动。
+		if (!remotePath.includes("/") && prevEntry.type === "tree" && !/^\d{4}$/.test(remotePath)) {
+			const afterDir = verifiedEntries.get(remotePath);
+			if (!afterDir || afterDir.type !== "tree" || afterDir.sha !== prevEntry.sha) {
+				throw new BackupError(`非备份目录完整性核验失败：${remotePath}`, "TREE_VERIFY_FAILED");
+			}
+			continue;
+		}
+		if (prevEntry.type !== "blob" || uploadedPaths.has(remotePath) || deletedPaths.has(remotePath)) continue;
+		if (remotePath.includes("/") && !/^\d{4}\//.test(remotePath)) continue;
+		const after = verifiedEntries.get(remotePath);
+		if (!after || after.type !== "blob" || after.sha !== prevEntry.sha) {
+			throw new BackupError(`已有文件完整性核验失败（可能被意外修改或移除）：${remotePath}`, "TREE_VERIFY_FAILED");
+		}
+	}
+}
+
 /**
  * 将渲染好的备份文件单向、增量、原子地提交到单人 GitHub 私有仓库默认分支。
  * 不 force，不清理仓库，不覆盖非本程序托管文件，并校验远端状态标记防止旧快照、空库或异源覆盖删除。
+ * 常规文件通过 POST /git/trees 内联 content 按 UTF-8 JSON 大小和条数分批链式构造文件树，超大单文件回退 POST /git/blobs，最终仍只产生单次提交。
  */
-export async function pushBackup({ repo, files, api, commitMessage, signal }) {
+export async function pushBackup({
+	repo,
+	files,
+	api,
+	commitMessage,
+	signal,
+	maxTreeBatchItems = DEFAULT_MAX_TREE_BATCH_ITEMS,
+	maxTreeBatchBytes = DEFAULT_MAX_TREE_BATCH_BYTES,
+	maxInlineEntryBytes = DEFAULT_MAX_INLINE_ENTRY_BYTES,
+}) {
 	validateRepo(repo);
 	if (!(files instanceof Map)) throw new BackupError("备份文件集合格式无效", "INVALID_FILES");
 	if (typeof api !== "function") throw new BackupError("缺少 GitHub API 调用器", "INVALID_API");
+	if (
+		!Number.isSafeInteger(maxTreeBatchItems) ||
+		maxTreeBatchItems < 1 ||
+		!Number.isSafeInteger(maxTreeBatchBytes) ||
+		maxTreeBatchBytes < 512 ||
+		!Number.isSafeInteger(maxInlineEntryBytes) ||
+		maxInlineEntryBytes < 1
+	) {
+		throw new BackupError("文件树分批参数无效", "INVALID_OPTIONS");
+	}
 
 	const localLineage = getBackupLineage(files);
 	const normalized = new Map();
@@ -617,40 +744,66 @@ export async function pushBackup({ repo, files, api, commitMessage, signal }) {
 		};
 	}
 
-	// 仅为新增或有变更的文件创建 Blob，与已失效托管文件的删除项通过 base_tree 原子合成单次增量提交。
-	const treeItems = [];
+	// 常规文件直接以 UTF-8 content 内联进 POST /git/trees，仅超大单文件或非法代理项回退 POST /git/blobs；按实测 UTF-8 JSON 字节数和条数拆批链式构造 base_tree。
+	const envelopeBytes = Buffer.byteLength(JSON.stringify({ base_tree: "0".repeat(64), tree: [] }), "utf8");
+	const expectedShaByPath = new Map(toUpload.map((item) => [item.filePath, item.expectedSha]));
+	const deleteEntries = toDelete.map((obsoletePath) => ({ path: obsoletePath, mode: "100644", type: "blob", sha: null }));
+	const uploadEntries = [];
+	let blobUploads = 0;
+
 	for (const item of toUpload) {
-		const created = expectStatus(
-			await api(
-				"POST",
-				`${base}/git/blobs`,
-				{ content: Buffer.from(item.content, "utf8").toString("base64"), encoding: "base64" },
-				signal,
-			),
-			[201],
-			`上传备份文件 ${item.filePath}`,
-		);
-		if (typeof created?.sha !== "string" || !GIT_SHA.test(created.sha)) {
-			throw new BackupError(`GitHub 返回的文件对象编号无效：${item.filePath}`, "BAD_RESPONSE");
+		const inlineEntry = { path: item.filePath, mode: "100644", type: "blob", content: item.content };
+		const inlineBytes = Buffer.byteLength(JSON.stringify(inlineEntry), "utf8");
+		const wellFormed = typeof item.content.isWellFormed === "function" ? item.content.isWellFormed() : true;
+		const needsBlob = !wellFormed || inlineBytes > maxInlineEntryBytes || envelopeBytes + inlineBytes > maxTreeBatchBytes;
+		if (needsBlob) {
+			const created = expectStatus(
+				await api(
+					"POST",
+					`${base}/git/blobs`,
+					{ content: Buffer.from(item.content, "utf8").toString("base64"), encoding: "base64" },
+					signal,
+				),
+				[201],
+				`上传备份文件 ${item.filePath}`,
+			);
+			if (typeof created?.sha !== "string" || !GIT_SHA.test(created.sha)) {
+				throw new BackupError(`GitHub 返回的文件对象编号无效：${item.filePath}`, "BAD_RESPONSE");
+			}
+			if (created.sha !== item.expectedSha) {
+				throw new BackupError(`上传内容校验不一致：${item.filePath}`, "SHA_MISMATCH");
+			}
+			blobUploads++;
+			uploadEntries.push({ path: item.filePath, mode: "100644", type: "blob", sha: created.sha });
+		} else {
+			uploadEntries.push(inlineEntry);
 		}
-		if (created.sha !== item.expectedSha) {
-			throw new BackupError(`上传内容校验不一致：${item.filePath}`, "SHA_MISMATCH");
-		}
-		treeItems.push({ path: item.filePath, mode: "100644", type: "blob", sha: created.sha });
-	}
-	for (const obsoletePath of toDelete) {
-		treeItems.push({ path: obsoletePath, mode: "100644", type: "blob", sha: null });
 	}
 
-	const newTree = expectStatus(
-		await api("POST", `${base}/git/trees`, { base_tree: baseTreeSha, tree: treeItems }, signal),
-		[201],
-		"创建备份文件树",
-	);
-	if (typeof newTree?.sha !== "string" || !GIT_SHA.test(newTree.sha)) {
-		throw new BackupError("GitHub 返回的文件树编号无效", "BAD_RESPONSE");
+	// 存在大小写重命名重叠时，先单独提交删除批次再链式提交上传批次，避免中间树或批内大小写碰撞。
+	const batches = hasCaseRenameOverlap(toDelete, toUpload)
+		? [
+				...packTreeBatches(deleteEntries, maxTreeBatchItems, maxTreeBatchBytes, envelopeBytes),
+				...packTreeBatches(uploadEntries, maxTreeBatchItems, maxTreeBatchBytes, envelopeBytes),
+			]
+		: packTreeBatches([...deleteEntries, ...uploadEntries], maxTreeBatchItems, maxTreeBatchBytes, envelopeBytes);
+
+	let currentTreeSha = baseTreeSha;
+	for (const batch of batches) {
+		const payload = { base_tree: currentTreeSha, tree: batch };
+		const createdTree = expectStatus(await api("POST", `${base}/git/trees`, payload, signal), [201], "创建备份文件树");
+		if (typeof createdTree?.sha !== "string" || !GIT_SHA.test(createdTree.sha)) {
+			throw new BackupError("GitHub 返回的文件树编号无效", "BAD_RESPONSE");
+		}
+		verifyBatchRootEntries(createdTree, batch, expectedShaByPath);
+		currentTreeSha = createdTree.sha;
 	}
-	if (newTree.sha === baseTreeSha) {
+
+	// 在创建提交与更新分支前，只读复核最终文件树的完整内容与删除结果；若递归树截断则逐级安全核验，不静默放过。
+	const verifiedEntries = await readBackupTree(api, base, currentTreeSha, signal);
+	verifyFinalTreeIntegrity(verifiedEntries, remoteEntries, toUpload, toDelete);
+
+	if (currentTreeSha === baseTreeSha) {
 		return {
 			committed: false,
 			repo,
@@ -661,6 +814,8 @@ export async function pushBackup({ repo, files, api, commitMessage, signal }) {
 			deleted: 0,
 			unchanged: normalized.size,
 			total: normalized.size,
+			treeBatches: batches.length,
+			blobUploads,
 		};
 	}
 
@@ -669,7 +824,7 @@ export async function pushBackup({ repo, files, api, commitMessage, signal }) {
 	if (toDelete.length > 0) summaryParts.push(`移除 ${toDelete.length} 个旧托管文件`);
 	const message = commitMessage ?? `备份 Homes 记录（${summaryParts.join("，")}）`;
 	const newCommit = expectStatus(
-		await api("POST", `${base}/git/commits`, { message, tree: newTree.sha, parents: [headCommitSha] }, signal),
+		await api("POST", `${base}/git/commits`, { message, tree: currentTreeSha, parents: [headCommitSha] }, signal),
 		[201],
 		"创建备份提交",
 	);
@@ -694,5 +849,7 @@ export async function pushBackup({ repo, files, api, commitMessage, signal }) {
 		deleted: toDelete.length,
 		unchanged,
 		total: normalized.size,
+		treeBatches: batches.length,
+		blobUploads,
 	};
 }
