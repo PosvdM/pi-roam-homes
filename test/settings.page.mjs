@@ -1,9 +1,10 @@
 // 在真实页面中检查编年史和信使共存时的设置界面。入口列表和插件重载都依赖完整的 Pi Roam，因此使用整页测试。
 import assert from "node:assert/strict";
-import { appendFile, cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import test, { after, before } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { BACKGROUND_CONTEXT as ctx, until } from "@earendil-works/pi-roam/v1";
 import { OneThing } from "@earendil-works/pi-roam/v1/server";
 import { openPage, owner, PHONE, thingsStore } from "@earendil-works/pi-roam/v1/testing";
@@ -146,6 +147,182 @@ export default defineFacet((host) => {
 });
 `;
 
+const MOCK_LIVE_CHRONICLE_SERVER = `import { setTimeout as sleep } from "node:timers/promises";
+import { defineFacet } from "@earendil-works/pi-roam/v1";
+import { thingServer } from "@earendil-works/pi-roam/v1/server";
+import { Archive, type Overview } from "./contract.ts";
+
+export default defineFacet((host) => {
+	const started = Date.now();
+	let statusCalls = 0;
+	let state: Overview = {
+		device: "desk-main",
+		transport: "homes",
+		status: "ready",
+		pending: 2,
+		filtered: 0,
+		lastSync: started,
+		problem: "",
+		devices: [
+			{ device: "desk-main", online: true, lastSeen: started },
+			{ device: "laptop-live", online: false, lastSeen: started - 60_000 },
+		],
+		grants: [],
+		defaults: { archive: false, read: false },
+		progress: { total: 0, done: 0, failed: 0, running: false },
+	};
+	thingServer(host, Archive, {
+		implement: () => ({
+			status: async () => {
+				statusCalls += 1;
+				const now = Date.now();
+				const synced = statusCalls >= 2;
+				state = {
+					...state,
+					filtered: statusCalls,
+					pending: synced ? 0 : state.pending,
+					lastSync: now,
+					devices: [
+						{ device: "desk-main", online: true, lastSeen: now },
+						{ device: "laptop-live", online: synced, lastSeen: synced ? now : started - 60_000 },
+					],
+				};
+				const snapshot = structuredClone(state);
+				// 轻微延迟返回，便于在写操作并发时覆盖防乱序逻辑。
+				await sleep(40);
+				return snapshot;
+			},
+			grant: async (args) => {
+				state = { ...state, grants: [...state.grants.filter((g) => g.session !== args.session), args] };
+				return structuredClone(state);
+			},
+			defaults: async (args) => {
+				state = { ...state, defaults: args };
+				return structuredClone(state);
+			},
+			inherit: async ({ session }) => {
+				state = { ...state, grants: state.grants.filter((g) => g.session !== session) };
+				return structuredClone(state);
+			},
+			rescan: async () => structuredClone(state),
+			forget: async ({ session }) => {
+				state = { ...state, grants: state.grants.filter((g) => g.session !== session) };
+				return structuredClone(state);
+			},
+			sync: async () => {
+				throw new Error("定期刷新不应调用 sync()");
+			},
+			search: async () => ({ messages: [] }),
+			read: async () => ({ messages: [] }),
+		}),
+	});
+});
+`;
+
+const MOCK_LIVE_COURIER_SERVER = `import { setTimeout as sleep } from "node:timers/promises";
+import { defineFacet } from "@earendil-works/pi-roam/v1";
+import { thingServer } from "@earendil-works/pi-roam/v1/server";
+import { Inbox, type Letter, type Overview } from "./contract.ts";
+
+export default defineFacet((host) => {
+	const started = Date.now();
+	let statusCalls = 0;
+	let state: Overview = {
+		device: "desk-main",
+		transport: "homes",
+		peers: ["laptop-live"],
+		status: "ready",
+		pending: 2,
+		lastSync: started,
+		problem: "",
+		devices: [
+			{ device: "desk-main", online: true, lastSeen: started },
+			{ device: "laptop-live", online: false, lastSeen: started - 60_000 },
+		],
+		route: { topics: true, session: "", notify: false },
+		topics: [
+			{
+				id: "desk-main/11111111-1111-4111-8111-111111111111",
+				title: "发布检查",
+				session: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+			},
+		],
+	};
+	thingServer(host, Inbox, {
+		implement: () => ({
+			status: async () => {
+				statusCalls += 1;
+				const now = Date.now();
+				const synced = statusCalls >= 2;
+				state = {
+					...state,
+					pending: synced ? 0 : state.pending,
+					lastSync: now,
+					devices: [
+						{ device: "desk-main", online: true, lastSeen: now },
+						{ device: "laptop-live", online: synced, lastSeen: synced ? now : started - 60_000 },
+					],
+				};
+				const snapshot = structuredClone(state);
+				await sleep(40);
+				return snapshot;
+			},
+			sync: async () => {
+				throw new Error("定期刷新不应调用 sync()");
+			},
+			route: async (args) => {
+				state = { ...state, route: args };
+				return structuredClone(state);
+			},
+			link: async ({ topic, session }) => {
+				state = {
+					...state,
+					topics: state.topics.map((item) => (item.id === topic ? { ...item, session } : item)),
+				};
+				return structuredClone(state);
+			},
+			list: async () => {
+				const letters: Letter[] =
+					statusCalls >= 2
+						? [
+								{
+									id: "laptop-live/live-1",
+									topic: "desk-main/11111111-1111-4111-8111-111111111111",
+									title: "发布检查",
+									from: "laptop-live",
+									to: "desk-main",
+									at: Date.now(),
+									kind: "message",
+									text: "新到达的测试信件",
+									steps: [],
+									state: "received",
+								},
+							]
+						: [];
+				return { letters };
+			},
+			send: async () => {
+				throw new Error("not used");
+			},
+			respond: async () => {
+				throw new Error("not used");
+			},
+		}),
+	});
+});
+`;
+
+async function shortenPoll(file) {
+	const before = await readFile(file, "utf8");
+	const after = before
+		.replace("const HOMES_POLL_MS = 30_000;", "const HOMES_POLL_MS = 200;")
+		.replace("const MINUTE_MS = 60_000;", "const MINUTE_MS = 350;");
+	assert.notEqual(after, before, `未能缩短轮询间隔: ${file}`);
+	assert.match(after, /const HOMES_POLL_MS = 200;/);
+	assert.match(after, /const MINUTE_MS = 350;/);
+	await writeFile(file, after);
+}
+
 let root;
 before(async () => {
 	root = await mkdtemp(join(tmpdir(), "cove-settings-"));
@@ -155,9 +332,13 @@ before(async () => {
 		const built = resolve(import.meta.dirname, "../dist", name);
 		await cp(built, join(root, name), { recursive: true });
 		await cp(built, join(root, `homes-${name}`), { recursive: true });
+		await cp(built, join(root, `homes-live-${name}`), { recursive: true });
+		await shortenPoll(join(root, `homes-live-${name}`, "settings.tsx"));
 	}
 	await writeFile(join(root, "homes-chronicle", "server.ts"), MOCK_CHRONICLE_SERVER);
 	await writeFile(join(root, "homes-courier", "server.ts"), MOCK_COURIER_SERVER);
+	await writeFile(join(root, "homes-live-chronicle", "server.ts"), MOCK_LIVE_CHRONICLE_SERVER);
+	await writeFile(join(root, "homes-live-courier", "server.ts"), MOCK_LIVE_COURIER_SERVER);
 });
 after(async () => {
 	if (root) await rm(root, { recursive: true, force: true, maxRetries: 5 });
@@ -373,6 +554,120 @@ test("手机设置页模拟 Homes 状态时显示接入方式、设备在线状�
 	await b.wait(
 		`!document.querySelector('[data-courier-topic-confirm]') && !document.querySelector('[data-courier-topic-session]')`,
 	);
+	await b.wait(`document.querySelector('[data-courier-topic="${topicId}"]')?.innerText?.includes('bbbbbbbb')`);
+	await fits();
+
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("手机设置页在 Homes 就绪停留期间定期刷新状态，不误报延迟且不打断交互", async (t) => {
+	const page = await openPage(
+		{
+			plugins: services.map(({ name }) => join(root, `homes-live-${name}`)),
+			leaveOut: process.platform === "win32" ? ["ssh"] : [],
+			as: owner,
+			viewport: PHONE,
+			ownServer: "测试使用缩短轮询周期的 Homes 模拟插件副本",
+		},
+		ctx,
+	);
+	t.after(() => page.close(ctx));
+	const { browser: b, server } = page;
+	const { entries, list, fits, unchecked } = await settingsHelper(page);
+	const [chronicleEntry, courierEntry] = entries;
+
+	// 1. 编年史：停留超过延迟告警阈值（700ms），不误报延迟、自动看到新在线状态与队列清零，同时保留草稿与确认框。
+	await list();
+	await b.click(chronicleEntry.row);
+	await b.settled('[data-chronicle-status="ready"]');
+	await b.wait(`document.querySelector('[data-chronicle-transport="homes"]')?.checkVisibility()`);
+	await b.wait(`document.querySelector('[data-chronicle-sync-lag="fresh"]')?.checkVisibility()`);
+	const draftSession = "11111111-1111-4111-8111-111111111111";
+	await b.type("[data-chronicle-session]", draftSession);
+	await unchecked("[data-chronicle-global-archive]");
+	await b.click("[data-chronicle-global-archive]");
+	await b.settled("[data-chronicle-global-confirm]");
+	// 等待超过 LAG_WARN_MS (700ms)，覆盖多轮 200ms 定期刷新。
+	await sleep(1000);
+	assert.equal(
+		await b.evaluate("document.querySelector('[data-chronicle-sync-lag]')?.getAttribute('data-chronicle-sync-lag')"),
+		"fresh",
+	);
+	await b.wait(`document.querySelector('[data-chronicle-device-item="laptop-live"][data-online="true"]')?.checkVisibility()`);
+	await b.wait(`document.querySelector('[data-chronicle-queue="0"]')?.checkVisibility()`);
+	assert.ok(await b.evaluate("Boolean(document.querySelector('[data-chronicle-global-confirm]'))"), "定期刷新不应关闭确认框");
+	assert.equal(await b.evaluate("document.querySelector('[data-chronicle-session]')?.value"), draftSession, "定期刷新不应清空草稿");
+	await b.click("[data-chronicle-global-confirm] [data-things-confirm-go]");
+	await b.wait(
+		`document.querySelector('[data-chronicle-global-archive]')?.getAttribute('aria-checked') === 'true' && !document.querySelector('[data-chronicle-global-confirm]')`,
+	);
+	assert.equal(await b.evaluate("document.querySelector('[data-chronicle-session]')?.value"), draftSession);
+	// 先触发一个带延迟返回旧 grants 的 status，再立即提交写操作（添加排除会话），验证晚到的旧 status 不会覆盖新状态。
+	await b.click("[data-chronicle-refresh]");
+	await b.click("[data-chronicle-add-save]");
+	await b.wait(`document.querySelector('[data-chronicle-grant="${draftSession}"]')?.checkVisibility()`);
+	await sleep(260);
+	await b.wait(`document.querySelector('[data-chronicle-grant="${draftSession}"]')?.checkVisibility()`);
+	await fits();
+
+	// 页面不可见时暂停轮询，恢复可见时立即刷新。
+	const readCount = () =>
+		b.evaluate(
+			`Number((document.body.innerText.match(/(?:跳过疑似含凭据的消息（本机）|Possible credentials skipped here)\\s*(\\d+)/) ?? [])[1] ?? NaN)`,
+		);
+	await b.evaluate(`(() => {
+		Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+		document.dispatchEvent(new Event("visibilitychange"));
+	})()`);
+	await sleep(120);
+	const hiddenStart = await readCount();
+	assert.ok(Number.isFinite(hiddenStart) && hiddenStart >= 2);
+	await sleep(550);
+	assert.equal(await readCount(), hiddenStart, "页面不可见时不应继续轮询");
+	await b.evaluate(`(() => {
+		delete document.visibilityState;
+		document.dispatchEvent(new Event("visibilitychange"));
+	})()`);
+	await b.wait(
+		`Number((document.body.innerText.match(/(?:跳过疑似含凭据的消息（本机）|Possible credentials skipped here)\\s*(\\d+)/) ?? [])[1] ?? 0) > ${hiddenStart}`,
+	);
+	assert.equal(
+		await b.evaluate("document.querySelector('[data-chronicle-sync-lag]')?.getAttribute('data-chronicle-sync-lag')"),
+		"fresh",
+	);
+
+	// 2. 信使：停留超过延迟告警阈值，定期刷新 status 与 list，不误报延迟、看到新在线状态与新来信，且不打断换绑草稿与确认框。
+	await list();
+	await b.click(courierEntry.row);
+	await b.settled('[data-courier-status="ready"]');
+	await b.wait(`document.querySelector('[data-courier-transport="homes"]')?.checkVisibility()`);
+	await b.wait(`document.querySelector('[data-courier-sync-lag="fresh"]')?.checkVisibility()`);
+	const topicId = "desk-main/11111111-1111-4111-8111-111111111111";
+	const nextSession = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+	await b.click(`[data-courier-topic="${topicId}"]`);
+	await b.settled("[data-courier-topic-session]");
+	await b.type("[data-courier-topic-session]", nextSession);
+	await b.click("[data-courier-topic-save]");
+	await b.settled("[data-courier-topic-confirm]");
+	await sleep(1000);
+	assert.ok(await b.evaluate("Boolean(document.querySelector('[data-courier-topic-confirm]'))"), "定期刷新不应关闭换绑确认框");
+	assert.equal(
+		await b.evaluate("document.querySelector('[data-courier-topic-session]')?.value"),
+		nextSession,
+		"定期刷新不应清空换绑草稿",
+	);
+	await b.click("[data-courier-topic-confirm] [data-things-confirm-go]");
+	await b.wait(
+		`!document.querySelector('[data-courier-topic-confirm]') && !document.querySelector('[data-courier-topic-session]')`,
+	);
+	assert.equal(
+		await b.evaluate("document.querySelector('[data-courier-sync-lag]')?.getAttribute('data-courier-sync-lag')"),
+		"fresh",
+	);
+	await b.wait(`document.querySelector('[data-courier-device-item="laptop-live"][data-online="true"]')?.checkVisibility()`);
+	await b.wait(`document.querySelector('[data-courier-queue="0"]')?.checkVisibility()`);
+	await b.wait(`document.querySelector('[data-courier-letter="laptop-live/live-1"]')?.checkVisibility()`);
 	await b.wait(`document.querySelector('[data-courier-topic="${topicId}"]')?.innerText?.includes('bbbbbbbb')`);
 	await fits();
 

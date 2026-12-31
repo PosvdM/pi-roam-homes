@@ -384,8 +384,9 @@ const CHECKS = [
 ] as const;
 
 const POLL_MS = 3000;
-const TICK_MS = 30_000;
-const LAG_WARN_MS = 2 * 60_000;
+const HOMES_POLL_MS = 30_000;
+const MINUTE_MS = 60_000;
+const LAG_WARN_MS = 2 * MINUTE_MS;
 const LETTER_LIMIT = 10;
 const PREVIEW_LENGTH = 160;
 
@@ -397,12 +398,12 @@ type LagInfo =
 function lagOf(lastSync: number, now: number): LagInfo {
 	if (lastSync <= 0) return { kind: "none" };
 	const elapsed = Math.max(0, now - lastSync);
-	if (elapsed < 60_000) return { kind: "fresh", unit: "underMinute", value: 0 };
-	const minutes = Math.floor(elapsed / 60_000);
+	if (elapsed < MINUTE_MS) return { kind: "fresh", unit: "underMinute", value: 0 };
+	const minutes = Math.floor(elapsed / MINUTE_MS);
 	if (elapsed < LAG_WARN_MS) return { kind: "fresh", unit: "minute", value: minutes };
-	if (elapsed < 3_600_000) return { kind: "delayed", unit: "minute", value: minutes };
-	if (elapsed < 86_400_000) return { kind: "delayed", unit: "hour", value: Math.floor(elapsed / 3_600_000) };
-	return { kind: "delayed", unit: "day", value: Math.floor(elapsed / 86_400_000) };
+	if (elapsed < 60 * MINUTE_MS) return { kind: "delayed", unit: "minute", value: minutes };
+	if (elapsed < 24 * 60 * MINUTE_MS) return { kind: "delayed", unit: "hour", value: Math.floor(elapsed / (60 * MINUTE_MS)) };
+	return { kind: "delayed", unit: "day", value: Math.floor(elapsed / (24 * 60 * MINUTE_MS)) };
 }
 
 type Props = ThingSettingsProps<typeof Inbox>;
@@ -426,48 +427,102 @@ function Manager({ manage, use, readOnly }: ManagerProps) {
 	const [overview, setOverview] = useState<Overview>();
 	const [letters, setLetters] = useState<readonly Letter[]>();
 	const [now, setNow] = useState(() => Date.now());
+	const [manualPending, setManualPending] = useState(false);
 	const reading = useAction(manage);
 	const syncing = useAction(manage);
-	// 写操作返回后，丢弃在此之前发出的状态读取结果，避免旧状态覆盖新状态。
-	const writes = useRef(0);
+	// 写操作和更新的读取都会推进序号，丢弃早先发出但晚到的状态与信件响应，防止乱序覆盖。
+	const version = useRef(0);
+	const inFlight = useRef(0);
+	const manualFlight = useRef(0);
+	const alive = useRef(true);
+	useEffect(() => {
+		alive.current = true;
+		return () => {
+			alive.current = false;
+		};
+	}, []);
 	const wrote = useCallback((next: Overview) => {
-		writes.current += 1;
+		version.current += 1;
 		setOverview(next);
 		setNow(Date.now());
 	}, []);
 	const { overlap } = reading;
 	const refresh = useCallback(
-		() =>
-			overlap(async (ctx) => {
-				const before = writes.current;
-				const next = await manage.status({}, ctx);
-				if (writes.current === before) {
+		async (manual = false) => {
+			version.current += 1;
+			const token = version.current;
+			inFlight.current += 1;
+			if (manual) {
+				manualFlight.current += 1;
+				setManualPending(true);
+			}
+			try {
+				await overlap(async (ctx) => {
+					const next = await manage.status({}, ctx);
+					if (!alive.current || version.current !== token) return;
 					setOverview(next);
 					setNow(Date.now());
+					if (!isOpen(next) || use === undefined) return;
+					const mail = await use.list({ limit: LETTER_LIMIT }, ctx);
+					if (!alive.current || version.current !== token) return;
+					setLetters(mail.letters);
+				});
+			} finally {
+				inFlight.current -= 1;
+				if (manual) {
+					manualFlight.current -= 1;
+					if (alive.current) setManualPending(manualFlight.current > 0);
 				}
-				if (!isOpen(next) || use === undefined) return;
-				const mail = await use.list({ limit: LETTER_LIMIT }, ctx);
-				setLetters(mail.letters);
-			}),
+			}
+		},
 		[manage, use, overlap],
 	);
 	useEffect(() => {
 		void refresh();
 	}, [refresh]);
-	useEffect(() => {
-		if (overview?.status !== "syncing") return;
-		const timer = setTimeout(() => void refresh(), POLL_MS);
-		return () => clearTimeout(timer);
-	}, [overview, refresh]);
 	const isHomes = overview?.transport === "homes";
+	const fastPolling = overview?.status === "syncing";
+	const pollInterval = fastPolling ? POLL_MS : isHomes ? HOMES_POLL_MS : undefined;
 	useEffect(() => {
-		if (!isHomes) return;
-		const timer = setInterval(() => setNow(Date.now()), TICK_MS);
-		return () => clearInterval(timer);
-	}, [isHomes]);
+		if (pollInterval === undefined) return;
+		let cancelled = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const visible = () => typeof document === "undefined" || document.visibilityState === "visible";
+		const clear = () => {
+			if (timer !== undefined) {
+				clearTimeout(timer);
+				timer = undefined;
+			}
+		};
+		const schedule = () => {
+			clear();
+			if (cancelled || !visible()) return;
+			timer = setTimeout(() => {
+				timer = undefined;
+				if (cancelled || !visible()) return;
+				void poll();
+			}, pollInterval);
+		};
+		const poll = async () => {
+			if (inFlight.current === 0) await refresh(false);
+			schedule();
+		};
+		const onVisibility = () => {
+			if (!visible()) return clear();
+			clear();
+			void poll();
+		};
+		schedule();
+		document.addEventListener("visibilitychange", onVisibility);
+		return () => {
+			cancelled = true;
+			clear();
+			document.removeEventListener("visibilitychange", onVisibility);
+		};
+	}, [pollInterval, refresh]);
 	const sync = async () => {
 		const done = await syncing.run(async (ctx) => wrote(await manage.sync({}, ctx)));
-		if (done.kind === "done") await refresh();
+		if (done.kind === "done") await refresh(false);
 	};
 
 	const enabled = overview !== undefined && isOpen(overview);
@@ -542,12 +597,7 @@ function Manager({ manage, use, readOnly }: ManagerProps) {
 				</>
 			)}
 			<Stack direction="row" gap="small" wrap="wrap">
-				<Button
-					data-courier-refresh=""
-					hierarchy="secondary"
-					pending={reading.pending && overview?.status !== "syncing"}
-					onClick={() => void refresh()}
-				>
+				<Button data-courier-refresh="" hierarchy="secondary" pending={manualPending} onClick={() => void refresh(true)}>
 					{t("refresh")}
 				</Button>
 				{enabled && !readOnly ? (
