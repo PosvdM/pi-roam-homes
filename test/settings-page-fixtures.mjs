@@ -607,7 +607,11 @@ export default defineFacet((host) => {
 				if (existsSync(holdFile)) {
 					unlinkSync(holdFile);
 					writeFileSync(heldFile, "held");
-					while (!existsSync(releaseFile)) await sleep(15);
+					const deadline = Date.now() + 10_000;
+					while (!existsSync(releaseFile)) {
+						if (Date.now() >= deadline) throw new Error("挂起的旧 status 等待释放超时");
+						await sleep(15);
+					}
 					writeFileSync(releasedFile, "released");
 					return snapshot;
 				}

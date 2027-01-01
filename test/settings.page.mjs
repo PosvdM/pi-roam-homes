@@ -1094,20 +1094,24 @@ test("手机设置页在 Homes 就绪停留期间定期刷新状态，不误报�
 	})()`);
 	await sleep(60);
 	await writeFile(holdFile, "hold");
-	await b.click("[data-homes-refresh]");
-	await waitUntil(() => existsSync(heldFile), "等待旧 status 请求被挂起");
-	assert.equal(await isDisabled("[data-homes-refresh]"), true, "旧 status 未返回时刷新按钮应处于 aria-disabled 状态");
-	await b.click("[data-chronicle-add-save]");
-	await b.wait(`document.querySelector('[data-chronicle-grant="${draftSession}"]')?.checkVisibility()`);
-	assert.equal(await isDisabled("[data-homes-refresh]"), true, "写入完成后旧 status 仍应在途未返回");
-	await writeFile(releaseFile, "release");
-	await waitUntil(() => existsSync(releasedFile), "等待挂起的旧 status 响应释放");
-	await waitRefreshIdle();
-	assert.equal(
-		await b.evaluate(`Boolean(document.querySelector('[data-chronicle-grant="${draftSession}"]')?.checkVisibility())`),
-		true,
-		"晚到的旧 status 响应不应覆盖已写入的排除会话",
-	);
+	try {
+		await b.click("[data-homes-refresh]");
+		await waitUntil(() => existsSync(heldFile), "等待旧 status 请求被挂起");
+		assert.equal(await isDisabled("[data-homes-refresh]"), true, "旧 status 未返回时刷新按钮应处于 aria-disabled 状态");
+		await b.click("[data-chronicle-add-save]");
+		await b.wait(`document.querySelector('[data-chronicle-grant="${draftSession}"]')?.checkVisibility()`);
+		assert.equal(await isDisabled("[data-homes-refresh]"), true, "写入完成后旧 status 仍应在途未返回");
+		await writeFile(releaseFile, "release");
+		await waitUntil(() => existsSync(releasedFile), "等待挂起的旧 status 响应释放");
+		await waitRefreshIdle();
+		assert.equal(
+			await b.evaluate(`Boolean(document.querySelector('[data-chronicle-grant="${draftSession}"]')?.checkVisibility())`),
+			true,
+			"晚到的旧 status 响应不应覆盖已写入的排除会话",
+		);
+	} finally {
+		if (!existsSync(releaseFile)) await writeFile(releaseFile, "release");
+	}
 	await noModal();
 	await fits();
 
