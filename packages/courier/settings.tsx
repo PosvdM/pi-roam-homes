@@ -151,6 +151,10 @@ export const words = courier.messages(
 			fixedNote: "Only this session's main agent can read and send mail. Clear and save to stop.",
 			sessionLabel: "Session",
 			sessionUnset: "Not authorized",
+			sessionDraft: "New session (not saved)",
+			sessionDraftEmpty: "Empty",
+			sessionClearing: "Not saved yet. Saving stops the fixed session.",
+			sessionActive: "Session in effect",
 			sessionHint: "Session UUID or /w/…/UUID link",
 			sessionUnknown: "This session was not found on this Pi. Check the ID.",
 			sessionIsWorkspace: "This link points to a workspace. Use a session link instead.",
@@ -325,6 +329,10 @@ export const words = courier.messages(
 			fixedNote: "仅此会话的主代理可以收发信件。清空并保存即停用。",
 			sessionLabel: "会话",
 			sessionUnset: "未授权",
+			sessionDraft: "新会话（未保存）",
+			sessionDraftEmpty: "已清空",
+			sessionClearing: "尚未保存。保存后停用固定会话。",
+			sessionActive: "当前生效的会话",
 			sessionHint: "会话 UUID 或 /w/…/UUID 链接",
 			sessionUnknown: "在本机找不到此会话，请核对 ID。",
 			sessionIsWorkspace: "此链接指向工作区，请改用会话链接。",
@@ -954,7 +962,20 @@ function Access({ manage, readOnly, overview, writer }: AccessProps) {
 	const basis = routeBasis(overview);
 	const input = draft ?? route.session;
 	const session = sessionOf(input);
-	const names = useTargetNames({ workspaces: !open || topicsMode || session === undefined ? [] : [session as WorkspaceId] });
+	// 草稿与已生效的会话不同时，两者分开显示。
+	const edited = !readOnly && draft !== undefined && (draft.trim() === "" ? route.session !== "" : session !== route.session);
+	const lookup = [...new Set([session, route.session])].filter((id) => id !== undefined && id !== "") as WorkspaceId[];
+	const names = useTargetNames({ workspaces: !open || topicsMode ? [] : lookup });
+	const active = {
+		description: route.session === "" ? undefined : <span className={styles.wrap}>{route.session}</span>,
+		value: (
+			<span className={styles.wrap} dir="auto">
+				{route.session === ""
+					? t("sessionUnset")
+					: names.workspaces.get(route.session as WorkspaceId)?.name || t("unnamedSession", route.session.slice(0, 8))}
+			</span>
+		),
+	};
 	const target = session === undefined ? undefined : names.workspaces.get(session as WorkspaceId);
 	const isWorkspace = target !== undefined && target.kind !== SessionWorkspace.name;
 	if (asked !== undefined && (readOnly || !open || asked.basis !== basis || (asked.kind === "authorize" && isWorkspace))) {
@@ -962,6 +983,7 @@ function Access({ manage, readOnly, overview, writer }: AccessProps) {
 		if (!readOnly && asked.basis !== basis) setFailure(t("expired"));
 	}
 	const describe = () => {
+		if (edited && input.trim() === "") return t("sessionClearing");
 		if (session === undefined || names.loading) return t("sessionHint");
 		if (target === undefined) return t("sessionUnknown");
 		return isWorkspace ? t("sessionIsWorkspace") : t("sessionNamed", target.name || session);
@@ -1059,18 +1081,13 @@ function Access({ manage, readOnly, overview, writer }: AccessProps) {
 					<RowNote>{t("fixedNote")}</RowNote>
 					<RowList>
 						{readOnly ? (
-							<ValueRow
-								data={{ "data-courier-session": "" }}
-								label={t("sessionLabel")}
-								description={route.session === "" ? undefined : <span className={styles.wrap}>{route.session}</span>}
-								value={route.session === "" ? t("sessionUnset") : target?.name}
-							/>
+							<ValueRow data={{ "data-courier-session": "" }} label={t("sessionLabel")} {...active} />
 						) : (
 							<InputRow
 								data={{ "data-courier-session": "" }}
-								label={t("sessionLabel")}
+								label={t(edited ? "sessionDraft" : "sessionLabel")}
 								description={describe()}
-								placeholder={t("sessionUnset")}
+								placeholder={t(edited ? "sessionDraftEmpty" : "sessionUnset")}
 								value={input}
 								onChange={(value) => {
 									// 已确认的写入完成后会清空草稿，期间不接受输入。
@@ -1083,6 +1100,9 @@ function Access({ manage, readOnly, overview, writer }: AccessProps) {
 								onSubmit={save}
 							/>
 						)}
+						{open && edited ? (
+							<ValueRow data={{ "data-courier-session-active": route.session }} label={t("sessionActive")} {...active} />
+						) : null}
 					</RowList>
 					<ErrorLine text={problem} />
 					{readOnly ? null : (
