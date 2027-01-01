@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { BACKGROUND_CONTEXT as ctx, LocaleChoice, until } from "@earendil-works/pi-roam/v1";
 import { OneThing } from "@earendil-works/pi-roam/v1/server";
 import { targetPath, thingsStore } from "@earendil-works/pi-roam/v1/testing";
@@ -38,6 +39,15 @@ export async function readTrace(file) {
 
 export async function clearTrace(file) {
 	await writeFile(file, "");
+}
+
+export async function waitUntil(check, label, timeoutMs = 15_000) {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (await check()) return;
+		await sleep(20);
+	}
+	throw new Error(`等待超时：${label}`);
 }
 
 export function mockHomesChronicleServer(traceFile) {
@@ -544,13 +554,22 @@ export default defineFacet((host) => {
 `;
 }
 
-export const MOCK_LIVE_CHRONICLE_SERVER = `import { setTimeout as sleep } from "node:timers/promises";
+export function mockLiveChronicleServer(gateDir) {
+	const dir = JSON.stringify(gateDir);
+	return `import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { defineFacet } from "@earendil-works/pi-roam/v1";
 import { thingServer } from "@earendil-works/pi-roam/v1/server";
 import { Archive, type Overview } from "./contract.ts";
 
 export default defineFacet((host) => {
 	const started = Date.now();
+	const gateDir = ${dir};
+	const holdFile = join(gateDir, "hold");
+	const heldFile = join(gateDir, "held");
+	const releaseFile = join(gateDir, "release");
+	const releasedFile = join(gateDir, "released");
 	let statusCalls = 0;
 	let state: Overview = {
 		device: "desk-main",
@@ -585,8 +604,17 @@ export default defineFacet((host) => {
 					],
 				};
 				const snapshot = structuredClone(state);
-				// 轻微延迟返回，便于在写操作并发时覆盖防乱序逻辑。
-				await sleep(40);
+				if (existsSync(holdFile)) {
+					unlinkSync(holdFile);
+					writeFileSync(heldFile, "held");
+					const deadline = Date.now() + 10_000;
+					while (!existsSync(releaseFile)) {
+						if (Date.now() >= deadline) throw new Error("挂起的旧 status 等待释放超时");
+						await sleep(15);
+					}
+					writeFileSync(releasedFile, "released");
+					return snapshot;
+				}
 				return snapshot;
 			},
 			grant: async (args) => {
@@ -615,6 +643,7 @@ export default defineFacet((host) => {
 	});
 });
 `;
+}
 
 export const MOCK_LIVE_COURIER_SERVER = `import { setTimeout as sleep } from "node:timers/promises";
 import { defineFacet } from "@earendil-works/pi-roam/v1";
@@ -748,11 +777,26 @@ export async function settingsHelper(page) {
 		const path = workspace === pi ? [pi] : [pi, workspace];
 		await page.open(targetPath(path, { kind: "thing", workspace, thing: entry.thing }, { kind: "settings" }));
 	};
-	const settleVisible = async (selector) => {
-		const at = JSON.stringify(selector);
-		await b.wait(`document.querySelector(${at})?.checkVisibility()`);
-		await b.evaluate(`document.querySelector(${at})?.scrollIntoView({ block: 'center', inline: 'nearest' })`);
-		await b.settled(selector);
+	const waitStatus = async (name, status) => {
+		const container = JSON.stringify(`[data-${name}-status="${status}"]`);
+		await b.wait(
+			`document.querySelector(${container}) !== null && document.querySelector('[data-homes-status]')?.checkVisibility()`,
+		);
+	};
+	const waitRefreshIdle = async () =>
+		b.wait(
+			"(() => { const el = document.querySelector('[data-homes-refresh]'); return Boolean(el && !el.disabled && el.getAttribute('aria-disabled') !== 'true'); })()",
+		);
+	const clickRefresh = async (traceFile) => {
+		const before = traceFile === undefined ? undefined : (await readTrace(traceFile)).filter((e) => e.method === "status").length;
+		await b.click("[data-homes-refresh]");
+		if (traceFile !== undefined) {
+			await waitUntil(
+				async () => (await readTrace(traceFile)).filter((e) => e.method === "status").length > before,
+				"等待手动刷新触发 status",
+			);
+		}
+		await waitRefreshIdle();
 	};
 	const fits = async () => assert.ok(await b.evaluate("document.documentElement.scrollWidth <= innerWidth"), "页面不应横向溢出");
 	const noModal = async () => {
@@ -803,7 +847,12 @@ export async function settingsHelper(page) {
 	const confirmSelector = (container) => (container ? `${container} [data-homes-confirm]` : "[data-homes-confirm]");
 	const waitConfirm = async (container = "") => {
 		const sel = confirmSelector(container);
-		await settleVisible(sel);
+		const at = JSON.stringify(sel);
+		const accept = JSON.stringify(`${sel} [data-homes-accept]`);
+		const cancel = JSON.stringify(`${sel} [data-homes-cancel]`);
+		await b.wait(
+			`Boolean(document.querySelector(${at})?.checkVisibility() && document.querySelector(${accept})?.checkVisibility() && document.querySelector(${cancel})?.checkVisibility())`,
+		);
 		await noModal();
 		await fits();
 		return sel;
@@ -819,14 +868,6 @@ export async function settingsHelper(page) {
 		await b.click(`${sel} [data-homes-accept]`);
 		await b.wait(`!document.querySelector(${JSON.stringify(sel)})?.checkVisibility()`);
 		await noModal();
-		await fits();
-	};
-	const enableSwitch = async (selector, container) => {
-		await unchecked(selector);
-		await b.click(selector);
-		await waitConfirm(container);
-		await acceptConfirm(container);
-		await b.wait(`document.querySelector(${JSON.stringify(selector)})?.getAttribute('aria-checked') === 'true'`);
 		await fits();
 	};
 	const shoot = async (name) => {
@@ -848,27 +889,48 @@ export async function settingsHelper(page) {
 			`(() => { const input = document.querySelector(${at}); if (!input || input.value !== ${wanted}) return false; const text = input.labels?.[0]?.innerText ?? ""; return !text.includes("/w/…/UUID") && /在本机找不到此会话|was not found on this Pi|会话：|Session:|此链接指向工作区|points to a workspace|link is to a workspace|已绑定到主题|Already bound to topic/i.test(text); })()`,
 		);
 	};
-	let defaultLang;
+	let initialLocale;
 	const setLocale = async (pick) => {
-		defaultLang ??= await b.evaluate("document.documentElement.lang");
 		const client = await server.client(page.as, ctx);
+		let target = pick;
+		let wantedLang = pick;
 		try {
 			await client.root(async (host) => {
 				const choice = await host.get(LocaleChoice, {});
-				await choice.choose(pick, host);
+				if (initialLocale === undefined) {
+					initialLocale = {
+						pick: await until(choice.pick, () => true, host),
+						lang: await b.evaluate("document.documentElement.lang"),
+					};
+				}
+				if (pick === null) {
+					target = initialLocale.pick;
+					wantedLang = initialLocale.lang;
+				}
+				await choice.choose(target, host);
 			}, ctx);
 		} finally {
 			await client.close(ctx);
 		}
-		const wanted = pick ?? defaultLang;
-		if (wanted) await b.wait(`document.documentElement.lang === ${JSON.stringify(wanted)}`);
+		if (wantedLang) {
+			await b.wait(`document.documentElement.lang === ${JSON.stringify(wantedLang)}`);
+			// 等关键状态行译文重绘完成，避免 documentElement.lang 已切换但 React 尚未更新文案。
+			const translated = wantedLang.startsWith("zh")
+				? "/在线|延迟|需要处理|状态未知|就绪|未初始化|正在同步|刚刚|分钟前|小时前|天前|从未同步/.test(text)"
+				: "/online|delayed|attention|unknown|Ready|Not set up|Syncing|Synced|Never/i.test(text) && !/[\\u4e00-\\u9fff]/.test(text)";
+			await b.wait(
+				`(() => { const el = document.querySelector('[data-homes-status]'); if (!el) return true; const text = el.innerText; return ${translated}; })()`,
+			);
+		}
 	};
 	return {
 		pi,
 		entries,
 		list,
 		openThing,
-		settleVisible,
+		waitStatus,
+		waitRefreshIdle,
+		clickRefresh,
 		fits,
 		noModal,
 		unchecked,
@@ -882,7 +944,6 @@ export async function settingsHelper(page) {
 		waitConfirm,
 		cancelConfirm,
 		acceptConfirm,
-		enableSwitch,
 		shoot,
 		replaceInput,
 		typeSession,

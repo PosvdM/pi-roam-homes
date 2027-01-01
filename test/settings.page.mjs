@@ -1,5 +1,6 @@
 // 在真实页面中检查编年史和信使共存时的全局设置界面。入口列表、只读继承和插件重载都依赖完整的 Pi Roam，因此使用整页测试。
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { appendFile, cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
@@ -12,7 +13,6 @@ import { DESKTOP, openPage, owner, PHONE } from "@earendil-works/pi-roam/v1/test
 import { directory, init } from "../packages/core/config.ts";
 import {
 	clearTrace,
-	MOCK_LIVE_CHRONICLE_SERVER,
 	MOCK_LIVE_COURIER_SERVER,
 	mockEdgeChronicleServer,
 	mockEdgeCourierServer,
@@ -20,6 +20,7 @@ import {
 	mockFreshCourierServer,
 	mockHomesChronicleServer,
 	mockHomesCourierServer,
+	mockLiveChronicleServer,
 	PRIVATE_CHRONICLE_AROUND,
 	PRIVATE_CHRONICLE_HIT,
 	PRIVATE_COURIER_BODY,
@@ -28,15 +29,19 @@ import {
 	services,
 	settingsHelper,
 	shortenPoll,
+	waitUntil,
 } from "./settings-page-fixtures.mjs";
 
 let root;
 let traces;
 let modeFiles;
+let liveGateDir;
 
 before(async () => {
 	root = await mkdtemp(join(tmpdir(), "cove-settings-"));
 	await mkdir(join(root, "transfer"));
+	liveGateDir = join(root, "live-gate");
+	await mkdir(liveGateDir);
 	traces = {
 		homesChronicle: join(root, "trace-homes-chronicle.jsonl"),
 		homesCourier: join(root, "trace-homes-courier.jsonl"),
@@ -69,7 +74,7 @@ before(async () => {
 	);
 	await writeFile(join(root, "homes-edge-chronicle", "server.ts"), mockEdgeChronicleServer(modeFiles.edgeChronicle));
 	await writeFile(join(root, "homes-edge-courier", "server.ts"), mockEdgeCourierServer(modeFiles.edgeCourier));
-	await writeFile(join(root, "homes-live-chronicle", "server.ts"), MOCK_LIVE_CHRONICLE_SERVER);
+	await writeFile(join(root, "homes-live-chronicle", "server.ts"), mockLiveChronicleServer(liveGateDir));
 	await writeFile(join(root, "homes-live-courier", "server.ts"), MOCK_LIVE_COURIER_SERVER);
 });
 
@@ -93,6 +98,7 @@ test("手机设置页同时列出编年史和信使，未初始化、旧模式�
 	const {
 		entries,
 		list,
+		waitStatus,
 		fits,
 		noModal,
 		checked,
@@ -112,7 +118,7 @@ test("手机设置页同时列出编年史和信使，未初始化、旧模式�
 	for (const { name, row } of entries) {
 		await list();
 		await b.click(row);
-		await b.settled(`[data-${name}-status="disabled"]`);
+		await waitStatus(name, "disabled");
 		await b.wait(`document.querySelector('[data-homes-status="muted"]')?.checkVisibility()`);
 		await b.wait(`document.querySelector('[data-homes-refresh]')?.checkVisibility()`);
 		assert.equal(await b.evaluate("document.querySelectorAll('[data-homes-enable]').length"), 0, "未初始化时不应显示首次启用");
@@ -140,7 +146,7 @@ test("手机设置页同时列出编年史和信使，未初始化、旧模式�
 	for (const { name, row, folds } of entries) {
 		await list();
 		await b.click(row);
-		await b.settled(`[data-${name}-status="ready"]`);
+		await waitStatus(name, "ready");
 		await b.wait(`document.querySelector('[data-homes-status="good"]')?.checkVisibility()`);
 		assert.match(await b.evaluate("document.body.innerText"), /demo-phone/);
 		// 默认全部折叠，且全新配置提供首次启用入口。
@@ -206,7 +212,8 @@ test("手机与桌面设置页在 Homes 模式下折叠隐私内容、支持多�
 	const {
 		entries,
 		list,
-		settleVisible,
+		waitStatus,
+		clickRefresh,
 		fits,
 		noModal,
 		checked,
@@ -229,7 +236,7 @@ test("手机与桌面设置页在 Homes 模式下折叠隐私内容、支持多�
 	await clearTrace(traces.homesChronicle);
 	await list();
 	await b.click(chronicleEntry.row);
-	await b.settled('[data-chronicle-status="ready"]');
+	await waitStatus("chronicle", "ready");
 	await b.wait(`document.querySelector('[data-homes-status="warning"]')?.checkVisibility()`);
 	const chronicleDelayedStatus = await b.evaluate("document.querySelector('[data-homes-status]')?.innerText ?? ''");
 	assert.match(chronicleDelayedStatus, /同步延迟|Sync delayed/i, "同步延迟时状态行应显示同步延迟");
@@ -251,8 +258,7 @@ test("手机与桌面设置页在 Homes 模式下折叠隐私内容、支持多�
 
 	// 顶部刷新按钮只调用 status，不触发 sync 或写入。
 	await clearTrace(traces.homesChronicle);
-	await b.click("[data-homes-refresh]");
-	await b.wait("document.querySelector('[data-homes-refresh]')?.disabled === false");
+	await clickRefresh(traces.homesChronicle);
 	const chronicleRefreshTrace = await readTrace(traces.homesChronicle);
 	assert.ok(
 		chronicleRefreshTrace.some((e) => e.method === "status"),
@@ -401,7 +407,7 @@ test("手机与桌面设置页在 Homes 模式下折叠隐私内容、支持多�
 	await clearTrace(traces.homesCourier);
 	await list();
 	await b.click(courierEntry.row);
-	await b.settled('[data-courier-status="ready"]');
+	await waitStatus("courier", "ready");
 	await b.wait(`document.querySelector('[data-homes-status="warning"]')?.checkVisibility()`);
 	const courierDelayedStatus = await b.evaluate("document.querySelector('[data-homes-status]')?.innerText ?? ''");
 	assert.match(courierDelayedStatus, /同步延迟|Sync delayed/i, "信使同步延迟时状态行应显示同步延迟");
@@ -424,8 +430,7 @@ test("手机与桌面设置页在 Homes 模式下折叠隐私内容、支持多�
 
 	// 刷新按钮只调用 status 与 list，不调用 sync 或写操作。
 	await clearTrace(traces.homesCourier);
-	await b.click("[data-homes-refresh]");
-	await b.wait("document.querySelector('[data-homes-refresh]')?.disabled === false");
+	await clickRefresh(traces.homesCourier);
 	const courierRefreshTrace = await readTrace(traces.homesCourier);
 	assert.ok(
 		courierRefreshTrace.some((e) => e.method === "status"),
@@ -503,7 +508,7 @@ test("手机与桌面设置页在 Homes 模式下折叠隐私内容、支持多�
 	const nextSession = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 	const altSession = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 	await b.click(`[data-courier-topic="${topicId}"]`);
-	await settleVisible("[data-courier-topic-session]");
+	await b.wait("document.querySelector('[data-courier-topic-session]')?.checkVisibility()");
 	await typeSession("[data-courier-topic-session]", nextSession);
 	await b.click("[data-courier-topic-save]");
 	await waitConfirm("[data-courier-topic-confirm]");
@@ -527,6 +532,7 @@ test("手机与桌面设置页在 Homes 模式下折叠隐私内容、支持多�
 
 	// 英文界面与桌面视口检查。
 	await setLocale("en");
+	await b.wait("document.querySelector('[data-homes-status]')?.innerText?.includes('Homes online')");
 	assert.doesNotMatch(
 		await b.evaluate("document.querySelector('[data-courier-status]')?.innerText ?? ''"),
 		/[\u4e00-\u9fff]/,
@@ -560,10 +566,13 @@ test("首次启用入口仅在单次确认后调用一次全局写入，且加�
 	const {
 		entries,
 		list,
+		waitStatus,
+		clickRefresh,
 		fits,
 		noModal,
 		checked,
 		unchecked,
+		isDisabled,
 		foldExpanded,
 		openFold,
 		closeFold,
@@ -578,10 +587,9 @@ test("首次启用入口仅在单次确认后调用一次全局写入，且加�
 	await clearTrace(traces.freshChronicle);
 	await list();
 	await b.click(chronicleEntry.row);
-	await b.settled('[data-chronicle-status="ready"]');
+	await waitStatus("chronicle", "ready");
 	await b.wait("document.querySelector('[data-homes-enable]')?.checkVisibility()");
-	await b.click("[data-homes-refresh]");
-	await b.wait("document.querySelector('[data-homes-refresh]')?.disabled === false");
+	await clickRefresh(traces.freshChronicle);
 	await b.click("[data-homes-enable]");
 	await waitConfirm();
 	await b.wait("document.querySelector('[data-chronicle-exclude-first]')?.checkVisibility()");
@@ -621,7 +629,7 @@ test("首次启用入口仅在单次确认后调用一次全局写入，且加�
 
 	// 恢复全新状态，继续验证“先排除敏感会话”并取消后仍可正常一次确认启用。
 	await writeFile(modeFiles.freshChronicle, "fresh");
-	await b.click("[data-homes-refresh]");
+	await clickRefresh(traces.freshChronicle);
 	await b.wait("document.querySelector('[data-homes-enable]')?.checkVisibility()");
 	await b.click("[data-homes-enable]");
 	await waitConfirm();
@@ -677,14 +685,13 @@ test("首次启用入口仅在单次确认后调用一次全局写入，且加�
 	await noModal();
 	await fits();
 
-	// 2. 信使全新状态：加载、刷新、展开说明与取消均不调用 route；另一页改为固定信箱后点击旧确认不得覆盖且首页显示 [data-error-line] 提示并呈现最新固定信箱；展开区陈旧确认同样拦截并在展开区提示；恢复后确认仅调用一次 route({ topics: true, session: "", notify: true })。
+	// 2. 信使全新状态：加载、刷新、展开说明与取消均不调用 route；另一页改为固定信箱后点击旧确认不得覆盖且首页显示 [data-error-line] 提示并呈现最新固定信箱；展开区陈旧确认同样拦截并在展开区提示；高级设置单独开启按任务分信保持提醒关闭；恢复后确认仅调用一次 route({ topics: true, session: "", notify: true })。
 	await clearTrace(traces.freshCourier);
 	await list();
 	await b.click(courierEntry.row);
-	await b.settled('[data-courier-status="ready"]');
+	await waitStatus("courier", "ready");
 	await b.wait("document.querySelector('[data-homes-enable]')?.checkVisibility()");
-	await b.click("[data-homes-refresh]");
-	await b.wait("document.querySelector('[data-homes-refresh]')?.disabled === false");
+	await clickRefresh(traces.freshCourier);
 	await b.click("[data-homes-enable]");
 	await waitConfirm("[data-courier-start-confirm]");
 	const beforeCourierEnable = await readTrace(traces.freshCourier);
@@ -741,14 +748,38 @@ test("首次启用入口仅在单次确认后调用一次全局写入，且加�
 	assert.equal(await b.evaluate("document.querySelector('[data-courier-session]')?.value"), anotherFixedSession);
 	await closeFold("advanced");
 
-	// 恢复全新状态，先取消再确认启用。
+	// 恢复全新状态，先取消首次启用，再验证高级设置单独开启按任务分信（提醒保持关闭且 route 精确），最后再验证首次启用一次开启两项。
 	await writeFile(modeFiles.freshCourier, "fresh");
-	await b.click("[data-homes-refresh]");
+	await clickRefresh(traces.freshCourier);
 	await b.wait("document.querySelector('[data-homes-enable]')?.checkVisibility()");
 	await b.click("[data-homes-enable]");
 	await waitConfirm("[data-courier-start-confirm]");
 	await cancelConfirm("[data-courier-start-confirm]");
 	assert.equal((await readTrace(traces.freshCourier)).filter((e) => e.method === "route").length, 0, "取消启用不应调用 route");
+
+	// 高级设置单独开启按任务分信：成功后仅开启分信、提醒保持关闭且可手动开启。
+	await openFold("advanced");
+	await clearTrace(traces.freshCourier);
+	await unchecked("[data-courier-topics]");
+	await b.click("[data-courier-topics]");
+	await waitConfirm('[data-courier-topics-confirm="on"]');
+	await acceptConfirm('[data-courier-topics-confirm="on"]');
+	await checked("[data-courier-topics]");
+	await unchecked("[data-courier-notify]");
+	assert.equal(await isDisabled("[data-courier-notify]"), false, "按任务分信开启后提醒开关应可用");
+	assert.deepEqual(
+		(await readTrace(traces.freshCourier)).filter((e) => e.method === "route"),
+		[{ method: "route", args: { topics: true, session: "", notify: false } }],
+		"高级设置单独开启按任务分信应精确写入 notify: false",
+	);
+	// 关闭按任务分信回到未使用态，验证首次启用入口恢复，再测一次确认开启两项。
+	await b.click("[data-courier-topics]");
+	await waitConfirm('[data-courier-topics-confirm="off"]');
+	await acceptConfirm('[data-courier-topics-confirm="off"]');
+	await unchecked("[data-courier-topics]");
+	await unchecked("[data-courier-notify]");
+	await closeFold("advanced");
+	await b.wait("document.querySelector('[data-homes-enable]')?.checkVisibility()");
 
 	await clearTrace(traces.freshCourier);
 	await b.click("[data-homes-enable]");
@@ -781,12 +812,12 @@ test("编年史首次启用陈旧确认在另一页变更后应在首页提示�
 	);
 	t.after(() => page.close(ctx));
 	const { browser: b, server } = page;
-	const { entries, list, waitConfirm, acceptConfirm } = await settingsHelper(page);
+	const { entries, list, waitStatus, waitConfirm, acceptConfirm } = await settingsHelper(page);
 	const [chronicleEntry] = entries;
 
 	await list();
 	await b.click(chronicleEntry.row);
-	await b.settled('[data-chronicle-status="ready"]');
+	await waitStatus("chronicle", "ready");
 	await b.click("[data-homes-enable]");
 	await waitConfirm();
 
@@ -812,6 +843,61 @@ test("编年史首次启用陈旧确认在另一页变更后应在首页提示�
 	assert.deepEqual(server.errors, []);
 });
 
+test("编年史首次启用确认等待期间若另一页移除已排除会话，确认不得写入 defaults 并须提示重新确认", async (t) => {
+	const excludedSession = "77777777-7777-4777-8777-777777777777";
+	await writeFile(
+		modeFiles.freshChronicle,
+		JSON.stringify({ grants: [{ session: excludedSession, archive: "off", read: false }] }),
+	);
+	const page = await openPage(
+		{
+			plugins: services.map(({ name }) => join(root, `homes-fresh-${name}`)),
+			leaveOut: process.platform === "win32" ? ["ssh"] : [],
+			as: owner,
+			viewport: PHONE,
+			ownServer: "验证编年史已有排除会话时首次启用确认期间排除被他页移除的防护",
+		},
+		ctx,
+	);
+	t.after(() => page.close(ctx));
+	const { browser: b, server } = page;
+	const { entries, list, waitStatus, waitConfirm, acceptConfirm } = await settingsHelper(page);
+	const [chronicleEntry] = entries;
+
+	await list();
+	await b.click(chronicleEntry.row);
+	await waitStatus("chronicle", "ready");
+	await b.wait("document.querySelector('[data-homes-enable]')?.checkVisibility()");
+	await b.click("[data-homes-enable]");
+	await waitConfirm();
+
+	// 另一页先移除了原先排除的敏感会话，此时继续点击旧确认不得直接开启全局归档。
+	await writeFile(modeFiles.freshChronicle, "fresh");
+	await clearTrace(traces.freshChronicle);
+	await acceptConfirm();
+	const staleTrace = await readTrace(traces.freshChronicle);
+	assert.ok(
+		staleTrace.some((e) => e.method === "status"),
+		"写入前应先复核最新 status",
+	);
+	assert.equal(
+		staleTrace.filter((e) => e.method === "defaults").length,
+		0,
+		"另一页移除已排除会话后，旧的首次启用确认不得调用 defaults",
+	);
+	await b.wait("document.querySelector('[data-homes-enable]')?.checkVisibility()");
+	const errors = await b.evaluate(
+		`Array.from(document.querySelectorAll('[data-error-line]')).filter((el) => el.checkVisibility()).map((el) => el.innerText).join('\\n')`,
+	);
+	assert.match(
+		errors,
+		/已在别处更改|排除|重新确认|changed elsewhere|excluded|confirm again/i,
+		"另一页移除已排除会话后应在首页 [data-error-line] 提示重新确认",
+	);
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
 test("已有固定信箱、状态异常与只读视图下正确显示状态并限制启用和写入操作", async (t) => {
 	await writeFile(modeFiles.edgeChronicle, "fatal");
 	await writeFile(modeFiles.edgeCourier, "fixed");
@@ -827,21 +913,35 @@ test("已有固定信箱、状态异常与只读视图下正确显示状态并�
 	);
 	t.after(() => page.close(ctx));
 	const { browser: b, server } = page;
-	const { pi, entries, list, openThing, fits, noModal, unchecked, isDisabled, rowValue, openFold, waitConfirm, cancelConfirm } =
-		await settingsHelper(page);
+	const {
+		pi,
+		entries,
+		list,
+		openThing,
+		waitStatus,
+		clickRefresh,
+		fits,
+		noModal,
+		unchecked,
+		isDisabled,
+		rowValue,
+		openFold,
+		waitConfirm,
+		cancelConfirm,
+	} = await settingsHelper(page);
 	const [chronicleEntry, courierEntry] = entries;
 
 	// 1. 编年史：打开失败（device 为空）不显示启用与折叠区；出错（need attention）显示需要处理且设备显示未知；本机未在线显示在线状态未知且设备显示未知。
 	await list();
 	await b.click(chronicleEntry.row);
-	await b.settled('[data-chronicle-status="error"]');
+	await waitStatus("chronicle", "error");
 	await b.wait(`document.querySelector('[data-homes-status="error"]')?.checkVisibility()`);
 	assert.match(await b.evaluate("document.body.innerText"), /无法打开档案库/);
 	assert.equal(await b.evaluate("document.querySelectorAll('[data-homes-enable]').length"), 0);
 	assert.equal(await b.evaluate("document.querySelectorAll('[data-homes-fold]').length"), 0);
 
 	await writeFile(modeFiles.edgeChronicle, "attention");
-	await b.click("[data-homes-refresh]");
+	await clickRefresh();
 	await b.wait(`document.querySelector('[data-homes-status]')?.innerText?.match(/需要处理|Needs attention/i)`);
 	assert.doesNotMatch(
 		await b.evaluate("document.querySelector('[data-homes-status]')?.innerText ?? ''"),
@@ -853,8 +953,8 @@ test("已有固定信箱、状态异常与只读视图下正确显示状态并�
 	assert.doesNotMatch(await b.evaluate("document.body.innerText"), /台在线|devices online/i, "出错时不应显示在线台数");
 
 	await writeFile(modeFiles.edgeChronicle, "ready");
-	await b.click("[data-homes-refresh]");
-	await b.settled('[data-chronicle-status="ready"]');
+	await clickRefresh();
+	await waitStatus("chronicle", "ready");
 	await b.wait(`document.querySelector('[data-homes-status="muted"]')?.checkVisibility()`);
 	assert.match(
 		await b.evaluate("document.querySelector('[data-homes-status]')?.innerText ?? ''"),
@@ -865,7 +965,7 @@ test("已有固定信箱、状态异常与只读视图下正确显示状态并�
 
 	// 状态读取失败时单独提示，不当作在线或断网；恢复后提示清除。
 	await writeFile(modeFiles.edgeChronicle, "throw");
-	await b.click("[data-homes-refresh]");
+	await clickRefresh();
 	await b.wait(`document.querySelector('[data-homes-status="error"]')?.checkVisibility()`);
 	await b.wait(
 		`Array.from(document.querySelectorAll('[data-error-line]')).some((el) => el.checkVisibility() && el.innerText.includes('模拟状态读取失败'))`,
@@ -875,7 +975,7 @@ test("已有固定信箱、状态异常与只读视图下正确显示状态并�
 		/Homes 在线|Homes online/i,
 	);
 	await writeFile(modeFiles.edgeChronicle, "ready");
-	await b.click("[data-homes-refresh]");
+	await clickRefresh();
 	await b.wait(`document.querySelector('[data-homes-status="muted"]')?.checkVisibility()`);
 	await noModal();
 	await fits();
@@ -883,7 +983,7 @@ test("已有固定信箱、状态异常与只读视图下正确显示状态并�
 	// 2. 信使已有固定信箱：不显示首次启用；切换按任务分信时说明会停用固定会话；出错和打开失败时不误报在线。
 	await list();
 	await b.click(courierEntry.row);
-	await b.settled('[data-courier-status="ready"]');
+	await waitStatus("courier", "ready");
 	assert.match(await b.evaluate("document.querySelector('[data-homes-status]')?.innerText ?? ''"), /Homes 在线|Homes online/i);
 	assert.equal(await b.evaluate("document.querySelectorAll('[data-homes-enable]').length"), 0, "已有固定信箱不应视为新用户");
 	await openFold("advanced");
@@ -898,7 +998,7 @@ test("已有固定信箱、状态异常与只读视图下正确显示状态并�
 	await cancelConfirm('[data-courier-topics-confirm="on"]');
 
 	await writeFile(modeFiles.edgeCourier, "attention");
-	await b.click("[data-homes-refresh]");
+	await clickRefresh();
 	await b.wait(`document.querySelector('[data-homes-status]')?.innerText?.match(/需要处理|Needs attention/i)`);
 	assert.doesNotMatch(
 		await b.evaluate("document.querySelector('[data-homes-status]')?.innerText ?? ''"),
@@ -910,15 +1010,15 @@ test("已有固定信箱、状态异常与只读视图下正确显示状态并�
 	assert.doesNotMatch(await b.evaluate("document.body.innerText"), /台在线|devices online/i, "信使出错时不应显示在线台数");
 
 	await writeFile(modeFiles.edgeCourier, "throw");
-	await b.click("[data-homes-refresh]");
+	await clickRefresh();
 	await b.wait(`document.querySelector('[data-homes-status="error"]')?.checkVisibility()`);
 	await b.wait(
 		`Array.from(document.querySelectorAll('[data-error-line]')).some((el) => el.checkVisibility() && el.innerText.includes('模拟信箱状态读取失败'))`,
 	);
 	await writeFile(modeFiles.edgeCourier, "fatal");
-	await b.click("[data-homes-refresh]");
+	await clickRefresh();
 	await b.wait("document.body.innerText.includes('无法打开信箱')");
-	await b.settled('[data-courier-status="error"]');
+	await waitStatus("courier", "error");
 	await b.wait(`document.querySelector('[data-homes-status="error"]')?.checkVisibility()`);
 	assert.equal(await b.evaluate("document.querySelectorAll('[data-homes-enable]').length"), 0);
 	assert.equal(await b.evaluate("document.querySelectorAll('[data-homes-fold]').length"), 0);
@@ -939,8 +1039,8 @@ test("已有固定信箱、状态异常与只读视图下正确显示状态并�
 		ctx,
 	);
 	await openThing(chronicleEntry, childSession);
-	await b.settled('[data-things-thing-settings="above"]');
-	await b.settled('[data-chronicle-status="ready"]');
+	await b.wait(`document.querySelector('[data-things-thing-settings="above"]') !== null`);
+	await waitStatus("chronicle", "ready");
 	assert.equal(await b.evaluate("document.querySelectorAll('[data-homes-enable]').length"), 0);
 	await openFold("sync");
 	assert.equal(await b.evaluate("document.querySelectorAll('[data-chronicle-sync]').length"), 0, "只读视图不应显示立即同步");
@@ -952,8 +1052,8 @@ test("已有固定信箱、状态异常与只读视图下正确显示状态并�
 	await fits();
 
 	await openThing(courierEntry, childSession);
-	await b.settled('[data-things-thing-settings="above"]');
-	await b.settled('[data-courier-status="ready"]');
+	await b.wait(`document.querySelector('[data-things-thing-settings="above"]') !== null`);
+	await waitStatus("courier", "ready");
 	assert.equal(await b.evaluate("document.querySelectorAll('[data-homes-enable]').length"), 0);
 	await openFold("sync");
 	assert.equal(await b.evaluate("document.querySelectorAll('[data-courier-sync]').length"), 0, "只读视图不应显示立即同步");
@@ -984,11 +1084,13 @@ test("手机设置页在 Homes 就绪停留期间定期刷新状态，不误报�
 	const {
 		entries,
 		list,
-		settleVisible,
+		waitStatus,
+		waitRefreshIdle,
 		fits,
 		noModal,
 		unchecked,
 		checked,
+		isDisabled,
 		waitRowValue,
 		openFold,
 		waitConfirm,
@@ -1000,7 +1102,7 @@ test("手机设置页在 Homes 就绪停留期间定期刷新状态，不误报�
 	// 1. 编年史：展开多个折叠区，停留超过延迟告警阈值（700ms），保持 Homes 在线、自动看到新在线状态与队列清零，同时保留草稿、焦点与行内确认。
 	await list();
 	await b.click(chronicleEntry.row);
-	await b.settled('[data-chronicle-status="ready"]');
+	await waitStatus("chronicle", "ready");
 	await openFold("sync");
 	await openFold("sessions");
 	await openFold("advanced");
@@ -1035,12 +1137,37 @@ test("手机设置页在 Homes 就绪停留期间定期刷新状态，不误报�
 	await acceptConfirm('[data-chronicle-global-confirm="archive"]');
 	await checked("[data-chronicle-global-archive]");
 	assert.equal(await b.evaluate("document.querySelector('[data-chronicle-session]')?.value"), draftSession);
-	// 先触发一个带延迟返回旧 grants 的 status，再立即提交写操作（添加排除会话），验证晚到的旧 status 不会覆盖新状态。
-	await b.click("[data-homes-refresh]");
-	await b.click("[data-chronicle-add-save]");
-	await b.wait(`document.querySelector('[data-chronicle-grant="${draftSession}"]')?.checkVisibility()`);
-	await sleep(260);
-	await b.wait(`document.querySelector('[data-chronicle-grant="${draftSession}"]')?.checkVisibility()`);
+
+	// 确定性防乱序验证：先暂停定期轮询，挂起一条手动刷新发起的旧 status 响应（不含 draftSession），待写入成功渲染后再释放，验证不会回退状态。
+	const holdFile = join(liveGateDir, "hold");
+	const heldFile = join(liveGateDir, "held");
+	const releaseFile = join(liveGateDir, "release");
+	const releasedFile = join(liveGateDir, "released");
+	for (const file of [holdFile, heldFile, releaseFile, releasedFile]) await rm(file, { force: true });
+	await b.evaluate(`(() => {
+		Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+		document.dispatchEvent(new Event("visibilitychange"));
+	})()`);
+	await sleep(60);
+	await writeFile(holdFile, "hold");
+	try {
+		await b.click("[data-homes-refresh]");
+		await waitUntil(() => existsSync(heldFile), "等待旧 status 请求被挂起");
+		assert.equal(await isDisabled("[data-homes-refresh]"), true, "旧 status 未返回时刷新按钮应处于 aria-disabled 状态");
+		await b.click("[data-chronicle-add-save]");
+		await b.wait(`document.querySelector('[data-chronicle-grant="${draftSession}"]')?.checkVisibility()`);
+		assert.equal(await isDisabled("[data-homes-refresh]"), true, "写入完成后旧 status 仍应在途未返回");
+		await writeFile(releaseFile, "release");
+		await waitUntil(() => existsSync(releasedFile), "等待挂起的旧 status 响应释放");
+		await waitRefreshIdle();
+		assert.equal(
+			await b.evaluate(`Boolean(document.querySelector('[data-chronicle-grant="${draftSession}"]')?.checkVisibility())`),
+			true,
+			"晚到的旧 status 响应不应覆盖已写入的排除会话",
+		);
+	} finally {
+		if (!existsSync(releaseFile)) await writeFile(releaseFile, "release");
+	}
 	await noModal();
 	await fits();
 
@@ -1049,11 +1176,6 @@ test("手机设置页在 Homes 就绪停留期间定期刷新状态，不误报�
 		b.evaluate(
 			`Number((document.body.innerText.match(/(?:跳过疑似含凭据的消息（本机）|Possible credentials skipped here)\\s*(\\d+)/) ?? [])[1] ?? NaN)`,
 		);
-	await b.evaluate(`(() => {
-		Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
-		document.dispatchEvent(new Event("visibilitychange"));
-	})()`);
-	await sleep(120);
 	const hiddenStart = await readCount();
 	assert.ok(Number.isFinite(hiddenStart) && hiddenStart >= 2);
 	await sleep(550);
@@ -1073,7 +1195,7 @@ test("手机设置页在 Homes 就绪停留期间定期刷新状态，不误报�
 	// 2. 信使：展开多个折叠区，停留超过延迟告警阈值，定期刷新 status 与 list，保持 Homes 在线、看到新在线状态与新来信，且不打断换绑草稿、焦点与行内确认。
 	await list();
 	await b.click(courierEntry.row);
-	await b.settled('[data-courier-status="ready"]');
+	await waitStatus("courier", "ready");
 	await openFold("sync");
 	await openFold("topics");
 	await openFold("letters");
@@ -1082,7 +1204,7 @@ test("手机设置页在 Homes 就绪停留期间定期刷新状态，不误报�
 	const topicId = "desk-main/11111111-1111-4111-8111-111111111111";
 	const nextSession = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 	await b.click(`[data-courier-topic="${topicId}"]`);
-	await settleVisible("[data-courier-topic-session]");
+	await b.wait("document.querySelector('[data-courier-topic-session]')?.checkVisibility()");
 	await typeSession("[data-courier-topic-session]", nextSession);
 	await b.click("[data-courier-topic-save]");
 	await waitConfirm("[data-courier-topic-confirm]");
