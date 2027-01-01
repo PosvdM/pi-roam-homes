@@ -820,6 +820,7 @@ function Start({ manage, writer, asking, onAsk, still, onFailed }: StartProps) {
 							{t(key)}
 						</span>
 					))}
+					confirmFirst
 					confirmLabel={t("startAct")}
 					cancelLabel={t("cancel")}
 					disabled={writer.pending}

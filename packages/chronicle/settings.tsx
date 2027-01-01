@@ -936,6 +936,7 @@ function Enable({ manage, write, saving, ask, overview, onExclude }: EnableProps
 							]}
 						/>
 					}
+					confirmFirst
 					confirmLabel={t("enableAct")}
 					cancelLabel={t("cancel")}
 					disabled={pending}
