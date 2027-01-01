@@ -128,7 +128,7 @@ Homes 服务以明文保存对话与信件，部署和运维须落实以下边�
 
 ## 可读 Markdown 私有备份
 
-`services/homes/backup.mjs` 从 Homes 数据库读取快照、渲染可读 Markdown 并单向增量推送到个人 GitHub 私有仓库。该脚本属于服务端独立运维工具，默认关闭，**不由 Chronicle 或 Courier 插件自动触发**；须由运维方按需配置独立的系统定时任务（如 systemd timer 或 cron）调用：
+`services/homes/backup.mjs` 从 Homes 数据库读取快照、渲染可读 Markdown 并单向增量推送到个人 GitHub 私有仓库。该脚本属于服务端独立运维工具，默认关闭，不由 Chronicle 或 Courier 插件自动触发，须由运维方按需配置独立的系统定时任务（如 systemd timer 或 cron）调用：
 
 ```sh
 node services/homes/backup.mjs /var/lib/pi-homes owner/homes-backup
