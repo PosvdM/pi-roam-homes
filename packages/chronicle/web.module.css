@@ -1,115 +1,34 @@
-.actions {
-	display: flex;
-	flex-wrap: wrap;
-	justify-content: flex-end;
-	gap: var(--semantic-dimension-space-gap-small);
+/* 相邻的折叠行共用一条分隔线。宿主只合并紧邻的列表，折叠区的内容容器会把它们隔开。 */
+.groups > :is(div[hidden], section, div:has(> section, > ul:last-child, > div > ul:last-child:not(.messages))) + ul,
+.groups > div:has(> div > .messages:last-child > li:last-child > ul:last-child:not(.messages)) + ul,
+.grants > div + div > ul:first-child {
+	border-block-start: 0;
 }
 
-.sessionId {
+.line {
+	display: block;
+}
+
+.line + .line {
+	margin-block-start: var(--semantic-dimension-space-gap-x-small);
+}
+
+.wrap {
 	overflow-wrap: anywhere;
-}
-
-.deviceLabel {
-	display: flex;
-	flex-wrap: wrap;
-	align-items: center;
-	gap: var(--semantic-dimension-space-gap-x-small);
-	min-inline-size: 0;
-}
-
-.deviceName {
-	min-inline-size: 0;
-	overflow-wrap: anywhere;
-}
-
-.selfBadge {
-	flex: none;
-	padding-block: 1px;
-	padding-inline: 6px;
-	border: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
-	border-radius: 999px;
-	color: var(--semantic-color-text-secondary);
-	font: var(--semantic-typography-ui-secondary);
-}
-
-.statusOnline,
-.statusOffline {
-	display: inline-flex;
-	flex: none;
-	align-items: center;
-	gap: 6px;
-	white-space: nowrap;
-}
-
-.statusOnline {
-	color: var(--semantic-color-text-positive);
-}
-
-.statusOffline {
-	color: var(--semantic-color-text-secondary);
-}
-
-.statusDot {
-	flex: none;
-	inline-size: 8px;
-	block-size: 8px;
-	border-radius: 999px;
-	background: currentColor;
-}
-
-.progressTrack {
-	inline-size: 100%;
-	block-size: 4px;
-	overflow: hidden;
-	border-radius: 999px;
-	background: var(--semantic-color-border-secondary);
-}
-
-.progressFill {
-	block-size: 100%;
-	border-radius: inherit;
-	background: var(--semantic-color-border-information);
-	transition: inline-size 0.2s ease;
-}
-
-.progressFillFailed {
-	background: var(--semantic-color-text-negative);
+	white-space: normal;
 }
 
 .messages {
-	display: flex;
-	flex-direction: column;
-	gap: var(--semantic-dimension-space-gap-small);
 	margin: 0;
 	padding: 0;
 	list-style: none;
 }
 
-.message {
-	display: flex;
-	flex-direction: column;
-	align-items: start;
-	gap: var(--semantic-dimension-space-gap-x-small);
-	min-inline-size: 0;
-	padding: var(--semantic-dimension-space-gap-small);
-	border: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
-	border-radius: var(--semantic-dimension-radius-medium);
-}
-
-.message[aria-current] {
-	border-color: var(--semantic-color-border-information);
-}
-
-.source {
-	margin: 0;
-	color: var(--semantic-color-text-secondary);
-	font: var(--semantic-typography-ui-secondary);
-	overflow-wrap: anywhere;
-}
-
+/* 与宿主的行左右对齐。 */
 .text {
-	max-inline-size: 100%;
 	margin: 0;
+	padding-block: var(--semantic-dimension-space-padding-x-small);
+	padding-inline: var(--semantic-dimension-space-padding-small);
 	font: var(--semantic-typography-ui-primary);
 	overflow-wrap: anywhere;
 	white-space: pre-wrap;
