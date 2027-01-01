@@ -2,7 +2,7 @@
 .groups > :is(div[hidden], section, div:has(> section, > ul:last-child, > div > ul:last-child:not(.messages))) + ul,
 .groups > div:has(> div > .messages:last-child > li:last-child > ul:last-child:not(.messages)) + ul,
 .groups > div > div > ul:first-child,
-.grants > div + div > ul:first-child {
+.grants > div:not(:has(> .notice)) + div > ul:first-child {
 	border-block-start: 0;
 }
 
