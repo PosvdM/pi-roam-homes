@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { BACKGROUND_CONTEXT as ctx, LocaleChoice, until } from "@earendil-works/pi-roam/v1";
 import { OneThing } from "@earendil-works/pi-roam/v1/server";
 import { targetPath, thingsStore } from "@earendil-works/pi-roam/v1/testing";
@@ -38,6 +39,15 @@ export async function readTrace(file) {
 
 export async function clearTrace(file) {
 	await writeFile(file, "");
+}
+
+export async function waitUntil(check, label, timeoutMs = 15_000) {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (await check()) return;
+		await sleep(20);
+	}
+	throw new Error(`等待超时：${label}`);
 }
 
 export function mockHomesChronicleServer(traceFile) {
@@ -544,13 +554,22 @@ export default defineFacet((host) => {
 `;
 }
 
-export const MOCK_LIVE_CHRONICLE_SERVER = `import { setTimeout as sleep } from "node:timers/promises";
+export function mockLiveChronicleServer(gateDir) {
+	const dir = JSON.stringify(gateDir);
+	return `import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { defineFacet } from "@earendil-works/pi-roam/v1";
 import { thingServer } from "@earendil-works/pi-roam/v1/server";
 import { Archive, type Overview } from "./contract.ts";
 
 export default defineFacet((host) => {
 	const started = Date.now();
+	const gateDir = ${dir};
+	const holdFile = join(gateDir, "hold");
+	const heldFile = join(gateDir, "held");
+	const releaseFile = join(gateDir, "release");
+	const releasedFile = join(gateDir, "released");
 	let statusCalls = 0;
 	let state: Overview = {
 		device: "desk-main",
@@ -585,8 +604,13 @@ export default defineFacet((host) => {
 					],
 				};
 				const snapshot = structuredClone(state);
-				// 轻微延迟返回，便于在写操作并发时覆盖防乱序逻辑。
-				await sleep(40);
+				if (existsSync(holdFile)) {
+					unlinkSync(holdFile);
+					writeFileSync(heldFile, "held");
+					while (!existsSync(releaseFile)) await sleep(15);
+					writeFileSync(releasedFile, "released");
+					return snapshot;
+				}
 				return snapshot;
 			},
 			grant: async (args) => {
@@ -615,6 +639,7 @@ export default defineFacet((host) => {
 	});
 });
 `;
+}
 
 export const MOCK_LIVE_COURIER_SERVER = `import { setTimeout as sleep } from "node:timers/promises";
 import { defineFacet } from "@earendil-works/pi-roam/v1";
@@ -748,11 +773,26 @@ export async function settingsHelper(page) {
 		const path = workspace === pi ? [pi] : [pi, workspace];
 		await page.open(targetPath(path, { kind: "thing", workspace, thing: entry.thing }, { kind: "settings" }));
 	};
-	const settleVisible = async (selector) => {
-		const at = JSON.stringify(selector);
-		await b.wait(`document.querySelector(${at})?.checkVisibility()`);
-		await b.evaluate(`document.querySelector(${at})?.scrollIntoView({ block: 'center', inline: 'nearest' })`);
-		await b.settled(selector);
+	const waitStatus = async (name, status) => {
+		const container = JSON.stringify(`[data-${name}-status="${status}"]`);
+		await b.wait(
+			`document.querySelector(${container}) !== null && document.querySelector('[data-homes-status]')?.checkVisibility()`,
+		);
+	};
+	const waitRefreshIdle = async () =>
+		b.wait(
+			"(() => { const el = document.querySelector('[data-homes-refresh]'); return Boolean(el && !el.disabled && el.getAttribute('aria-disabled') !== 'true'); })()",
+		);
+	const clickRefresh = async (traceFile) => {
+		const before = traceFile === undefined ? undefined : (await readTrace(traceFile)).filter((e) => e.method === "status").length;
+		await b.click("[data-homes-refresh]");
+		if (traceFile !== undefined) {
+			await waitUntil(
+				async () => (await readTrace(traceFile)).filter((e) => e.method === "status").length > before,
+				"等待手动刷新触发 status",
+			);
+		}
+		await waitRefreshIdle();
 	};
 	const fits = async () => assert.ok(await b.evaluate("document.documentElement.scrollWidth <= innerWidth"), "页面不应横向溢出");
 	const noModal = async () => {
@@ -803,7 +843,12 @@ export async function settingsHelper(page) {
 	const confirmSelector = (container) => (container ? `${container} [data-homes-confirm]` : "[data-homes-confirm]");
 	const waitConfirm = async (container = "") => {
 		const sel = confirmSelector(container);
-		await settleVisible(sel);
+		const at = JSON.stringify(sel);
+		const accept = JSON.stringify(`${sel} [data-homes-accept]`);
+		const cancel = JSON.stringify(`${sel} [data-homes-cancel]`);
+		await b.wait(
+			`Boolean(document.querySelector(${at})?.checkVisibility() && document.querySelector(${accept})?.checkVisibility() && document.querySelector(${cancel})?.checkVisibility())`,
+		);
 		await noModal();
 		await fits();
 		return sel;
@@ -819,14 +864,6 @@ export async function settingsHelper(page) {
 		await b.click(`${sel} [data-homes-accept]`);
 		await b.wait(`!document.querySelector(${JSON.stringify(sel)})?.checkVisibility()`);
 		await noModal();
-		await fits();
-	};
-	const enableSwitch = async (selector, container) => {
-		await unchecked(selector);
-		await b.click(selector);
-		await waitConfirm(container);
-		await acceptConfirm(container);
-		await b.wait(`document.querySelector(${JSON.stringify(selector)})?.getAttribute('aria-checked') === 'true'`);
 		await fits();
 	};
 	const shoot = async (name) => {
@@ -868,7 +905,9 @@ export async function settingsHelper(page) {
 		entries,
 		list,
 		openThing,
-		settleVisible,
+		waitStatus,
+		waitRefreshIdle,
+		clickRefresh,
 		fits,
 		noModal,
 		unchecked,
@@ -882,7 +921,6 @@ export async function settingsHelper(page) {
 		waitConfirm,
 		cancelConfirm,
 		acceptConfirm,
-		enableSwitch,
 		shoot,
 		replaceInput,
 		typeSession,
