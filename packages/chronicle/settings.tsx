@@ -23,7 +23,7 @@ import {
 	VisibilityOffIcon,
 	WarningIcon,
 } from "@earendil-works/pi-roam/v1/web";
-import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { type ComponentProps, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { sessionOf } from "../core/session.ts";
 import { Fold, InlineConfirm, SyncLine } from "../core/settings-ui.tsx";
 import type { Archive, Defaults, DevicePresence, Grant, Overview, Progress, Results, Transport } from "./contract.ts";
@@ -39,6 +39,7 @@ export const words = chronicle.messages(
 			ownerOnly: "Only the owner can manage the archive.",
 			loading: "Loading…",
 			cancel: "Cancel",
+			saving: "Saving…",
 			changed: "Settings changed elsewhere, so nothing was saved. Check the current settings and try again.",
 			expired: "Settings have changed, so the confirmation was cancelled. Check the current settings.",
 			refresh: "Refresh status",
@@ -201,6 +202,7 @@ export const words = chronicle.messages(
 			ownerOnly: "仅 owner 可以管理档案。",
 			loading: "正在读取…",
 			cancel: "取消",
+			saving: "正在保存…",
 			changed: "设置已在别处更改，本次未保存。请核对当前设置后重试。",
 			expired: "设置已改变，原确认已取消。请核对当前设置。",
 			refresh: "刷新状态",
@@ -360,21 +362,40 @@ type Query = NonNullable<Props["held"]["can"]["query"]>;
 type Message = Static<typeof Results>["messages"][number];
 type Access = Omit<Grant, "session">;
 type Tone = "good" | "busy" | "muted" | "warning" | "error";
-/** 发起操作的位置：启用入口、高级设置、添加会话，或已列出会话的 ID。 */
-type Place = "enable" | "advanced" | "add" | (string & {});
-/** 设置改变的提示。`changed` 为写入前发现，`expired` 为等待确认时发现。同一时间只显示一条。 */
-type Notice = { readonly at: Place; readonly kind: "changed" | "expired" };
-type Notify = (at: Place, kind: Notice["kind"] | undefined) => void;
+type FoldId = "search" | "sessions" | "sync" | "advanced";
+/** 发起操作的位置，用于决定结果显示在哪里。除列出的名称外，均为已列出会话的 ID。 */
+const PLACES = ["enable", "scan", "sync", "advanced", "rescan", "add"] as const;
+type Place = (typeof PLACES)[number] | (string & {});
+const isSession = (at: Place) => !PLACES.some((place) => place === at);
+/** 所在的折叠区。首屏上的操作没有折叠区。 */
+const foldOf = (at: Place): FoldId | undefined => {
+	if (at === "enable" || at === "scan") return undefined;
+	if (at === "sync") return "sync";
+	return at === "advanced" || at === "rescan" ? "advanced" : "sessions";
+};
+/**
+ * 一次操作的结果，同一时间只显示一条。`changed` 为写入前发现设置已改变，`expired` 为等待确认时发现，
+ * `forgotten` 为未列出的会话已禁录。
+ */
+type Notice = { readonly at: Place } & (
+	| { readonly kind: "changed" | "expired" | "forgotten" }
+	| { readonly kind: "failed"; readonly error: string }
+);
+/** 提示确认已失效。不传 `kind` 时清除提示。 */
+type Notify = (at: Place, kind: "expired" | undefined) => void;
 type Edit = {
 	readonly at: Place;
-	/** 最新设置是否仍与用户看到的一致。 */
-	readonly still: (latest: Overview) => boolean;
-	readonly act: (latest: Overview, ctx: Context) => Promise<Overview>;
-	/** 关闭确认，与新状态同时生效。 */
-	readonly close: () => void;
+	/** 最新设置是否仍与用户看到的一致。省略时不核对，用于不改动授权的操作。 */
+	readonly still?: (latest: Overview) => boolean;
+	readonly act: (ctx: Context, latest: Overview | undefined) => Promise<Overview>;
+	/** 关闭确认。写入成功或设置已改变时调用，失败时保留确认以便重试。 */
+	readonly close?: () => void;
+	/** 写入成功后与新状态同时生效。发起操作的组件此时可能已收起。 */
+	readonly done?: () => void;
+	readonly told?: "forgotten";
 };
-/** 生成一次写操作，写入前重新读取状态。设置已改变时只更新页面并提示，返回 false。 */
-type Change = (edit: Edit) => (ctx: Context) => Promise<boolean>;
+/** 唯一的写入途径。同一时间只进行一次写入，结果由设置页保存，不随发起操作的组件消失。 */
+type Write = (edit: Edit) => void;
 
 const MODES = ["off", "new", "all"] as const;
 const MODE_NOTES = { off: "offWhat", new: "newWhat", all: "allWhat" } as const;
@@ -425,12 +446,27 @@ const sameAccess = (one: Access | undefined, other: Access | undefined) =>
 	one?.archive === other?.archive && one?.read === other?.read;
 
 /**
- * 等待确认的操作。`scope` 改变说明确认内容已过时，撤销后在 `at` 提示。
+ * 全局权限适用于没有单独设置的会话，单独设置被移除会扩大适用范围。
+ * 只有原有设置都没有变化、新增的都是排除时，原确认才仍然有效。
+ */
+const keepsLimits = (before: readonly Grant[], after: readonly Grant[]) => {
+	const known = new Map(before.map((grant) => [grant.session, grant]));
+	const kept = after.filter((grant) => known.has(grant.session));
+	return (
+		kept.length === known.size &&
+		after.every((grant) => sameAccess(grant, known.get(grant.session) ?? { archive: "off", read: false }))
+	);
+};
+
+/**
+ * 等待确认的操作。`scope` 改变说明确认内容已过时，撤销后在 `at` 提示。确认全局权限时还须传入 `grants`，
+ * 并逐次与上一次显示的设置比较，确认期间新增的排除被移除时也会失效。
  * 须放在设置改变后仍保留的组件中，否则提示会随组件消失。
  */
-function useAsk<T>(at: Place, scope: string, notify: Notify) {
-	const [asked, setAsked] = useState<{ readonly scope: string; readonly value: T }>();
-	const expired = asked !== undefined && asked.scope !== scope;
+function useAsk<T>(at: Place, scope: string, notify: Notify, grants?: readonly Grant[]) {
+	const [asked, setAsked] = useState<{ readonly scope: string; readonly value: T; readonly grants: typeof grants }>();
+	const expired = asked !== undefined && (asked.scope !== scope || !keepsLimits(asked.grants ?? [], grants ?? []));
+	if (asked !== undefined && !expired && asked.grants !== grants) setAsked({ ...asked, grants });
 	useEffect(() => {
 		if (!expired) return;
 		setAsked(undefined);
@@ -440,7 +476,7 @@ function useAsk<T>(at: Place, scope: string, notify: Notify) {
 		value: expired ? undefined : asked?.value,
 		open: (value: T) => {
 			notify(at, undefined);
-			setAsked({ scope, value });
+			setAsked({ scope, value, grants });
 		},
 		close: () => setAsked(undefined),
 	};
@@ -462,11 +498,14 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 	const [now, setNow] = useState(() => Date.now());
 	const [failure, setFailure] = useState<string>();
 	const [manualPending, setManualPending] = useState(false);
-	const [open, setOpen] = useState<Partial<Record<"search" | "sessions" | "sync" | "advanced", boolean>>>({});
+	const [open, setOpen] = useState<Partial<Record<FoldId, boolean>>>({});
 	const [addFocus, setAddFocus] = useState(0);
 	const [purges, setPurges] = useState(0);
 	const [notice, setNotice] = useState<Notice>();
+	const [saving, setSaving] = useState<Place>();
 	const reading = useAction(manage);
+	const writing = useAction(manage);
+	const busy = useRef(false);
 	// 写操作和更新的读取都会推进序号，丢弃早先发出但晚到的状态响应，防止乱序覆盖。
 	const version = useRef(0);
 	const inFlight = useRef(0);
@@ -485,8 +524,8 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 	}, [readOnly]);
 	const notify = useCallback<Notify>((at, kind) => {
 		if (kind === undefined) return setNotice(undefined);
-		// 写入前发现的冲突会同时使其他确认失效，保留说明未保存的那一条。
-		if (!locked.current) setNotice((before) => (kind === "expired" && before?.kind === "changed" ? before : { at, kind }));
+		// 写入的结果比确认失效更重要，已有时保留。
+		if (!locked.current) setNotice((before) => (before !== undefined && before.kind !== "forgotten" ? before : { at, kind }));
 	}, []);
 	const wrote = useCallback((next: Overview) => {
 		version.current += 1;
@@ -526,27 +565,46 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 	useEffect(() => {
 		void refresh();
 	}, [refresh]);
-	const change: Change =
-		({ at, still, act, close }) =>
-		async (ctx) => {
-			setNotice(undefined);
-			const token = version.current;
-			const latest = await manage.status({}, ctx);
+	const write: Write = async ({ at, still, act, close, done, told }) => {
+		if (busy.current) return;
+		busy.current = true;
+		// 计入进行中的读取，写入期间不发起定期刷新。推进序号，丢弃写入前发出的读取。
+		inFlight.current += 1;
+		version.current += 1;
+		const token = version.current;
+		setSaving(at);
+		setNotice(undefined);
+		// 添加会话的输入框在写入后重新出现，不再自动获得焦点。
+		if (at === "add") setAddFocus(0);
+		let sent = false;
+		const result = await writing.run(async (ctx) => {
+			const latest = still && (await manage.status({}, ctx));
 			// 读取期间页面已关闭或变为只读，不再写入。
-			if (!alive.current || locked.current) return false;
-			if (still(latest)) {
-				const next = await act(latest, ctx);
-				close();
+			if (!alive.current || locked.current) return;
+			if (latest === undefined || still?.(latest)) {
+				sent = true;
+				const next = await act(ctx, latest);
+				close?.();
+				done?.();
 				wrote(next);
-				return true;
+				if (told !== undefined) setNotice({ at, kind: told });
+				return;
 			}
-			close();
+			close?.();
 			// 读取期间另有更新的读取时，这份状态可能更旧，改为重新读取。
 			if (version.current === token) wrote(latest);
 			else void refresh();
-			notify(at, "changed");
-			return false;
-		};
+			setNotice({ at, kind: "changed" });
+		});
+		busy.current = false;
+		inFlight.current -= 1;
+		if (!alive.current) return;
+		setSaving(undefined);
+		if (result.kind !== "failed") return;
+		if (!locked.current) setNotice({ at, kind: "failed", error: result.error });
+		// 请求可能已经生效但没有收到回应，重新读取实际设置。
+		if (sent) void refresh();
+	};
 	const isHomes = overview?.transport === "homes";
 	const fastPolling = overview?.status === "syncing" || overview?.progress.running === true;
 	const pollInterval = fastPolling ? POLL_MS : isHomes ? HOMES_POLL_MS : undefined;
@@ -596,25 +654,32 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 	};
 	const unused = enabled && !readOnly && isUnused(overview);
 	// 放在入口之外：启用入口在别处获得授权后消失，提示仍须显示。
-	const enabling = useAsk<true>("enable", JSON.stringify([unused, overview?.device, overview?.transport]), notify);
-	const noticeFold = notice && (notice.at === "enable" ? undefined : notice.at === "advanced" ? "advanced" : "sessions");
-	// 所在区域已展开时在原处提示，否则显示在首页。
-	const noticeHere = noticeFold !== undefined && open[noticeFold] === true;
-	const toggle = (id: keyof typeof open) => (next: boolean) => {
+	const enabling = useAsk<true>(
+		"enable",
+		JSON.stringify([unused, overview?.device, overview?.transport]),
+		notify,
+		overview?.grants,
+	);
+	// 所在区域已展开时在原处提示，否则显示在该区域的标题行下方。
+	const noticeBelow = (id: FoldId) =>
+		notice !== undefined && foldOf(notice.at) === id && open[id] !== true ? <NoticeLine notice={notice} /> : null;
+	const toggle = (id: FoldId) => (next: boolean) => {
 		if (id === "sessions") setAddFocus(0);
-		if (!next && id === noticeFold) setNotice(undefined);
+		if (!next && notice !== undefined && foldOf(notice.at) === id) setNotice(undefined);
 		setOpen((before) => ({ ...before, [id]: next }));
 	};
-	const shared = { manage, readOnly, change, wrote, notice, notify };
+	const shared = { manage, readOnly, write, saving, notice, notify };
 	return (
-		<div className={styles.groups} data-chronicle-status={overview?.status}>
-			<StatusLine
-				disabled={manualPending}
-				failed={failure !== undefined}
-				now={now}
-				overview={overview}
-				onRefresh={() => void refresh(true)}
-			/>
+		<div className={styles.groups}>
+			<div data-chronicle-status={overview?.status}>
+				<StatusLine
+					disabled={manualPending || saving !== undefined}
+					failed={failure !== undefined}
+					now={now}
+					overview={overview}
+					onRefresh={() => void refresh(true)}
+				/>
+			</div>
 			<ErrorLine text={failure} />
 			<ErrorLine text={overview?.problem || undefined} />
 			{overview?.status === "disabled" ? <RowNote>{t("setup")}</RowNote> : null}
@@ -632,7 +697,7 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 							}}
 						/>
 					) : null}
-					<ErrorLine text={notice === undefined || noticeHere ? undefined : t(notice.kind)} />
+					{notice?.at === "enable" ? <NoticeLine notice={notice} /> : null}
 					{query === undefined ? null : (
 						<SearchFold
 							ownDevice={overview.device}
@@ -650,9 +715,11 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 						onChange={toggle("sessions")}
 						onForgot={() => setPurges((count) => count + 1)}
 					/>
+					{noticeBelow("sessions")}
 					<Fold id="sync" title={t("foldSync")} summary={syncSummary(overview)} open={open.sync === true} onChange={toggle("sync")}>
 						{open.sync ? <SyncDetails {...shared} live={live} now={now} overview={overview} /> : null}
 					</Fold>
+					{noticeBelow("sync")}
 					<Fold
 						id="advanced"
 						title={t("foldAdvanced")}
@@ -662,6 +729,7 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 					>
 						{open.advanced ? <Advanced {...shared} overview={overview} /> : null}
 					</Fold>
+					{noticeBelow("advanced")}
 				</>
 			) : null}
 		</div>
@@ -671,11 +739,40 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 type SharedProps = {
 	readonly manage: Manage;
 	readonly readOnly: boolean;
-	readonly change: Change;
-	readonly wrote: (next: Overview) => void;
+	readonly write: Write;
+	/** 正在写入的位置。写入期间所有写操作均不可用。 */
+	readonly saving: Place | undefined;
 	readonly notice: Notice | undefined;
 	readonly notify: Notify;
 };
+
+function NoticeLine({ notice }: { readonly notice: Notice }) {
+	const { t } = useMessages(words);
+	if (notice.kind === "forgotten")
+		return (
+			<output className={styles.line}>
+				<RowNote>{t("forgotten")}</RowNote>
+			</output>
+		);
+	return <ErrorLine text={notice.kind === "failed" ? notice.error : t(notice.kind)} />;
+}
+
+/** 行内确认。`data` 标明确认的是哪项操作。手机上可能出现在可见区域之外，因此出现时滚动到可见处，不移动焦点。 */
+function Ask({
+	data,
+	...props
+}: ComponentProps<typeof InlineConfirm> & { readonly data?: Readonly<Record<`data-${string}`, string>> }) {
+	const box = useRef<HTMLDivElement>(null);
+	useEffect(() => {
+		// 内容高于可见区域时，`nearest` 对齐顶部，从说明的开头显示。
+		box.current?.scrollIntoView({ block: "nearest" });
+	}, []);
+	return (
+		<div ref={box} {...data}>
+			<InlineConfirm {...props} />
+		</div>
+	);
+}
 
 /** 各段说明各占一行，用于确认内容。 */
 function Lines({ texts }: { readonly texts: readonly (string | false)[] }) {
@@ -766,9 +863,8 @@ function ProgressRow({ progress }: { readonly progress: Progress }) {
 }
 
 /** 补录进行中或未完成时显示在首屏，完成后移到高级设置。 */
-function Attention({ manage, readOnly, wrote, progress }: SharedProps & { readonly progress: Progress }) {
+function Attention({ manage, readOnly, write, saving, notice, progress }: SharedProps & { readonly progress: Progress }) {
 	const { t } = useMessages(words);
-	const action = useAction(manage);
 	const unfinished = !progress.running && isUnfinished(progress);
 	return (
 		<>
@@ -779,14 +875,14 @@ function Attention({ manage, readOnly, wrote, progress }: SharedProps & { readon
 						<ActionRow
 							Icon={RefreshIcon}
 							data={{ "data-chronicle-rescan": "" }}
-							disabled={action.pending}
+							disabled={saving !== undefined}
 							label={t("retryScan")}
-							onChoose={() => void action.run(async (ctx) => wrote(await manage.rescan({}, ctx)))}
+							onChoose={() => write({ at: "scan", act: (ctx) => manage.rescan({}, ctx) })}
 						/>
 					) : null}
 				</RowList>
 			) : null}
-			<ErrorLine text={action.error} />
+			{notice?.at === "scan" ? <NoticeLine notice={notice} /> : null}
 		</>
 	);
 }
@@ -794,26 +890,25 @@ function Attention({ manage, readOnly, wrote, progress }: SharedProps & { readon
 type EnableProps = SharedProps & { readonly ask: Ask<true>; readonly overview: Overview; readonly onExclude: () => void };
 
 /** 尚未启用时的入口。确认后同时开启自动归档和检索，不改动已排除的会话。 */
-function Enable({ manage, change, ask, overview, onExclude }: EnableProps) {
+function Enable({ manage, write, saving, ask, overview, onExclude }: EnableProps) {
 	const { t } = useMessages(words);
-	const action = useAction(manage);
-	const { device, transport } = overview;
+	const pending = saving !== undefined;
+	const { device, transport, grants } = overview;
 	const confirm = () =>
-		void action.run(
-			change({
-				at: "enable",
-				still: (latest) => isUnused(latest) && latest.device === device && latest.transport === transport,
-				act: (_, ctx) => manage.defaults({ archive: true, read: true }, ctx),
-				close: ask.close,
-			}),
-		);
+		write({
+			at: "enable",
+			still: (latest) =>
+				isUnused(latest) && latest.device === device && latest.transport === transport && keepsLimits(grants, latest.grants),
+			act: (ctx) => manage.defaults({ archive: true, read: true }, ctx),
+			close: ask.close,
+		});
 	return (
 		<>
 			<RowList>
 				<ActionRow
 					Icon={HistoryIcon}
 					data={{ "data-homes-enable": "" }}
-					disabled={action.pending}
+					disabled={pending}
 					label={t("enable")}
 					onChoose={() => (ask.value ? ask.close() : ask.open(true))}
 				/>
@@ -821,14 +916,14 @@ function Enable({ manage, change, ask, overview, onExclude }: EnableProps) {
 					<ActionRow
 						Icon={VisibilityOffIcon}
 						data={{ "data-chronicle-exclude-first": "" }}
-						disabled={action.pending}
+						disabled={pending}
 						label={t("enableFirst")}
 						onChoose={onExclude}
 					/>
 				) : null}
 			</RowList>
 			{ask.value ? (
-				<InlineConfirm
+				<Ask
 					title={t("enableTitle")}
 					text={
 						<Lines
@@ -843,12 +938,11 @@ function Enable({ manage, change, ask, overview, onExclude }: EnableProps) {
 					}
 					confirmLabel={t("enableAct")}
 					cancelLabel={t("cancel")}
-					disabled={action.pending}
+					disabled={pending}
 					onConfirm={confirm}
 					onCancel={ask.close}
 				/>
 			) : null}
-			<ErrorLine text={action.error} />
 		</>
 	);
 }
@@ -857,9 +951,8 @@ type DetailsProps = SharedProps & { readonly overview: Overview };
 
 type SyncDetailsProps = DetailsProps & { readonly now: number; readonly live: boolean };
 
-function SyncDetails({ manage, readOnly, wrote, overview, now, live }: SyncDetailsProps) {
+function SyncDetails({ manage, readOnly, write, saving, notice, overview, now, live }: SyncDetailsProps) {
 	const { t } = useMessages(words);
-	const action = useAction(manage);
 	const lagText = useLagText();
 	const isHomes = overview.transport === "homes";
 	const lag = lagOf(overview.lastSync, now);
@@ -899,13 +992,13 @@ function SyncDetails({ manage, readOnly, wrote, overview, now, live }: SyncDetai
 					<ActionRow
 						Icon={RefreshIcon}
 						data={{ "data-chronicle-sync": "" }}
-						disabled={overview.status === "syncing" || action.pending}
+						disabled={overview.status === "syncing" || saving !== undefined}
 						label={t("sync")}
-						onChoose={() => void action.run(async (ctx) => wrote(await manage.sync({}, ctx)))}
+						onChoose={() => write({ at: "sync", act: (ctx) => manage.sync({}, ctx) })}
 					/>
 				)}
 			</RowList>
-			<ErrorLine text={action.error} />
+			{notice?.at === "sync" ? <NoticeLine notice={notice} /> : null}
 			{isHomes && !readOnly ? <RowNote>{t("syncNote")}</RowNote> : null}
 			{isHomes ? <RowNote>{t("backupNote")}</RowNote> : null}
 			{isHomes || overview.devices !== undefined ? <Devices live={live} overview={overview} /> : null}
@@ -942,37 +1035,37 @@ function Devices({ overview, live }: { readonly overview: Overview; readonly liv
 	);
 }
 
-function Advanced({ manage, readOnly, change, wrote, notice, notify, overview }: DetailsProps) {
+function Advanced({ manage, readOnly, write, saving, notice, notify, overview }: DetailsProps) {
 	const { t } = useMessages(words);
-	const action = useAction(manage);
-	const rescanning = useAction(manage);
-	const { defaults, device, progress, transport } = overview;
+	const pending = saving !== undefined;
+	const { defaults, device, grants, progress, transport } = overview;
 	const ask = useAsk<keyof Defaults>(
 		"advanced",
 		JSON.stringify([defaults.archive, defaults.read, device, transport, readOnly]),
 		notify,
+		grants,
 	);
 	// 写入时以最新状态为准，不改动另一项。
 	const set = (field: keyof Defaults, on: boolean) =>
-		action.run(
-			change({
-				at: "advanced",
-				still: (latest) =>
-					latest.device === device &&
-					latest.transport === transport &&
-					latest.defaults.archive === defaults.archive &&
-					latest.defaults.read === defaults.read,
-				act: (latest, ctx) => manage.defaults({ ...latest.defaults, [field]: on }, ctx),
-				close: ask.close,
-			}),
-		);
+		write({
+			at: "advanced",
+			still: (latest) =>
+				latest.device === device &&
+				latest.transport === transport &&
+				latest.defaults.archive === defaults.archive &&
+				latest.defaults.read === defaults.read &&
+				// 关闭只会缩小权限，不受单独设置影响。
+				(!on || keepsLimits(grants, latest.grants)),
+			act: (ctx, latest) => manage.defaults({ ...(latest?.defaults ?? defaults), [field]: on }, ctx),
+			close: ask.close,
+		});
 	const pick = (field: keyof Defaults) =>
 		readOnly
 			? undefined
 			: (on: boolean) => {
 					if (on) return ask.open(field);
 					ask.close();
-					void set(field, false);
+					set(field, false);
 				};
 	const unfinished = isUnfinished(progress);
 	const settled = !progress.running && !unfinished && progress.total > 0;
@@ -983,7 +1076,7 @@ function Advanced({ manage, readOnly, change, wrote, notice, notify, overview }:
 				<SwitchRow
 					checked={defaults.archive}
 					data={{ "data-chronicle-global-archive": "" }}
-					disabled={action.pending}
+					disabled={pending}
 					label={t("globalArchive")}
 					description={t("globalArchiveWhat")}
 					onChange={pick("archive")}
@@ -991,34 +1084,34 @@ function Advanced({ manage, readOnly, change, wrote, notice, notify, overview }:
 				<SwitchRow
 					checked={defaults.read}
 					data={{ "data-chronicle-global-read": "" }}
-					disabled={action.pending}
+					disabled={pending}
 					label={t("globalRead")}
 					description={t("globalReadWhat")}
 					onChange={pick("read")}
 				/>
 			</RowList>
 			{ask.value === undefined ? null : (
-				<div data-chronicle-global-confirm={ask.value}>
-					<InlineConfirm
-						title={t(ask.value === "archive" ? "globalArchiveTitle" : "globalReadTitle")}
-						text={
-							<Lines
-								texts={
-									ask.value === "archive"
-										? [t("enableArchive"), t(transport === "homes" ? "storedHomes" : "storedLegacy")]
-										: [t("enableRead")]
-								}
-							/>
-						}
-						confirmLabel={t("turnOn")}
-						cancelLabel={t("cancel")}
-						disabled={action.pending}
-						onConfirm={() => ask.value && void set(ask.value, true)}
-						onCancel={ask.close}
-					/>
-				</div>
+				<Ask
+					key={ask.value}
+					data={{ "data-chronicle-global-confirm": ask.value }}
+					title={t(ask.value === "archive" ? "globalArchiveTitle" : "globalReadTitle")}
+					text={
+						<Lines
+							texts={
+								ask.value === "archive"
+									? [t("enableArchive"), t(transport === "homes" ? "storedHomes" : "storedLegacy")]
+									: [t("enableRead")]
+							}
+						/>
+					}
+					confirmLabel={t("turnOn")}
+					cancelLabel={t("cancel")}
+					disabled={pending}
+					onConfirm={() => ask.value && set(ask.value, true)}
+					onCancel={ask.close}
+				/>
 			)}
-			<ErrorLine text={notice?.at === "advanced" ? t(notice.kind) : action.error} />
+			{notice?.at === "advanced" ? <NoticeLine notice={notice} /> : null}
 			{settled || defaults.archive ? (
 				<>
 					<RowHeading>{t("scanHeading")}</RowHeading>
@@ -1028,13 +1121,13 @@ function Advanced({ manage, readOnly, change, wrote, notice, notify, overview }:
 							<ActionRow
 								Icon={RefreshIcon}
 								data={{ "data-chronicle-rescan-all": "" }}
-								disabled={progress.running || unfinished || rescanning.pending}
+								disabled={progress.running || unfinished || pending}
 								label={t("rescan")}
-								onChoose={() => void rescanning.run(async (ctx) => wrote(await manage.rescan({}, ctx)))}
+								onChoose={() => write({ at: "rescan", act: (ctx) => manage.rescan({}, ctx) })}
 							/>
 						) : null}
 					</RowList>
-					<ErrorLine text={rescanning.error} />
+					{notice?.at === "rescan" ? <NoticeLine notice={notice} /> : null}
 				</>
 			) : null}
 		</>
@@ -1092,13 +1185,13 @@ function Grants({ overview, ...shared }: GrantsProps) {
 		if (picked !== undefined && notice?.at === picked) notify(picked, undefined);
 		setPicked(session);
 	};
-	const inEditor = current !== undefined && notice?.at === picked;
-	const listed = inEditor || ["enable", "advanced", "add"].includes(notice?.at ?? "enable") ? undefined : notice;
+	const noticeAt = notice !== undefined && isSession(notice.at) ? notice.at : undefined;
+	const gone = noticeAt !== undefined && grantOf(overview, noticeAt) === undefined;
 	return (
 		<>
 			<RowNote>{t(defaults.archive || defaults.read ? "grantsDefaultsNote" : "grantsNote")}</RowNote>
 			{grants.length === 0 ? <RowNote>{t("noGrants")}</RowNote> : null}
-			<ErrorLine text={listed && t(listed.kind)} />
+			{notice !== undefined && gone ? <NoticeLine notice={notice} /> : null}
 			<div className={styles.grants}>
 				{grants.map((grant) => {
 					const open = picked === grant.session;
@@ -1123,6 +1216,11 @@ function Grants({ overview, ...shared }: GrantsProps) {
 									) : null}
 								</Fold>
 							)}
+							{notice?.at === grant.session && !open ? (
+								<div className={styles.notice}>
+									<NoticeLine notice={notice} />
+								</div>
+							) : null}
 						</div>
 					);
 				})}
@@ -1134,35 +1232,29 @@ function Grants({ overview, ...shared }: GrantsProps) {
 type GrantEditorProps = GrantsProps & { readonly ask: Ask<GrantAsk>; readonly grant: Grant; readonly name: string };
 type GrantAsk = { readonly kind: "access"; readonly next: Access } | { readonly kind: "inherit" } | { readonly kind: "forget" };
 
-function GrantEditor({ manage, change, notice, onForgot, ask, overview, grant, name }: GrantEditorProps) {
+function GrantEditor({ manage, write, saving, notice, onForgot, ask, overview, grant, name }: GrantEditorProps) {
 	const { t } = useMessages(words);
-	const action = useAction(manage);
+	const pending = saving !== undefined;
 	const { defaults, device, transport } = overview;
 	const { session } = grant;
 	const asked = ask.value;
 	const inherited: Access = { archive: defaults.archive ? "all" : "off", read: defaults.read };
-	const run = (act: (ctx: Context) => Promise<Overview>) =>
-		action.run(
-			change({
-				at: session,
-				still: (latest) =>
-					latest.device === device &&
-					latest.transport === transport &&
-					latest.defaults.archive === defaults.archive &&
-					latest.defaults.read === defaults.read &&
-					sameAccess(grantOf(latest, session), grant),
-				act: (_, ctx) => act(ctx),
-				close: ask.close,
-			}),
-		);
-	const give = (next: Access) => void run((ctx) => manage.grant({ session, ...next }, ctx));
-	const inherit = () => void run((ctx) => manage.inherit({ session }, ctx));
-	const forget = () =>
-		void run(async (ctx) => {
-			const next = await manage.forget({ session }, ctx);
-			onForgot();
-			return next;
+	const run = (act: Edit["act"], done?: () => void) =>
+		write({
+			at: session,
+			still: (latest) =>
+				latest.device === device &&
+				latest.transport === transport &&
+				latest.defaults.archive === defaults.archive &&
+				latest.defaults.read === defaults.read &&
+				sameAccess(grantOf(latest, session), grant),
+			act,
+			done,
+			close: ask.close,
 		});
+	const give = (next: Access) => run((ctx) => manage.grant({ session, ...next }, ctx));
+	const inherit = () => run((ctx) => manage.inherit({ session }, ctx));
+	const forget = () => run((ctx) => manage.forget({ session }, ctx), onForgot);
 	return (
 		<>
 			<RowNote>
@@ -1171,7 +1263,7 @@ function GrantEditor({ manage, change, notice, onForgot, ask, overview, grant, n
 			<div className={styles.groups}>
 				<AccessRows
 					access={grant}
-					disabled={action.pending}
+					disabled={pending}
 					onChange={(next) => {
 						if (widens(grant, next)) return ask.open({ kind: "access", next });
 						ask.close();
@@ -1180,7 +1272,8 @@ function GrantEditor({ manage, change, notice, onForgot, ask, overview, grant, n
 				/>
 				{asked?.kind === "access" ? (
 					<AccessConfirm
-						disabled={action.pending}
+						key={JSON.stringify(asked.next)}
+						disabled={pending}
 						from={grant}
 						name={name}
 						next={asked.next}
@@ -1193,40 +1286,37 @@ function GrantEditor({ manage, change, notice, onForgot, ask, overview, grant, n
 					<ActionRow
 						Icon={UndoIcon}
 						data={{ "data-chronicle-inherit": "" }}
-						disabled={action.pending}
+						disabled={pending}
 						label={t("inherit")}
 						onChoose={() => (widens(grant, inherited) ? ask.open({ kind: "inherit" }) : inherit())}
 					/>
 				</RowList>
 				{asked?.kind === "inherit" ? (
-					<div data-chronicle-inherit-confirm="">
-						<InlineConfirm
-							title={t("inheritTitle", name)}
-							text={<AccessLines from={grant} next={inherited} transport={transport} />}
-							confirmLabel={t("inheritAct")}
-							cancelLabel={t("cancel")}
-							disabled={action.pending}
-							onConfirm={inherit}
-							onCancel={ask.close}
-						/>
-					</div>
+					<Ask
+						data={{ "data-chronicle-inherit-confirm": "" }}
+						title={t("inheritTitle", name)}
+						text={<AccessLines from={grant} next={inherited} transport={transport} />}
+						confirmLabel={t("inheritAct")}
+						cancelLabel={t("cancel")}
+						disabled={pending}
+						onConfirm={inherit}
+						onCancel={ask.close}
+					/>
 				) : null}
 			</div>
-			<ErrorLine text={notice?.at === session ? t(notice.kind) : action.error} />
+			{notice?.at === session ? <NoticeLine notice={notice} /> : null}
 			<RowHeading>{t("forgetHeading")}</RowHeading>
 			<RowList>
 				<ActionRow
 					danger
 					Icon={DeleteIcon}
 					data={{ "data-chronicle-forget": "" }}
-					disabled={action.pending}
+					disabled={pending}
 					label={t("forget")}
 					onChoose={() => ask.open({ kind: "forget" })}
 				/>
 			</RowList>
-			{asked?.kind === "forget" ? (
-				<ForgetConfirm disabled={action.pending} name={name} onCancel={ask.close} onConfirm={forget} />
-			) : null}
+			{asked?.kind === "forget" ? <ForgetConfirm disabled={pending} name={name} onCancel={ask.close} onConfirm={forget} /> : null}
 		</>
 	);
 }
@@ -1237,11 +1327,10 @@ type AddGrantProps = GrantsProps & {
 	readonly onDraft: (next: Draft) => void;
 };
 
-function AddGrant({ manage, readOnly, change, notice, notify, onForgot, overview, draft, focus, onDraft }: AddGrantProps) {
+function AddGrant({ manage, readOnly, write, saving, notice, notify, onForgot, overview, draft, focus, onDraft }: AddGrantProps) {
 	const { t } = useMessages(words);
-	const action = useAction(manage);
+	const pending = saving !== undefined;
 	const [problem, setProblem] = useState<string>();
-	const [forgotten, setForgotten] = useState(false);
 	const { input, access, customized } = draft;
 	const { device, transport } = overview;
 	const session = sessionOf(input);
@@ -1262,37 +1351,30 @@ function AddGrant({ manage, readOnly, change, notice, notify, onForgot, overview
 		if (notice?.at === "add") notify("add", undefined);
 		onDraft({ ...draft, ...next });
 		setProblem(undefined);
-		setForgotten(false);
 	};
-	const run = async (act: (session: string, ctx: Context) => Promise<Overview>) => {
+	const run = (act: (session: string, ctx: Context) => Promise<Overview>, told?: "forgotten") => {
 		if (session === undefined || isWorkspace) return;
-		const done = await action.run(
-			change({
-				at: "add",
-				still: (latest) =>
-					latest.device === device && latest.transport === transport && sameAccess(grantOf(latest, session), listed),
-				act: (_, ctx) => act(session, ctx),
-				close: ask.close,
-			}),
-		);
-		if (done.kind === "done" && done.value) onDraft(NO_DRAFT);
-	};
-	const give = () => void run((session, ctx) => manage.grant({ session, ...access }, ctx));
-	const forget = () =>
-		void run(async (session, ctx) => {
-			const next = await manage.forget({ session }, ctx);
-			onForgot();
-			setForgotten(true);
-			return next;
+		write({
+			at: "add",
+			still: (latest) => latest.device === device && latest.transport === transport && sameAccess(grantOf(latest, session), listed),
+			act: (ctx) => act(session, ctx),
+			close: ask.close,
+			done: () => {
+				onDraft(NO_DRAFT);
+				if (told === "forgotten") onForgot();
+			},
+			told,
 		});
+	};
+	const give = () => run((session, ctx) => manage.grant({ session, ...access }, ctx));
+	const forget = () => run((session, ctx) => manage.forget({ session }, ctx), "forgotten");
 	const check = () => {
-		setForgotten(false);
 		const found = session === undefined ? t("invalid") : isWorkspace ? t("notSession") : undefined;
 		setProblem(found);
 		return found === undefined;
 	};
 	const save = () => {
-		if (action.pending || !check()) return;
+		if (pending || !check()) return;
 		if (listed !== undefined) return setProblem(t("listed"));
 		if (widens(NO_ACCESS, access)) return ask.open("access");
 		give();
@@ -1304,17 +1386,27 @@ function AddGrant({ manage, readOnly, change, notice, notify, onForgot, overview
 			<RowHeading>{t("add")}</RowHeading>
 			<div className={styles.groups}>
 				<RowList>
-					<InputRow
-						key={focus}
-						autoFocus={focus > 0}
-						data={{ "data-chronicle-session": "" }}
-						label={t("session")}
-						description={describe()}
-						placeholder="UUID"
-						value={input}
-						onChange={(value) => edit({ input: value })}
-						onSubmit={save}
-					/>
+					{saving === "add" ? (
+						// 写入期间显示已提交的会话，以免新输入被清空或与结果混淆。
+						<ValueRow
+							data={{ "data-chronicle-saving": "" }}
+							label={t("session")}
+							description={<span className={styles.wrap}>{session}</span>}
+							value={t("saving")}
+						/>
+					) : (
+						<InputRow
+							key={focus}
+							autoFocus={focus > 0}
+							data={{ "data-chronicle-session": "" }}
+							label={t("session")}
+							description={describe()}
+							placeholder="UUID"
+							value={input}
+							onChange={(value) => edit({ input: value })}
+							onSubmit={save}
+						/>
+					)}
 				</RowList>
 				<Fold
 					id="customize"
@@ -1323,13 +1415,13 @@ function AddGrant({ manage, readOnly, change, notice, notify, onForgot, overview
 					open={customized}
 					onChange={(next) => onDraft({ ...draft, customized: next })}
 				>
-					{customized ? <AccessRows access={access} disabled={action.pending} onChange={(next) => edit({ access: next })} /> : null}
+					{customized ? <AccessRows access={access} disabled={pending} onChange={(next) => edit({ access: next })} /> : null}
 				</Fold>
 				<RowList>
 					<ActionRow
 						Icon={excluding ? VisibilityOffIcon : CheckIcon}
 						data={{ "data-chronicle-add-save": "" }}
-						disabled={empty || action.pending}
+						disabled={empty || pending}
 						label={t(excluding ? "exclude" : "save")}
 						onChoose={save}
 					/>
@@ -1338,7 +1430,7 @@ function AddGrant({ manage, readOnly, change, notice, notify, onForgot, overview
 			{excluding ? <RowNote>{t("addNote")}</RowNote> : null}
 			{asked === "access" ? (
 				<AccessConfirm
-					disabled={action.pending}
+					disabled={pending}
 					from={NO_ACCESS}
 					name={name}
 					next={access}
@@ -1347,7 +1439,8 @@ function AddGrant({ manage, readOnly, change, notice, notify, onForgot, overview
 					onConfirm={give}
 				/>
 			) : null}
-			<ErrorLine text={problem ?? (notice?.at === "add" ? t(notice.kind) : action.error)} />
+			<ErrorLine text={problem} />
+			{problem === undefined && notice?.at === "add" ? <NoticeLine notice={notice} /> : null}
 			<RowHeading>{t("forgetHeading")}</RowHeading>
 			<RowNote>{t("forgetNote")}</RowNote>
 			<RowList>
@@ -1355,19 +1448,14 @@ function AddGrant({ manage, readOnly, change, notice, notify, onForgot, overview
 					danger
 					Icon={DeleteIcon}
 					data={{ "data-chronicle-add-forget": "" }}
-					disabled={empty || action.pending}
+					disabled={empty || pending}
 					label={t("forget")}
 					onChoose={() => {
 						if (check()) ask.open("forget");
 					}}
 				/>
 			</RowList>
-			{asked === "forget" ? <ForgetConfirm disabled={action.pending} name={name} onCancel={ask.close} onConfirm={forget} /> : null}
-			{forgotten ? (
-				<output className={styles.line}>
-					<RowNote>{t("forgotten")}</RowNote>
-				</output>
-			) : null}
+			{asked === "forget" ? <ForgetConfirm disabled={pending} name={name} onCancel={ask.close} onConfirm={forget} /> : null}
 		</>
 	);
 }
@@ -1439,35 +1527,33 @@ type ConfirmProps = {
 function AccessConfirm({ name, disabled, onConfirm, onCancel, ...access }: ConfirmProps & AccessLinesProps) {
 	const { t } = useMessages(words);
 	return (
-		<div data-chronicle-access-confirm="">
-			<InlineConfirm
-				title={t("confirmTitle", name)}
-				text={<AccessLines {...access} />}
-				confirmLabel={t("confirm")}
-				cancelLabel={t("cancel")}
-				disabled={disabled}
-				onConfirm={onConfirm}
-				onCancel={onCancel}
-			/>
-		</div>
+		<Ask
+			data={{ "data-chronicle-access-confirm": "" }}
+			title={t("confirmTitle", name)}
+			text={<AccessLines {...access} />}
+			confirmLabel={t("confirm")}
+			cancelLabel={t("cancel")}
+			disabled={disabled}
+			onConfirm={onConfirm}
+			onCancel={onCancel}
+		/>
 	);
 }
 
 function ForgetConfirm({ name, disabled, onConfirm, onCancel }: ConfirmProps) {
 	const { t } = useMessages(words);
 	return (
-		<div data-chronicle-forget-confirm="">
-			<InlineConfirm
-				danger
-				title={t("forgetTitle", name)}
-				text={t("forgetText")}
-				confirmLabel={t("forgetAct")}
-				cancelLabel={t("cancel")}
-				disabled={disabled}
-				onConfirm={onConfirm}
-				onCancel={onCancel}
-			/>
-		</div>
+		<Ask
+			data={{ "data-chronicle-forget-confirm": "" }}
+			danger
+			title={t("forgetTitle", name)}
+			text={t("forgetText")}
+			confirmLabel={t("forgetAct")}
+			cancelLabel={t("cancel")}
+			disabled={disabled}
+			onConfirm={onConfirm}
+			onCancel={onCancel}
+		/>
 	);
 }
 
