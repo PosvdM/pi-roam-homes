@@ -20,6 +20,14 @@ export const Around = obj({ ...address, radius: opt(int({ min: 0, max: 6 })) });
 const Result = obj({ ...address, at: epoch, role: oneOf("user", "assistant"), text: str() });
 export const Results = obj({ messages: arr(Result) });
 export const Grant = obj({ session, archive: oneOf("off", "new", "all"), read: bool() });
+export const Defaults = obj({ archive: bool(), read: bool() });
+export type Defaults = Static<typeof Defaults>;
+export const Progress = obj({ total: epoch, done: epoch, failed: epoch, running: bool() });
+export type Progress = Static<typeof Progress>;
+export const Transport = oneOf("homes", "github", "folder");
+export type Transport = Static<typeof Transport>;
+export const DevicePresence = obj({ device, online: bool(), lastSeen: epoch });
+export type DevicePresence = Static<typeof DevicePresence>;
 export const Overview = obj({
 	device: str(),
 	status: oneOf("disabled", "ready", "syncing", "error"),
@@ -28,22 +36,34 @@ export const Overview = obj({
 	lastSync: epoch,
 	problem: str(),
 	grants: arr(Grant),
+	defaults: Defaults,
+	progress: Progress,
+	transport: opt(Transport),
+	devices: opt(arr(DevicePresence)),
 });
 export type Grant = Static<typeof Grant>;
 export type Overview = Static<typeof Overview>;
 export const Archive = chronicle.thing("archive", {
-	version: 1,
+	version: 2,
 	seed: { name: "Chronicle", input: {} },
 	methods: {
 		search: method(Query, Results),
 		read: method(Around, Results),
 		status: method(obj({}), Overview),
 		grant: method(Grant, Overview),
+		defaults: method(Defaults, Overview),
+		inherit: method(obj({ session }), Overview),
+		rescan: method(obj({}), Overview),
 		forget: method(obj({ session }), Overview),
 		sync: method(obj({}), Overview),
 	},
 	ticks: {
 		query: { label: messages.message("search"), gives: ["search", "read"], atLeast: viewer },
-		manage: { label: messages.message("manage"), for: "people", gives: ["status", "grant", "forget", "sync"], atLeast: admin },
+		manage: {
+			label: messages.message("manage"),
+			for: "people",
+			gives: ["status", "grant", "defaults", "inherit", "rescan", "forget", "sync"],
+			atLeast: admin,
+		},
 	},
 });

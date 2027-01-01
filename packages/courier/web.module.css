@@ -1,3 +1,93 @@
+.wrap {
+	min-inline-size: 0;
+	overflow-wrap: anywhere;
+}
+
+.deviceLabel {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: var(--semantic-dimension-space-gap-x-small);
+	min-inline-size: 0;
+}
+
+.deviceName {
+	min-inline-size: 0;
+	overflow-wrap: anywhere;
+}
+
+.selfBadge {
+	flex: none;
+	padding-block: 1px;
+	padding-inline: 6px;
+	border: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
+	border-radius: 999px;
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-secondary);
+}
+
+.statusOnline,
+.statusOffline {
+	display: inline-flex;
+	flex: none;
+	align-items: center;
+	gap: 6px;
+	white-space: nowrap;
+}
+
+.statusOnline {
+	color: var(--semantic-color-text-positive);
+}
+
+.statusOffline {
+	color: var(--semantic-color-text-secondary);
+}
+
+.statusDot {
+	flex: none;
+	inline-size: 8px;
+	block-size: 8px;
+	border-radius: 999px;
+	background: currentColor;
+}
+
+.groups {
+	display: flex;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-medium);
+	min-inline-size: 0;
+}
+
+.group {
+	min-inline-size: 0;
+	border: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
+	border-radius: var(--semantic-dimension-radius-medium);
+	overflow: hidden;
+}
+
+.groupHead {
+	display: flex;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-xx-small);
+	min-inline-size: 0;
+	padding: var(--semantic-dimension-space-padding-small);
+	border-block-end: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
+	background: var(--semantic-color-background-surface);
+}
+
+.groupTitle {
+	color: var(--semantic-color-text-primary);
+	font: var(--semantic-typography-ui-primary);
+	font-weight: 600;
+	overflow-wrap: anywhere;
+}
+
+.groupMeta {
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-secondary);
+	overflow-wrap: anywhere;
+}
+
 .letters {
 	margin: 0;
 	padding: 0;
@@ -7,6 +97,10 @@
 .letter {
 	min-inline-size: 0;
 	border-block-end: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
+}
+
+.group .letter:last-child {
+	border-block-end: 0;
 }
 
 .trigger {

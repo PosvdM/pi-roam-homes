@@ -1,1 +1,4 @@
-{ "formatter": { "lineWidth": 132 }, "files":{"includes":["packages/**","scripts/**","test/**"]} }
+{
+	"formatter": { "lineWidth": 132 },
+	"files": { "includes": ["packages/**", "scripts/**", "services/**", "test/**", "!!.tmp", "!!dist"] }
+}

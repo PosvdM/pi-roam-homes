@@ -275,9 +275,9 @@ describe("采集范围", () => {
 		await startWorker();
 		await reached(root, entries.at(-1));
 		assert.deepEqual(archive.messages(root), [
-			{ entry: entries[0], role: "user", at: 1000, text: "你好" },
-			{ entry: entries[1], role: "user", at: 1000, text: "@a.txt 看看" },
-			{ entry: entries[2], role: "user", at: 1000, text: "<sender>人类自己写的</sender>" },
+			{ entry: entries[0], role: "user", author: PERSON.person, at: 1000, text: "你好" },
+			{ entry: entries[1], role: "user", author: PERSON.person, at: 1000, text: "@a.txt 看看" },
+			{ entry: entries[2], role: "user", author: PERSON.person, at: 1000, text: "<sender>人类自己写的</sender>" },
 			{ entry: entries.at(-1), role: "assistant", at: 2000, text: "最终回答\n\n第二段" },
 		]);
 	});

@@ -1,50 +1,65 @@
 import { forbidden, invalid, type Static } from "@earendil-works/pi-roam/v1";
-import { type Event, Journal, type Setup } from "../core/journal.ts";
+import type { Hub } from "../core/homes.ts";
+import { Journal, type Setup } from "../core/journal.ts";
 import { sensitive } from "../core/policy.ts";
-import type { Around, Grant, Overview, Query } from "./contract.ts";
-import type { Batch } from "./feed.ts";
+import type { Around, Defaults, Grant, Overview, Progress, Query } from "./contract.ts";
+import { type Batch, oneLine } from "./feed.ts";
 import { type Row, SearchIndex } from "./index.ts";
+import { hubStore, isSession, journalStore, type Page, type Store, valid } from "./store.ts";
 
-const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
-type Page = { kind: "page"; session: string; conversation: string; messages: Batch["messages"] };
-type Removal = { kind: "forget"; session: string };
-function valid(item: unknown): item is Page | Removal {
-	if (!item || typeof item !== "object") return false;
-	const data = item as Page | Removal;
-	if (typeof data.session !== "string" || !uuid.test(data.session)) return false;
-	if (data.kind === "forget") return true;
-	return (
-		data.kind === "page" &&
-		typeof data.conversation === "string" &&
-		data.conversation.length > 0 &&
-		data.conversation.length <= 100 &&
-		Array.isArray(data.messages) &&
-		data.messages.length <= 64 &&
-		data.messages.every(
-			(m) =>
-				m &&
-				Number.isSafeInteger(m.entry) &&
-				m.entry > 0 &&
-				Number.isSafeInteger(m.at) &&
-				m.at >= 0 &&
-				["assistant", "user"].includes(m.role) &&
-				typeof m.text === "string" &&
-				m.text.length <= 131072,
-		)
-	);
-}
+const maxTitle = 200;
+
+const rowsOf = (device: string, { session, conversation, messages }: Page): Row[] =>
+	messages.map(({ entry, role, at, text }) => ({ device, session, conversation, entry, role, at, text }));
+
 export class Library {
-	readonly journal: Journal;
+	/** 仅 GitHub 私库和本地文件夹模式使用。 */
+	readonly journal?: Journal;
+	readonly #store: Store;
 	readonly #index = new SearchIndex();
 	readonly #removed = new Set<string>();
-	constructor(setup: Setup) {
-		this.journal = new Journal(setup, (event) => this.#consume(event));
-		this.journal.priority = ({ data }) => valid(data) && data.kind === "forget";
-		this.journal.db.exec(`CREATE TABLE IF NOT EXISTS grants(session TEXT PRIMARY KEY,archive TEXT NOT NULL,read INTEGER NOT NULL,since INTEGER NOT NULL) STRICT;
+	/** 全局补录的进度，由 Sweep 更新。 */
+	progress: Progress = { total: 0, done: 0, failed: 0, running: false };
+	constructor(source: Setup | Hub<"chronicle">) {
+		if ("remote" in source) {
+			this.journal = new Journal(source, ({ device, data }) => this.#consume(device, data));
+			this.journal.priority = ({ data }) => valid(data) && data.kind === "forget";
+			this.#store = journalStore(this.journal);
+		} else {
+			this.#store = hubStore(source, {
+				receive: (device, data) => this.#consume(device, data),
+				accepted: (id) => this.#store.db.prepare("DELETE FROM submitted WHERE id=?").run(id),
+				refused: (id, page) => {
+					this.#index.drop(rowsOf(source.device, page));
+					this.#store.db.prepare("UPDATE submitted SET state='refused' WHERE id=? AND state='sent'").run(id);
+				},
+				replayed: (queued) => {
+					// 进程可能在页面被拒绝后、更新状态前退出。
+					const db = this.#store.db;
+					const refuse = db.prepare("UPDATE submitted SET state='refused' WHERE id=?");
+					for (const { id } of db.prepare("SELECT id FROM submitted WHERE state='sent'").all())
+						if (!queued.has(String(id))) refuse.run(id);
+				},
+			});
+		}
+		this.#store.db.exec(`CREATE TABLE IF NOT EXISTS grants(session TEXT PRIMARY KEY,archive TEXT NOT NULL,read INTEGER NOT NULL,since INTEGER NOT NULL) STRICT;
    CREATE TABLE IF NOT EXISTS filtered (session TEXT,conversation TEXT,entry INTEGER,PRIMARY KEY(session,conversation,entry)) STRICT;
- CREATE TABLE IF NOT EXISTS cursors(session TEXT,conversation TEXT,through INTEGER NOT NULL,PRIMARY KEY(session,conversation)) STRICT;`);
+ CREATE TABLE IF NOT EXISTS cursors(session TEXT,conversation TEXT,through INTEGER NOT NULL,PRIMARY KEY(session,conversation)) STRICT;
+ CREATE TABLE IF NOT EXISTS defaults(slot INTEGER PRIMARY KEY CHECK(slot=1),archive INTEGER NOT NULL,read INTEGER NOT NULL) STRICT;
+ CREATE TABLE IF NOT EXISTS scanned(session TEXT PRIMARY KEY) STRICT;
+ CREATE TABLE IF NOT EXISTS submitted(id TEXT PRIMARY KEY,session TEXT NOT NULL,conversation TEXT NOT NULL,after INTEGER NOT NULL,state TEXT NOT NULL CHECK(state IN ('sent','refused','retrying'))) STRICT;`);
 	}
-	#consume({ device, data }: Event) {
+	/** 是否使用 Homes 服务。 */
+	get homes() {
+		return this.journal === undefined;
+	}
+	start(signal?: AbortSignal) {
+		return this.#store.start(signal);
+	}
+	sync() {
+		return this.#store.sync();
+	}
+	#consume(device: string, data: unknown) {
 		if (!valid(data)) throw new Error("归档格式错误");
 		const session = data.session;
 		const id = `${device}/${session}`;
@@ -54,74 +69,207 @@ export class Library {
 				this.#index.remove(device, session);
 				return;
 			}
-			if (!this.#removed.has(id))
-				this.#index.add(
-					data.messages.map(({ entry, role, at, text }) => ({
-						device,
-						session,
-						conversation: data.conversation,
-						entry,
-						role,
-						at,
-						text,
-					})),
-				);
+			if (!this.#removed.has(id)) this.#index.add(rowsOf(device, data));
 		};
 	}
 	#removedHere(session: string) {
-		return this.#removed.has(`${this.journal.codec.device}/${session}`);
+		return this.#removed.has(`${this.#store.device}/${session}`);
 	}
 	status(): Overview {
-		const rows = this.journal.db.prepare("SELECT session,archive,read FROM grants ORDER BY session").all() as unknown as Grant[];
-		const filtered = Number(this.journal.db.prepare("SELECT count(*) AS total FROM filtered").get()?.total);
-		return { ...this.journal.status(), filtered, grants: rows.map((row) => ({ ...row, read: !!row.read })) };
+		const rows = this.#store.db.prepare("SELECT session,archive,read FROM grants ORDER BY session").all() as unknown as Grant[];
+		const filtered = Number(this.#store.db.prepare("SELECT count(*) AS total FROM filtered").get()?.total);
+		return {
+			...this.#store.status(),
+			filtered,
+			// 用原设备名重新配置后，收到服务端的禁录标记时可能已有新的授权。
+			grants: rows.filter((row) => !this.#removedHere(row.session)).map((row) => ({ ...row, read: !!row.read })),
+			defaults: this.defaults,
+			progress: this.#progress(),
+		};
+	}
+	/** 有页面被服务端拒绝的会话计为失败，可以重试。 */
+	#progress(): Progress {
+		const progress = { ...this.progress };
+		if (progress.running) return progress;
+		for (const session of this.#sessions("refused")) {
+			const covered = this.covers(session, "archive");
+			if (!covered && !this.#granted(session)) continue;
+			if (covered && progress.done > 0 && this.scanned(session)) progress.done--;
+			else progress.total++;
+			progress.failed++;
+		}
+		return progress;
+	}
+	#sessions(state: "refused" | "retrying") {
+		const rows = this.#store.db.prepare("SELECT DISTINCT session FROM submitted WHERE state=?").all(state);
+		return rows.map(({ session }) => String(session));
+	}
+	/** 会话有手动授权，且正在归档。 */
+	#granted(session: string) {
+		return (
+			!this.#removedHere(session) &&
+			!!this.#store.db.prepare("SELECT 1 FROM grants WHERE session=? AND archive<>'off'").get(session)
+		);
+	}
+	/** 等待重新提交被拒内容的手动授权会话。全局授权的会话由补录统一检查。 */
+	retrying(): ReadonlySet<string> {
+		return new Set(this.#sessions("retrying").filter((session) => this.#granted(session)));
+	}
+	get defaults(): Defaults {
+		const row = this.#store.db.prepare("SELECT archive,read FROM defaults").get();
+		return { archive: !!row?.archive, read: !!row?.read };
+	}
+	setDefaults({ archive, read }: Defaults) {
+		const db = this.#store.db;
+		const opening = archive && !this.defaults.archive;
+		this.#store.atomic(() => {
+			// 关闭期间的消息要在重新开启后补录，因此重新检查所有会话。游标保留，已收录的部分不会重复上传。
+			if (opening) db.prepare("DELETE FROM scanned").run();
+			db.prepare("INSERT OR REPLACE INTO defaults VALUES(1,?,?)").run(Number(archive), Number(read));
+		});
+		return this.status();
+	}
+	/** 会话没有手动授权，也没有永久禁录时，才适用全局授权。 */
+	#inherits(session: string) {
+		return (
+			isSession(session) &&
+			!this.#removedHere(session) &&
+			!this.#store.db.prepare("SELECT 1 FROM grants WHERE session=?").get(session)
+		);
+	}
+	/** 会话的归档或检索权限是否取决于全局授权。调用方还须确认它是未共享的会话。 */
+	covers(session: string, use: keyof Defaults) {
+		return this.defaults[use] && this.#inherits(session);
+	}
+	inherit(session: string) {
+		if (!isSession(session) || this.#removedHere(session)) throw invalid("args", "会话 ID 无效或已经永久禁录");
+		const db = this.#store.db;
+		const previous = db.prepare("SELECT archive FROM grants WHERE session=?").get(session);
+		if (previous) {
+			this.#store.atomic(() => {
+				db.prepare("DELETE FROM grants WHERE session=?").run(session);
+				db.prepare("DELETE FROM scanned WHERE session=?").run(session);
+				// 没有手动授权的会话，其游标必须代表完整历史。仅新消息模式的游标跳过了旧消息，不能沿用。
+				if (previous.archive !== "all") this.#restart(session);
+			});
+		}
+		return this.status();
+	}
+	/** 从头扫描会话，因此也不必再单独重试被拒的页面。须在事务中调用。 */
+	#restart(session: string) {
+		const db = this.#store.db;
+		db.prepare("DELETE FROM cursors WHERE session=?").run(session);
+		db.prepare("DELETE FROM submitted WHERE session=? AND state<>'sent'").run(session);
+	}
+	scanned(session: string) {
+		return !!this.#store.db.prepare("SELECT 1 FROM scanned WHERE session=?").get(session);
+	}
+	markScanned(session: string) {
+		const db = this.#store.db;
+		this.#store.atomic(() => {
+			db.prepare("INSERT OR IGNORE INTO scanned VALUES(?)").run(session);
+			db.prepare("DELETE FROM submitted WHERE session=? AND state='retrying'").run(session);
+		});
+	}
+	/**
+	 * 上次补录全部完成后再次扫描时，重新检查所有会话，找回编年史停用期间的消息。否则只重试未完成的会话。
+	 * 被服务端拒绝的页面从该页之前重新扫描，已收录的消息不会重复提交。仅新消息模式的起点另存在授权中，不受游标回退影响。
+	 */
+	rescan() {
+		const { running, failed, done, total } = this.#progress();
+		const db = this.#store.db;
+		this.#store.atomic(() => {
+			if (!running && failed === 0 && done === total) db.prepare("DELETE FROM scanned").run();
+			db.prepare("DELETE FROM scanned WHERE session IN (SELECT session FROM submitted WHERE state='refused')").run();
+			db.prepare(`UPDATE cursors SET through=min(through,refused.after) FROM
+ (SELECT session,conversation,min(after) AS after FROM submitted WHERE state='refused' GROUP BY session,conversation) AS refused
+ WHERE cursors.session=refused.session AND cursors.conversation=refused.conversation`).run();
+			db.prepare("UPDATE submitted SET state='retrying' WHERE state='refused'").run();
+		});
 	}
 	changesMode({ session, archive }: Grant) {
-		return this.journal.db.prepare("SELECT archive FROM grants WHERE session=?").get(session)?.archive !== archive;
+		return this.#store.db.prepare("SELECT archive FROM grants WHERE session=?").get(session)?.archive !== archive;
 	}
 	grant({ session, archive, read }: Grant, boundary?: number) {
-		if (!uuid.test(session) || this.#removedHere(session)) throw invalid("args", "会话 ID 无效或已经永久禁录");
-		const db = this.journal.db;
+		if (!isSession(session) || this.#removedHere(session)) throw invalid("args", "会话 ID 无效或已经永久禁录");
+		const db = this.#store.db;
 		const previous = db.prepare("SELECT archive,since FROM grants WHERE session=?").get(session);
 		const changed = previous?.archive !== archive;
 		const since = archive === "new" ? (changed ? boundary : Number(previous.since)) : 0;
 		if (since === undefined) throw invalid("args", "未取得新消息的起始编号");
-		this.journal.atomic(() => {
-			if (changed && archive === "all") db.prepare("DELETE FROM cursors WHERE session=?").run(session);
+		this.#store.atomic(() => {
+			if (changed && archive === "all") this.#restart(session);
 			db.prepare("INSERT OR REPLACE INTO grants VALUES(?,?,?,?)").run(session, archive, Number(read), since);
 		});
 		return this.status();
 	}
 	forget(session: string) {
-		const db = this.journal.db;
-		if (!uuid.test(session) || !db.prepare("SELECT 1 FROM grants WHERE session=?").get(session))
-			throw invalid("args", "请从授权列表中选择会话");
-		this.journal.publish({ kind: "forget", session } satisfies Removal, undefined, () => {
+		const db = this.#store.db;
+		// 按全局授权收录的会话不在授权列表中，因此接受任何会话 ID。
+		if (!isSession(session)) throw invalid("args", "会话 ID 无效");
+		if (this.#removedHere(session)) return this.status();
+		const clear = () => {
 			db.prepare("DELETE FROM grants WHERE session=?").run(session);
 			db.prepare("DELETE FROM filtered WHERE session=?").run(session);
 			db.prepare("DELETE FROM cursors WHERE session=?").run(session);
-			db.prepare("DELETE FROM blocks WHERE tag=? AND pending>0").run(session);
-		});
+			db.prepare("DELETE FROM scanned WHERE session=?").run(session);
+			db.prepare("DELETE FROM submitted WHERE session=?").run(session);
+		};
+		try {
+			this.#store.forget(session, clear);
+		} catch (error) {
+			// 标记没有写入数据库，不能当作已禁录。
+			this.#removed.delete(`${this.#store.device}/${session}`);
+			throw error;
+		}
 		return this.status();
 	}
-	cursor(session: string, conversation: string) {
-		const db = this.journal.db;
-		const grant = db.prepare("SELECT since FROM grants WHERE session=? AND archive!='off'").get(session);
-		if (!grant || this.#removedHere(session)) return null;
+	/** `personal` 表示调用方刚确认会话未共享；没有手动授权时据此适用全局授权。 */
+	cursor(session: string, conversation: string, personal = false) {
+		const db = this.#store.db;
+		if (this.#removedHere(session)) return null;
+		const grant = db.prepare("SELECT archive,since FROM grants WHERE session=?").get(session);
+		if (grant ? grant.archive === "off" : !personal || !this.covers(session, "archive")) return null;
 		return Math.max(
-			Number(grant.since),
+			Number(grant?.since ?? 0),
 			Number(db.prepare("SELECT through FROM cursors WHERE session=? AND conversation=?").get(session, conversation)?.through ?? 0),
 		);
 	}
-	append(session: string, batch: Batch) {
+	/**
+	 * 会话名称可用作标题时返回标题。Roam 默认用第一条输入的开头命名，输入可能来自插件、其他代理或其他人，也可能含有凭据。
+	 * 名称取自这类输入时不提交标题。仅新消息模式不提交标题，因为名称通常来自授权前的消息。
+	 */
+	#title(session: string, name: string, { openings = [] }: Batch, owner?: string) {
+		if (this.#store.db.prepare("SELECT 1 FROM grants WHERE session=? AND archive='new'").get(session)) return undefined;
+		const title = oneLine(name).slice(0, maxTitle).toWellFormed();
+		if (!title || sensitive(title)) return undefined;
+		const withheld = openings.some(
+			({ text, author }) =>
+				text.startsWith(title) && (author === undefined || (owner !== undefined && author !== owner) || sensitive(text)),
+		);
+		return withheld ? undefined : title;
+	}
+	/** `owner` 是实例的唯一成员，仅在调用方刚确认会话未共享时传入。`name` 是会话名称，仅用于 Homes 模式。 */
+	append(session: string, batch: Batch, owner?: string, name = "") {
 		const { conversation, through, after } = batch;
-		const current = this.cursor(session, conversation);
+		const current = this.cursor(session, conversation, owner !== undefined);
 		if (current === null || current !== after || through <= current) return null;
-		const db = this.journal.db;
-		const eligible = batch.messages.filter((m) => m.entry > after && m.entry <= through);
+		const db = this.#store.db;
+		// 会话可能曾与他人共享。适用全局授权时，不收录其他人的消息；手动授权由所有者自行判断。
+		const own = !this.covers(session, "archive");
+		const eligible = batch.messages
+			.filter((m) => m.entry > after && m.entry <= through && (own || m.role === "assistant" || m.author === owner))
+			.map(({ author: _, ...message }) => message);
 		const blocked = eligible.filter((m) => sensitive(m.text));
-		const messages = eligible.filter((m) => !blocked.includes(m) && !m.text.includes("\0"));
-		const save = () => {
+		// 改回“全部历史”或恢复继承时会从头扫描。Homes 模式不重复提交本机已收录的消息。
+		const messages = eligible.filter(
+			(m) =>
+				!blocked.includes(m) &&
+				!m.text.includes("\0") &&
+				!(this.homes && this.#index.has({ device: this.#store.device, session, conversation, ...m })),
+		);
+		const save = (id?: string) => {
+			if (id) db.prepare("INSERT INTO submitted VALUES(?,?,?,?,'sent')").run(id, session, conversation, after);
 			db.prepare("DELETE FROM filtered WHERE session=? AND conversation=? AND entry>? AND entry<=?").run(
 				session,
 				conversation,
@@ -131,48 +279,23 @@ export class Library {
 			for (const m of blocked) db.prepare("INSERT OR IGNORE INTO filtered VALUES(?,?,?)").run(session, conversation, m.entry);
 			db.prepare("INSERT OR REPLACE INTO cursors VALUES(?,?,?)").run(session, conversation, through);
 		};
-		if (messages.length) this.#enqueue({ kind: "page", session, conversation, messages }, save);
-		else this.journal.atomic(save);
+		const title = this.homes ? this.#title(session, name, batch, own ? undefined : owner) : undefined;
+		if (messages.length) this.#store.page({ kind: "page", session, conversation, ...(title && { title }), messages }, save);
+		else this.#store.atomic(() => save());
 		return through;
 	}
-	// 把同一对话尚未发送的相邻短消息合为一块，避免一轮问答产生多次 Git 提交。
-	#enqueue(page: Page, save: () => void) {
-		const db = this.journal.db;
-		const prior = db.prepare("SELECT id,bytes FROM blocks WHERE tag=? AND pending=1 ORDER BY rowid DESC LIMIT 1").get(page.session);
-		if (prior) {
-			const { device, data } = this.journal.codec.open(prior.bytes as Uint8Array);
-			if (
-				device === this.journal.codec.device &&
-				valid(data) &&
-				data.kind === "page" &&
-				data.session === page.session &&
-				data.conversation === page.conversation
-			) {
-				const combined = { ...page, messages: [...data.messages, ...page.messages] };
-				if (combined.messages.length <= 64 && Buffer.byteLength(JSON.stringify(combined)) <= 256 * 1024) {
-					this.journal.publish(combined, page.session, () => {
-						save();
-						db.prepare("DELETE FROM blocks WHERE id=?").run(prior.id);
-					});
-					return;
-				}
-			}
-		}
-		this.journal.publish(page, page.session, save);
+	#check(agent?: string, personal = false) {
+		if (!agent) return;
+		const granted =
+			!this.#removedHere(agent) && this.#store.db.prepare("SELECT 1 FROM grants WHERE session=? AND read=1").get(agent);
+		if (!granted && !(personal && this.covers(agent, "read"))) throw forbidden("这个会话没有检索档案的权限");
 	}
-	#check(agent?: string) {
-		if (
-			agent &&
-			(this.#removedHere(agent) || !this.journal.db.prepare("SELECT 1 FROM grants WHERE session=? AND read=1").get(agent))
-		)
-			throw forbidden("这个会话没有检索档案的权限");
-	}
-	search(options: Static<typeof Query>, agent?: string) {
-		this.#check(agent);
+	search(options: Static<typeof Query>, agent?: string, personal = false) {
+		this.#check(agent, personal);
 		return { messages: this.#index.search(options) };
 	}
-	read(options: Static<typeof Around>, agent?: string) {
-		this.#check(agent);
+	read(options: Static<typeof Around>, agent?: string, personal = false) {
+		this.#check(agent, personal);
 		const rows: Row[] = this.#index.read(options);
 		// 保留命中原文，较大上下文可按单条继续取。
 		const messages =
@@ -180,7 +303,7 @@ export class Library {
 		return { messages };
 	}
 	async close() {
-		await this.journal.close();
+		await this.#store.close();
 		this.#index.close();
 	}
 }

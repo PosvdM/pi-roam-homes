@@ -46,8 +46,11 @@ CREATE VIRTUAL TABLE grams USING fts5(folded, content = '', contentless_delete =
 export class SearchIndex {
 	readonly #db: DatabaseSync;
 	readonly #upsert: StatementSync;
+	readonly #same: StatementSync;
 	readonly #addGrams: StatementSync;
 	readonly #dropGrams: StatementSync;
+	readonly #dropRow: StatementSync;
+	readonly #dropSession: StatementSync;
 
 	constructor() {
 		this.#db = new DatabaseSync(":memory:");
@@ -60,8 +63,15 @@ export class SearchIndex {
 			SET at = excluded.at, role = excluded.role, text = excluded.text, folded = excluded.folded
 			WHERE at <> excluded.at OR role <> excluded.role OR text <> excluded.text
 			RETURNING id`);
+		this.#same = this.#db.prepare(
+			`SELECT id FROM rows WHERE ${sameConversation} AND entry = :entry AND at = :at AND role = :role AND text = :text`,
+		);
 		this.#addGrams = this.#db.prepare("INSERT INTO grams (rowid, folded) VALUES (?, ?)");
 		this.#dropGrams = this.#db.prepare("DELETE FROM grams WHERE rowid = ?");
+		this.#dropRow = this.#db.prepare("DELETE FROM rows WHERE id = ?");
+		this.#dropSession = this.#db.prepare("DELETE FROM grams WHERE rowid IN (SELECT id FROM rows WHERE device = ? AND session = ?)");
+		// FTS5 写入内部表后，run() 返回的 lastInsertRowid 可能超过 2^53，按 number 读取会抛出错误并回滚删除。
+		for (const statement of [this.#addGrams, this.#dropGrams, this.#dropRow, this.#dropSession]) statement.setReadBigInts(true);
 	}
 
 	/** 写入一批消息，任一条无效时整批回滚。同一位置的消息以最后写入的为准。 */
@@ -78,12 +88,30 @@ export class SearchIndex {
 		});
 	}
 
+	/** 是否已有位置和内容都相同的消息。 */
+	has({ device, session, conversation, entry, at, role, text }: Row): boolean {
+		return this.#same.get({ device, session, conversation, entry, at, role, text }) !== undefined;
+	}
+
+	/** 删除位置和内容都相同的消息。 */
+	drop(rows: readonly Row[]): void {
+		this.#transaction(() => {
+			for (const { device, session, conversation, entry, at, role, text } of rows) {
+				const found = this.#same.get({ device, session, conversation, entry, at, role, text });
+				if (!found) continue;
+				this.#dropGrams.run(found.id);
+				this.#dropRow.run(found.id);
+			}
+		});
+	}
+
 	remove(device: string, session: string): void {
 		this.#transaction(() => {
-			this.#db
-				.prepare("DELETE FROM grams WHERE rowid IN (SELECT id FROM rows WHERE device = ? AND session = ?)")
-				.run(device, session);
-			this.#db.prepare("DELETE FROM rows WHERE device = ? AND session = ?").run(device, session);
+			this.#dropSession.run(device, session);
+			const dropRows = this.#db.prepare("DELETE FROM rows WHERE device = ? AND session = ?");
+			// lastInsertRowid 属于整个连接，此处仍是上一条语句留下的值。
+			dropRows.setReadBigInts(true);
+			dropRows.run(device, session);
 		});
 	}
 

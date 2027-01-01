@@ -21,7 +21,8 @@ for (const service of ["chronicle", "courier"]) {
 				.replaceAll("../../docs/configuration.md", "https://github.com/PosvdM/pi-roam-homes/blob/main/docs/configuration.md"),
 		);
 	}
-	await copyFile(join(root, "docs", "configuration.md"), join(out, "configuration.md"));
+	// 两篇文档互相链接，须放在同一目录。
+	for (const doc of ["configuration.md", "homes.md"]) await copyFile(join(root, "docs", doc), join(out, doc));
 	const common = join(root, "packages", "core");
 	for (const file of await readdir(common))
 		if (file.endsWith(".ts") && file !== "cli.ts") await copyFile(join(common, file), join(out, "core", file));
