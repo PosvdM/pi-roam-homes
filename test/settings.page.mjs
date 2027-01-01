@@ -893,7 +893,7 @@ test("已有固定信箱、状态异常与只读视图下正确显示状态并�
 	await waitConfirm('[data-courier-topics-confirm="on"]');
 	assert.match(
 		await b.evaluate(`document.querySelector('[data-courier-topics-confirm="on"]')?.innerText ?? ''`),
-		/停用|固定|单一|stop|replace/i,
+		/固定会话将失去权限|fixed session loses access/i,
 	);
 	await cancelConfirm('[data-courier-topics-confirm="on"]');
 
