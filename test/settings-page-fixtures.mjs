@@ -4,19 +4,19 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as ctx, LocaleChoice, until } from "@earendil-works/pi-roam/v1";
 import { OneThing } from "@earendil-works/pi-roam/v1/server";
-import { thingsStore } from "@earendil-works/pi-roam/v1/testing";
+import { targetPath, thingsStore } from "@earendil-works/pi-roam/v1/testing";
 import { Archive } from "../packages/chronicle/contract.ts";
 import { Inbox } from "../packages/courier/contract.ts";
 
 export const services = [
 	{ name: "chronicle", kind: Archive, folds: ["search", "sessions", "sync", "advanced"] },
-	{ name: "courier", kind: Inbox, folds: ["letters", "sync", "advanced"] },
+	{ name: "courier", kind: Inbox, folds: ["letters", "topics", "sync", "advanced"] },
 ];
 
-export const PRIVATE_CHRONICLE_HIT = "PRIVATE-CHRONICLE-HIT-991";
+export const PRIVATE_CHRONICLE_HIT = "PRIVATE-CHRONICLE-HIT-991-very-long-unbroken-token-0123456789abcdef0123456789abcdef";
 export const PRIVATE_CHRONICLE_AROUND = "PRIVATE-CHRONICLE-AROUND-992";
-export const PRIVATE_COURIER_TITLE = "保密发布检查-881";
-export const PRIVATE_COURIER_BODY = "PRIVATE-COURIER-BODY-882";
+export const PRIVATE_COURIER_TITLE = "保密发布检查-881-very-long-topic-title-0123456789abcdef0123456789";
+export const PRIVATE_COURIER_BODY = "PRIVATE-COURIER-BODY-882-very-long-unbroken-segment-0123456789abcdef0123456789";
 
 const TRACE_HELPER = `import { appendFileSync } from "node:fs";
 function record(file: string, method: string, args?: unknown) {
@@ -233,59 +233,78 @@ export default defineFacet((host) => {
 `;
 }
 
-export function mockFreshChronicleServer(traceFile) {
+export function mockFreshChronicleServer(traceFile, overrideFile) {
 	const trace = JSON.stringify(traceFile);
-	return `${TRACE_HELPER}import { defineFacet } from "@earendil-works/pi-roam/v1";
+	const override = JSON.stringify(overrideFile);
+	return `${TRACE_HELPER}import { existsSync, readFileSync } from "node:fs";
+import { defineFacet } from "@earendil-works/pi-roam/v1";
 import { thingServer } from "@earendil-works/pi-roam/v1/server";
 import { Archive, type Overview } from "./contract.ts";
 
 export default defineFacet((host) => {
 	const started = Date.now();
 	const trace = ${trace};
-	let state: Overview = {
+	const overrideFile = ${override};
+	let lastMarker = "";
+	const blank = (): Overview => ({
 		device: "fresh-main",
 		transport: "homes",
 		status: "ready",
 		pending: 0,
 		filtered: 0,
-		lastSync: started,
+		lastSync: Date.now(),
 		problem: "",
 		devices: [{ device: "fresh-main", online: true, lastSeen: started }],
 		grants: [],
 		defaults: { archive: false, read: false },
 		progress: { total: 0, done: 0, failed: 0, running: false },
+	});
+	let state: Overview = blank();
+	const syncOverride = () => {
+		const raw = existsSync(overrideFile) ? readFileSync(overrideFile, "utf8").trim() : "";
+		if (raw === lastMarker) return;
+		lastMarker = raw;
+		if (raw === "" || raw === "fresh") state = blank();
+		else state = { ...blank(), ...JSON.parse(raw) };
 	};
 	thingServer(host, Archive, {
 		implement: () => ({
 			status: async () => {
+				syncOverride();
 				record(trace, "status");
 				return structuredClone(state);
 			},
 			grant: async (args) => {
+				syncOverride();
 				record(trace, "grant", args);
 				state = { ...state, grants: [...state.grants.filter((g) => g.session !== args.session), args] };
 				return structuredClone(state);
 			},
 			defaults: async (args) => {
+				syncOverride();
 				record(trace, "defaults", args);
 				state = { ...state, defaults: args };
 				return structuredClone(state);
 			},
 			inherit: async ({ session }) => {
+				syncOverride();
 				record(trace, "inherit", { session });
 				state = { ...state, grants: state.grants.filter((g) => g.session !== session) };
 				return structuredClone(state);
 			},
 			rescan: async () => {
+				syncOverride();
 				record(trace, "rescan");
 				return structuredClone(state);
 			},
 			forget: async ({ session }) => {
+				syncOverride();
 				record(trace, "forget", { session });
 				state = { ...state, grants: state.grants.filter((g) => g.session !== session) };
 				return structuredClone(state);
 			},
 			sync: async () => {
+				syncOverride();
 				record(trace, "sync");
 				return structuredClone(state);
 			},
@@ -297,22 +316,26 @@ export default defineFacet((host) => {
 `;
 }
 
-export function mockFreshCourierServer(traceFile) {
+export function mockFreshCourierServer(traceFile, overrideFile) {
 	const trace = JSON.stringify(traceFile);
-	return `${TRACE_HELPER}import { defineFacet } from "@earendil-works/pi-roam/v1";
+	const override = JSON.stringify(overrideFile);
+	return `${TRACE_HELPER}import { existsSync, readFileSync } from "node:fs";
+import { defineFacet } from "@earendil-works/pi-roam/v1";
 import { thingServer } from "@earendil-works/pi-roam/v1/server";
 import { Inbox, type Overview } from "./contract.ts";
 
 export default defineFacet((host) => {
 	const started = Date.now();
 	const trace = ${trace};
-	let state: Overview = {
+	const overrideFile = ${override};
+	let lastMarker = "";
+	const blank = (): Overview => ({
 		device: "fresh-main",
 		transport: "homes",
 		peers: ["laptop-peer"],
 		status: "ready",
 		pending: 0,
-		lastSync: started,
+		lastSync: Date.now(),
 		problem: "",
 		devices: [
 			{ device: "fresh-main", online: true, lastSeen: started },
@@ -320,23 +343,35 @@ export default defineFacet((host) => {
 		],
 		route: { topics: false, session: "", notify: false },
 		topics: [],
+	});
+	let state: Overview = blank();
+	const syncOverride = () => {
+		const raw = existsSync(overrideFile) ? readFileSync(overrideFile, "utf8").trim() : "";
+		if (raw === lastMarker) return;
+		lastMarker = raw;
+		if (raw === "" || raw === "fresh") state = blank();
+		else state = { ...blank(), ...JSON.parse(raw) };
 	};
 	thingServer(host, Inbox, {
 		implement: () => ({
 			status: async () => {
+				syncOverride();
 				record(trace, "status");
 				return structuredClone(state);
 			},
 			sync: async () => {
+				syncOverride();
 				record(trace, "sync");
 				return structuredClone(state);
 			},
 			route: async (args) => {
+				syncOverride();
 				record(trace, "route", args);
 				state = { ...state, route: args };
 				return structuredClone(state);
 			},
 			link: async ({ topic, session }) => {
+				syncOverride();
 				record(trace, "link", { topic, session });
 				state = {
 					...state,
@@ -709,6 +744,16 @@ export async function settingsHelper(page) {
 		await page.open(`/w/${workspace}/settings`);
 		for (const { row } of entries) await b.wait(`document.querySelector('${row}')?.checkVisibility()`);
 	};
+	const openThing = async (entry, workspace = pi) => {
+		const path = workspace === pi ? [pi] : [pi, workspace];
+		await page.open(targetPath(path, { kind: "thing", workspace, thing: entry.thing }, { kind: "settings" }));
+	};
+	const settleVisible = async (selector) => {
+		const at = JSON.stringify(selector);
+		await b.wait(`document.querySelector(${at})?.checkVisibility()`);
+		await b.evaluate(`document.querySelector(${at})?.scrollIntoView({ block: 'center', inline: 'nearest' })`);
+		await b.settled(selector);
+	};
 	const fits = async () => assert.ok(await b.evaluate("document.documentElement.scrollWidth <= innerWidth"), "页面不应横向溢出");
 	const noModal = async () => {
 		const count = await b.evaluate(
@@ -758,7 +803,7 @@ export async function settingsHelper(page) {
 	const confirmSelector = (container) => (container ? `${container} [data-homes-confirm]` : "[data-homes-confirm]");
 	const waitConfirm = async (container = "") => {
 		const sel = confirmSelector(container);
-		await b.settled(sel);
+		await settleVisible(sel);
 		await noModal();
 		await fits();
 		return sel;
@@ -822,6 +867,8 @@ export async function settingsHelper(page) {
 		pi,
 		entries,
 		list,
+		openThing,
+		settleVisible,
 		fits,
 		noModal,
 		unchecked,
