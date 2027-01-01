@@ -541,6 +541,11 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 	}, [pollInterval, refresh]);
 
 	const enabled = overview !== undefined && overview.device !== "";
+	const live = overview !== undefined && failure === undefined && isLive(overview, now);
+	const syncSummary = ({ pending, devices = [] }: Overview) => {
+		if (pending > 0) return t("waiting", pending);
+		return live ? t("devicesSummary", devices.filter((item) => item.online).length, devices.length) : undefined;
+	};
 	const toggle = (id: keyof typeof open) => (next: boolean) => {
 		if (id === "sessions") setAddFocus(0);
 		setOpen((before) => ({ ...before, [id]: next }));
@@ -588,16 +593,8 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 						onChange={toggle("sessions")}
 						onForgot={() => setPurges((count) => count + 1)}
 					/>
-					<Fold
-						id="sync"
-						title={t("foldSync")}
-						summary={overview.pending > 0 ? t("waiting", overview.pending) : undefined}
-						open={open.sync === true}
-						onChange={toggle("sync")}
-					>
-						{open.sync ? (
-							<SyncDetails {...shared} live={failure === undefined && isLive(overview, now)} now={now} overview={overview} />
-						) : null}
+					<Fold id="sync" title={t("foldSync")} summary={syncSummary(overview)} open={open.sync === true} onChange={toggle("sync")}>
+						{open.sync ? <SyncDetails {...shared} live={live} now={now} overview={overview} /> : null}
 					</Fold>
 					<Fold
 						id="advanced"
