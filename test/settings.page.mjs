@@ -1,16 +1,22 @@
 // 在真实页面中检查编年史和信使共存时的全局设置界面。入口列表、只读继承和插件重载都依赖完整的 Pi Roam，因此使用整页测试。
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
-import { appendFile, cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { appendFile, cp, mkdir, mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import test, { after, before } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/pi-roam/v1";
+import { BACKGROUND_CONTEXT as ctx, PI_WORKSPACE, Workspace, withTicks } from "@earendil-works/pi-roam/v1";
 import { makeWorkspace, Things } from "@earendil-works/pi-roam/v1/server";
 import { SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
-import { DESKTOP, openPage, owner, PHONE } from "@earendil-works/pi-roam/v1/testing";
+import { DESKTOP, openPage, owner, PHONE, TEST_MODEL_PROVIDER } from "@earendil-works/pi-roam/v1/testing";
+import { Archive } from "../packages/chronicle/contract.ts";
+import { Browse } from "../packages/chronicle/page-kind.ts";
 import { directory, init } from "../packages/core/config.ts";
+import { readSnapshot } from "../services/homes/server.mjs";
+import { startSeededHomes, TITLE_SESSION_ID } from "./browse-page-fixtures.mjs";
+import { callThing, createRecentSession, enableHomesChronicle } from "./browse-page-harness.mjs";
+import { makeProject } from "./homes-roam.mjs";
 import {
 	clearTrace,
 	MOCK_LIVE_COURIER_SERVER,
@@ -36,12 +42,14 @@ let root;
 let traces;
 let modeFiles;
 let liveGateDir;
+let placeFile;
 
 before(async () => {
 	root = await mkdtemp(join(tmpdir(), "cove-settings-"));
 	await mkdir(join(root, "transfer"));
 	liveGateDir = join(root, "live-gate");
 	await mkdir(liveGateDir);
+	placeFile = join(root, "places.json");
 	traces = {
 		homesChronicle: join(root, "trace-homes-chronicle.jsonl"),
 		homesCourier: join(root, "trace-homes-courier.jsonl"),
@@ -62,7 +70,7 @@ before(async () => {
 		}
 		await shortenPoll(join(root, `homes-live-${name}`, "settings.tsx"));
 	}
-	await writeFile(join(root, "homes-chronicle", "server.ts"), mockHomesChronicleServer(traces.homesChronicle));
+	await writeFile(join(root, "homes-chronicle", "server.ts"), mockHomesChronicleServer(traces.homesChronicle, placeFile));
 	await writeFile(join(root, "homes-courier", "server.ts"), mockHomesCourierServer(traces.homesCourier));
 	await writeFile(
 		join(root, "homes-fresh-chronicle", "server.ts"),
@@ -232,7 +240,9 @@ test("手机与桌面设置页在 Homes 模式下折叠隐私内容、支持多�
 	t.after(() => page.close(ctx));
 	const { browser: b, server } = page;
 	const {
+		pi,
 		entries,
+		isDisabled,
 		list,
 		waitStatus,
 		clickRefresh,
@@ -368,10 +378,48 @@ test("手机与桌面设置页在 Homes 模式下折叠隐私内容、支持多�
 	await b.wait(`document.querySelector('[data-chronicle-archive="new"]')?.innerText?.includes('without session titles')`);
 	await setLocale("zh-Hans");
 	await b.wait(`document.querySelector('[data-chronicle-archive="new"]')?.innerText?.includes('不附带会话标题')`);
+	// 本机没有此会话时无法确认来源，不提供永久禁录，改为引导到来源设备的阅读页。
+	await b.wait(`document.querySelector('[data-chronicle-grant] [data-chronicle-located="missing"]')?.checkVisibility()`);
+	assert.equal(await b.evaluate("document.querySelectorAll('[data-chronicle-forget]').length"), 0);
+	await closeFold(`session-${newGrantSession}`);
+
+	// 永久禁录只用于在本机找到的会话，确认中写明本机来源。
+	const { workspace: localSession } = await server.host.root(
+		async (host) =>
+			makeWorkspace(
+				await host.get(Things, {}),
+				SessionWorkspace,
+				{ name: "本机待禁录会话", workspace: pi, input: {}, by: { kind: "person", person: page.as.person } },
+				host,
+			),
+		ctx,
+	);
+	await clearTrace(traces.homesChronicle);
+	await typeSession("[data-chronicle-session]", "77777777-7777-4777-8777-777777777777");
+	assert.equal(await isDisabled("[data-chronicle-add-forget]"), true, "本机找不到的会话不能直接按 ID 永久禁录");
+	await typeSession("[data-chronicle-session]", localSession);
+	await b.wait("!document.querySelector('[data-chronicle-add-forget]')?.matches(':disabled, [aria-disabled=\"true\"]')");
+	await b.click("[data-chronicle-add-forget]");
+	await assertConfirmOrder(b, await waitConfirm("[data-chronicle-forget-confirm]"), "cancel");
+	assert.match(
+		await b.evaluate("document.querySelector('[data-chronicle-forget-confirm]')?.innerText ?? ''"),
+		new RegExp(`来源：本机（desk-main） · 会话 ${localSession}[\\s\\S]*不删除 Pi 中的原会话`),
+	);
+	await cancelConfirm("[data-chronicle-forget-confirm]");
+	await b.click("[data-chronicle-add-save]");
+	await openFold(`session-${localSession}`);
 	await b.click("[data-chronicle-forget]");
 	await assertConfirmOrder(b, await waitConfirm("[data-chronicle-forget-confirm]"), "cancel");
 	await cancelConfirm("[data-chronicle-forget-confirm]");
-	await closeFold(`session-${newGrantSession}`);
+	assert.equal((await readTrace(traces.homesChronicle)).filter((e) => e.method === "forget").length, 0, "取消后不应禁录");
+	await b.click("[data-chronicle-forget]");
+	await waitConfirm("[data-chronicle-forget-confirm]");
+	await acceptConfirm("[data-chronicle-forget-confirm]");
+	await b.wait(`!document.querySelector('[data-chronicle-grant="${localSession}"]')`);
+	assert.deepEqual(
+		(await readTrace(traces.homesChronicle)).filter((e) => e.method === "forget"),
+		[{ method: "forget", args: { session: localSession } }],
+	);
 	await setLocale(null);
 
 	const excludedSession = "11111111-1111-4111-8111-111111111111";
@@ -569,6 +617,146 @@ test("手机与桌面设置页在 Homes 模式下折叠隐私内容、支持多�
 	await setLocale(null);
 	await b.size(PHONE);
 
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("编年史核实会话时只查询当前会话，失败、超时和迟到的结果不会开放永久禁录", async (t) => {
+	const page = await openPage(
+		{
+			plugins: services.map(({ name }) => join(root, `homes-${name}`)),
+			leaveOut: process.platform === "win32" ? ["ssh"] : [],
+			as: owner,
+			viewport: DESKTOP,
+			ownServer: "测试使用模拟 Homes 状态的服务端插件副本",
+		},
+		ctx,
+	);
+	t.after(() => page.close(ctx));
+	const { browser: b, server } = page;
+	const ui = await settingsHelper(page);
+	const { isDisabled, replaceInput, openFold, waitConfirm } = ui;
+	const trace = traces.homesChronicle;
+	const places = {};
+	const place = async (session, state) => {
+		places[session] = state;
+		// 先写入另一个文件再替换，避免模拟服务端读到不完整的内容。
+		await writeFile(`${placeFile}.new`, JSON.stringify(places));
+		await rename(`${placeFile}.new`, placeFile);
+	};
+	const calls = async (method) => (await readTrace(trace)).filter((each) => each.method === method).map(({ args }) => args);
+	const answered = (session) =>
+		waitUntil(async () => (await calls("located")).some((each) => each.session === session), "等待模拟服务端返回核实结果");
+	const addForget = "[data-chronicle-add-forget]";
+	const confirm = "[data-chronicle-forget-confirm]";
+	const located = (state, within = "") =>
+		b.wait(`document.querySelector('${within} [data-chronicle-located="${state}"]')?.checkVisibility()`);
+	const usable = (selector) =>
+		b.wait(
+			`(() => { const el = document.querySelector(${JSON.stringify(selector)}); return Boolean(el) && !el.matches(':disabled, [aria-disabled="true"]'); })()`,
+		);
+	const type = (value) => replaceInput("[data-chronicle-session]", value);
+	const pause = () => b.evaluate("new Promise((done) => setTimeout(done, 300))");
+	const id = (digit) => `${digit.repeat(8)}-${digit.repeat(4)}-4${digit.repeat(3)}-8${digit.repeat(3)}-${digit.repeat(12)}`;
+	const [slow, other, broken, stuck, unread] = ["a", "b", "c", "d", "e"].map(id);
+	t.after(() => rm(placeFile, { force: true }));
+
+	await clearTrace(trace);
+	await ui.openThing(ui.entries[0]);
+	await ui.waitStatus("chronicle", "ready");
+	await ui.setLocale("zh-Hans");
+	await openFold("sessions");
+	// 已列出的会话只在展开时核实，每次展开核实一次，刷新状态不重复查询。
+	const grants = ["22222222-2222-4222-8222-222222222222", unread];
+	await type(unread);
+	await located("missing");
+	await b.click("[data-chronicle-add-save]");
+	await b.wait(`document.querySelector('[data-chronicle-grant="${unread}"]')?.checkVisibility()`);
+	await pause();
+	await clearTrace(trace);
+	await ui.clickRefresh(trace);
+	await pause();
+	assert.deepEqual(await calls("locate"), [], "没有展开会话时不应核实");
+	const entry = `[data-chronicle-grant="${grants[0]}"]`;
+	await place(grants[0], "throw");
+	await openFold(`session-${grants[0]}`);
+	await located("unknown", entry);
+	await ui.clickRefresh(trace);
+	await pause();
+	assert.deepEqual(await calls("locate"), [{ session: grants[0] }]);
+	assert.equal(await b.evaluate("document.querySelectorAll('[data-chronicle-forget]').length"), 0, "核实失败时不应显示禁录");
+	await place(grants[0], "archived");
+	await b.click(`${entry} [data-chronicle-locate]`);
+	await usable("[data-chronicle-forget]");
+	// 收起后再展开须重新核实，不沿用之前的结果。
+	await b.click("[data-chronicle-forget]");
+	await waitConfirm(confirm);
+	await ui.closeFold(`session-${grants[0]}`);
+	await place(grants[0], "other");
+	await openFold(`session-${grants[0]}`);
+	await located("other", entry);
+	assert.equal(await b.evaluate(`document.querySelectorAll('[data-chronicle-forget], ${confirm}').length`), 0);
+	await ui.closeFold(`session-${grants[0]}`);
+
+	// 输入不完整时不查询。切换 ID 后，前一个会话迟到的结果不影响当前会话。
+	await clearTrace(trace);
+	await type(slow.slice(0, 20));
+	await pause();
+	assert.deepEqual(await calls("locate"), []);
+	await place(slow, "hold");
+	await type(slow);
+	await waitUntil(async () => (await calls("locate")).length === 1, "等待第一次核实发出");
+	assert.equal(await isDisabled(addForget), true, "核实完成前不能禁录");
+	await type(other);
+	await located("missing");
+	await place(slow, "archived");
+	await answered(slow);
+	await pause();
+	await located("missing");
+	assert.equal(await isDisabled(addForget), true);
+	// 换回原会话时重新核实；确认显示后再换 ID，原确认取消，换回后也不恢复。
+	await type(slow);
+	await usable(addForget);
+	assert.deepEqual(await calls("locate"), [{ session: slow }, { session: other }, { session: slow }]);
+	await b.click(addForget);
+	await waitConfirm(confirm);
+	await type(other);
+	await b.wait(`!document.querySelector('${confirm}')`);
+	await located("missing");
+	await type(slow);
+	await usable(addForget);
+	assert.equal(await b.evaluate(`document.querySelectorAll('${confirm}').length`), 0);
+
+	// 调用被拒绝时为无法核实，可以重新核对。
+	await place(broken, "throw");
+	await type(broken);
+	await located("unknown");
+	assert.equal(await isDisabled(addForget), true);
+	await ui.setLocale("en");
+	await b.wait(`document.querySelector('[data-chronicle-located]')?.innerText.startsWith("Can't verify")`);
+	assert.match(await b.evaluate("document.querySelector('[data-chronicle-locate]')?.innerText"), /Check again/);
+	assert.doesNotMatch(
+		await b.evaluate("document.querySelector('[data-chronicle-session]').labels[0].innerText"),
+		/[\u4e00-\u9fff]/,
+	);
+	await place(broken, "archived");
+	await b.click("[data-chronicle-locate]");
+	await usable(addForget);
+	await b.wait("document.querySelector('[data-chronicle-session]').labels[0].innerText.includes('is on this Pi and archived')");
+
+	// 一直没有回应时按超时处理，之后才返回的结果不再生效。
+	await place(stuck, "hold");
+	await type(stuck);
+	await located("unknown");
+	assert.equal((await calls("located")).filter((each) => each.session === stuck).length, 0);
+	await place(stuck, "archived");
+	await answered(stuck);
+	await pause();
+	await located("unknown");
+	assert.equal(await isDisabled(addForget), true);
+	assert.deepEqual(await calls("forget"), []);
+	await ui.setLocale(null);
+	await ui.fits();
 	assert.deepEqual(b.errors, []);
 	assert.deepEqual(server.errors, []);
 });
@@ -1263,6 +1451,185 @@ test("手机设置页在 Homes 就绪停留期间定期刷新状态，不误报�
 	await noModal();
 	await fits();
 
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("正式服务端：在 Pi 中归档的会话可从添加入口和已有条目永久禁录，恢复后不再收录，无法核实的 ID 不能禁录", async (t) => {
+	const own = "desk-alpha";
+	const homes = await startSeededHomes(join(root, "formal-homes"), "http://127.0.0.1:9", { retention: true });
+	t.after(() => homes.close());
+	const copies = services.map(({ name }) => join(root, `formal-${name}`));
+	for (const [i, { name }] of services.entries()) {
+		await cp(resolve(import.meta.dirname, "../dist", name), copies[i], { recursive: true });
+	}
+	const page = await openPage(
+		{
+			plugins: [...copies, TEST_MODEL_PROVIDER],
+			leaveOut: process.platform === "win32" ? ["ssh"] : [],
+			as: owner,
+			viewport: PHONE,
+			ownServer: "测试会接入独立的 Homes 服务并归档、删除会话",
+		},
+		ctx,
+	);
+	t.after(() => page.close(ctx));
+	const { browser: b, server } = page;
+	await enableHomesChronicle(server, copies[0], homes, own, homes.totalSessions);
+	const me = await owner(server, ctx);
+	const manage = (method, args = {}) => callThing(server, me, Archive, "manage", method, args);
+	const listed = async () => (await callThing(server, me, Browse, "view", "sessions", { device: own, limit: 50 })).sessions;
+	const client = await server.client(me, ctx);
+	t.after(() => client.close(ctx));
+	const move = (method, args) =>
+		client.root(async (host) => {
+			const held = await host.get(Workspace, { workspace: PI_WORKSPACE });
+			return withTicks(held, "move")[method](args, host);
+		}, ctx);
+	const archive = (workspace, archived) => move("archiveWorkspace", { workspace, archived });
+	const things = (run) => server.host.root(async (host) => run(await host.get(Things, {}), host), ctx);
+	const forgotten = () => readSnapshot(join(root, "formal-homes", "homes-server")).retention.forgotten.length;
+	const make = (name) => createRecentSession(server, { name, prompt: `${name}的提问`, reply: `${name}的回答` });
+
+	const added = await make("归档后按 ID 禁录");
+	const granted = await make("归档后从授权条目禁录");
+	const excluded = await make("归档后从排除条目禁录");
+	const vanished = await make("确认期间被删除");
+	const live = await make("确认期间被归档");
+	await manage("grant", { session: granted, archive: "all", read: false });
+	await manage("grant", { session: excluded, archive: "off", read: false });
+	await waitUntil(async () => (await listed()).some((row) => row.session === granted && row.count === 2), "等待已授权会话收录");
+	const project = await makeProject({ server }, "formal-project");
+	const shelved = await makeProject({ server }, "formal-shelved");
+	const removed = await make("已彻底删除");
+	await move("removeWorkspace", { workspace: removed });
+	for (const workspace of [added, granted, excluded, vanished, shelved]) await archive(workspace, true);
+
+	const ui = await settingsHelper(page);
+	const { openThing, waitStatus, openFold, closeFold, isDisabled, replaceInput, waitConfirm, acceptConfirm, cancelConfirm } = ui;
+	const [entry] = ui.entries;
+	const addForget = "[data-chronicle-add-forget]";
+	const confirm = "[data-chronicle-forget-confirm]";
+	const textOf = (selector) => b.evaluate(`document.querySelector(${JSON.stringify(selector)})?.innerText ?? ''`);
+	const gone = (selector) => b.wait(`!document.querySelector(${JSON.stringify(selector)})`);
+	const enabled = (selector) =>
+		b.wait(
+			`(() => { const el = document.querySelector(${JSON.stringify(selector)}); return Boolean(el) && !el.matches(':disabled, [aria-disabled="true"]'); })()`,
+		);
+	const located = (state) => b.wait(`document.querySelector('[data-chronicle-located="${state}"]')?.checkVisibility()`);
+	const type = (value) => replaceInput("[data-chronicle-session]", value);
+	await openThing(entry);
+	await waitStatus("chronicle", "ready");
+	await ui.setLocale("zh-Hans");
+	await openFold("sessions");
+
+	// 按 ID 添加：已归档的会话核实后可以直接禁录。
+	await type(added);
+	await enabled(addForget);
+	await b.wait("document.querySelector('[data-chronicle-session]')?.labels[0].innerText.includes('已在 Pi 中归档')");
+	await b.click(addForget);
+	await assertConfirmOrder(b, await waitConfirm(confirm), "cancel");
+	assert.match(await textOf(confirm), new RegExp(`来源：本机（${own}） · 会话 ${added}`));
+	await cancelConfirm(confirm);
+	assert.equal(forgotten(), 0, "取消后不应禁录");
+	await b.click(addForget);
+	await waitConfirm(confirm);
+	await acceptConfirm(confirm);
+	await waitUntil(() => forgotten() === 1, "等待第一个禁录标记");
+
+	// 已有授权和排除条目。
+	for (const [i, session] of [granted, excluded].entries()) {
+		await openFold(`session-${session}`);
+		await enabled("[data-chronicle-forget]");
+		await b.click("[data-chronicle-forget]");
+		await waitConfirm(confirm);
+		assert.match(await textOf(confirm), new RegExp(session));
+		await acceptConfirm(confirm);
+		await gone(`[data-chronicle-grant="${session}"]`);
+		await waitUntil(() => forgotten() === i + 2, "等待条目的禁录标记");
+	}
+
+	// 只在其他设备有档案、已彻底删除的会话，以及未归档和已归档的其他工作区都不能禁录。
+	for (const [session, state] of [
+		[TITLE_SESSION_ID, "missing"],
+		[removed, "missing"],
+		[project, "other"],
+		[shelved, "other"],
+	]) {
+		await type(session);
+		await located(state);
+		assert.equal(await isDisabled(addForget), true, state);
+	}
+
+	// 还原备份期间无法核实，结束后由用户重新核对。
+	const { restore } = await things((api, host) => api.beginRestore({ kind: "pi.backup.backup" }, host));
+	try {
+		await type(vanished);
+		await located("unknown");
+		assert.equal(await isDisabled(addForget), true);
+		await b.click("[data-chronicle-locate]");
+		await located("unknown");
+		assert.equal(await isDisabled(addForget), true);
+	} finally {
+		await things((api, host) => api.endRestore({ restore }, host));
+	}
+	await b.click("[data-chronicle-locate]");
+	await enabled(addForget);
+
+	// 核实后才开始还原：调用被宿主拒绝，不沿用之前的结果，原确认也取消。
+	await b.click(addForget);
+	await waitConfirm(confirm);
+	const again = await things((api, host) => api.beginRestore({ kind: "pi.backup.backup" }, host));
+	try {
+		await b.click(`${confirm} [data-homes-accept]`);
+		await located("unknown");
+		await gone(confirm);
+		assert.equal(await isDisabled(addForget), true);
+	} finally {
+		await things((api, host) => api.endRestore({ restore: again.restore }, host));
+	}
+	await b.click("[data-chronicle-locate]");
+	await enabled(addForget);
+	assert.equal(forgotten(), 3);
+
+	// 确认显示后原会话被彻底删除，服务端重新核实并拒绝。
+	await b.click(addForget);
+	await waitConfirm(confirm);
+	await move("removeWorkspace", { workspace: vanished });
+	await b.click(`${confirm} [data-homes-accept]`);
+	await b.wait(
+		"[...document.querySelectorAll('[data-error-line]')].some((el) => el.checkVisibility() && /未找到本机会话/.test(el.innerText))",
+	);
+	await located("missing");
+	await gone(confirm);
+	assert.equal(await isDisabled(addForget), true);
+	assert.equal(forgotten(), 3);
+
+	// 确认显示后会话被归档，原确认取消，重新核实后才能再次操作。
+	await type(live);
+	await enabled(addForget);
+	await b.click(addForget);
+	await waitConfirm(confirm);
+	await archive(live, true);
+	await gone(confirm);
+	await enabled(addForget);
+	assert.equal(await b.evaluate(`document.querySelectorAll('${confirm}').length`), 0, "核实后不应自动恢复确认");
+	await closeFold("sessions");
+	assert.equal(forgotten(), 3);
+
+	// 恢复会话并开启自动归档，已禁录的会话不再收录。对照会话用于确认扫描已经生效。
+	for (const session of [added, granted, excluded, live]) await archive(session, false);
+	await manage("defaults", { archive: true, read: false });
+	await manage("rescan");
+	await waitUntil(async () => {
+		const { progress } = await manage("status");
+		return !progress.running && (await listed()).some((row) => row.session === live && row.count === 2);
+	}, "等待对照会话补录");
+	const sessions = (await listed()).map((row) => row.session);
+	for (const session of [added, granted, excluded]) assert.ok(!sessions.includes(session), "已禁录的会话不应重新收录");
+	await openFold("sessions");
+	await type(added);
+	await enabled(addForget);
 	assert.deepEqual(b.errors, []);
 	assert.deepEqual(server.errors, []);
 });

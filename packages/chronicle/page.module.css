@@ -1,0 +1,196 @@
+/* 填满宿主给出的区域。标题和筛选固定在上方，只有内容滚动。 */
+.page {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-small);
+	min-block-size: 0;
+	min-inline-size: 0;
+}
+
+.filters,
+.head,
+.retention,
+.confirm,
+.failure,
+.column {
+	box-sizing: border-box;
+	inline-size: 100%;
+	max-inline-size: var(--semantic-dimension-size-max-width-content-medium);
+	margin-inline: auto;
+}
+
+.filters {
+	display: flex;
+	flex: none;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-small);
+}
+
+.failure {
+	display: flex;
+	flex: none;
+	align-items: center;
+	gap: var(--semantic-dimension-space-gap-small);
+}
+
+/* 内容变化时由页面保持阅读位置，关闭浏览器自带的锚定以免重复校正。 */
+.scroller {
+	flex: 1;
+	min-block-size: 0;
+	overflow: hidden auto;
+	overflow-anchor: none;
+}
+
+.scroller:focus-visible {
+	outline: var(--semantic-dimension-border-width-focus-halo) solid var(--semantic-color-focus-halo);
+	outline-offset: calc(-1 * var(--semantic-dimension-border-width-focus-halo));
+}
+
+/* 设备行和会话列表分属两个容器，宿主不会合并相邻的分隔线。 */
+.filters:has(ul) + .scroller {
+	margin-block-start: calc(-1 * var(--semantic-dimension-space-gap-small));
+}
+
+.filters:has(ul) + .scroller .column > ul {
+	border-block-start: 0;
+}
+
+.preview {
+	display: -webkit-box;
+	overflow: hidden;
+	overflow-wrap: anywhere;
+	-webkit-box-orient: vertical;
+	-webkit-line-clamp: 2;
+}
+
+.facts {
+	display: block;
+	overflow-wrap: anywhere;
+}
+
+.time {
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-secondary);
+	white-space: nowrap;
+}
+
+.edge {
+	display: flex;
+	justify-content: center;
+	padding-block: var(--semantic-dimension-space-padding-small);
+}
+
+.head {
+	display: flex;
+	flex: none;
+	align-items: center;
+	gap: var(--semantic-dimension-space-gap-small);
+}
+
+.names {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+	min-inline-size: 0;
+}
+
+.title,
+.source {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+
+.title {
+	margin: 0;
+}
+
+.source {
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-tertiary);
+}
+
+.jumps,
+.actions {
+	display: flex;
+	flex: none;
+}
+
+/* 窄屏放不下时操作换到下一行。 */
+.retention {
+	display: flex;
+	flex: none;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	gap: var(--semantic-dimension-space-gap-x-small) var(--semantic-dimension-space-gap-small);
+}
+
+.state {
+	min-inline-size: 0;
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-secondary);
+	overflow-wrap: anywhere;
+}
+
+/* 确认内容高于可用空间时自行滚动，保证按钮可以到达。 */
+.confirm {
+	flex: 0 1 auto;
+	min-block-size: 0;
+	overflow: hidden auto;
+}
+
+.line {
+	display: block;
+}
+
+.messages {
+	display: flex;
+	flex-direction: column;
+	gap: var(--semantic-dimension-space-gap-large);
+	padding-block: var(--semantic-dimension-space-padding-small);
+}
+
+.message {
+	display: flex;
+	flex-direction: column;
+	align-items: stretch;
+}
+
+.message[data-chronicle-message="user"] {
+	align-items: flex-end;
+}
+
+.info {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--semantic-dimension-space-gap-small);
+	padding-block-end: var(--semantic-dimension-space-gap-x-small);
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-tertiary);
+}
+
+.hit {
+	color: var(--semantic-color-text-link);
+	font-weight: var(--semantic-font-weight-ui-selected);
+}
+
+/* 气泡没有可执行的操作，按下时不移动。 */
+.bubble {
+	--semantic-dimension-travel-press: 0;
+}
+
+.text {
+	min-inline-size: 0;
+	font: var(--semantic-typography-ui-primary);
+	overflow-wrap: anywhere;
+	white-space: pre-wrap;
+	-webkit-user-select: text;
+	user-select: text;
+}
+
+.text [data-chronicle-mark] {
+	text-decoration: underline;
+	text-underline-offset: 0.2em;
+}

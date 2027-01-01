@@ -1,5 +1,19 @@
 import { createHash } from "node:crypto";
 import { archiveTime } from "../../packages/core/homes.ts";
+import {
+	anchorsOf,
+	checkRetention,
+	chronicleEntityHash,
+	compareText,
+	courierEntityHash,
+	historyHash,
+	SHORT_HEX,
+	sha256Hex,
+	taskEntityHash,
+	taskEventEntityHash,
+	topicEntityHash,
+	updateHash,
+} from "./backup-lineage.mjs";
 
 /** 本程序生成的备份文件统一在首行写入此标记，用于区分备份文件与仓库原有文件。 */
 export const MANAGED_MARKER = "<!-- pi-roam-homes-backup:v1 -->";
@@ -7,7 +21,6 @@ export const MANAGED_MARKER = "<!-- pi-roam-homes-backup:v1 -->";
 const STATE_PREFIX = "<!-- pi-roam-homes-state:";
 const META_PREFIX = "<!-- pi-roam-homes-meta:";
 const COMMENT_SUFFIX = " -->";
-const SHORT_HEX = /^[0-9a-f]{16}$/;
 const backupLineageByFiles = new WeakMap();
 
 const VALID_DEVICE = /^[a-z0-9][a-z0-9_-]{0,39}$/;
@@ -45,15 +58,34 @@ const CHECKLIST_FIELDS = [
 	["files", "所需文件"],
 ];
 
+const TASK_EVENT_LABELS = {
+	dispatch: "派发任务",
+	followup: "追问",
+	stop: "请求停止",
+	running: "开始执行",
+	result: "返回结果",
+	question: "请求确认",
+	failed: "执行失败",
+	stopped: "已停止",
+	refused: "已拒绝",
+};
+
+const TASK_STATUS_LABELS = {
+	dispatch: "已派发",
+	followup: "追问中",
+	stop: "已请求停止",
+	running: "执行中",
+	result: "已返回结果",
+	question: "待确认",
+	failed: "执行失败",
+	stopped: "已停止",
+	refused: "已拒绝",
+};
+
+const TASK_REPORT_KINDS = new Set(["running", "result", "question", "failed", "stopped", "refused"]);
+const TASK_TERMINAL_REPORTS = new Set(["result", "question", "failed", "stopped", "refused"]);
+
 const READONLY_NOTICE = "本备份仅保存可读原文用于查阅和人工还原，不作为可执行或可重放指令。所有日期与时间均为北京时间（UTC+8）。";
-
-function compareText(a, b) {
-	return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function sha256Hex(value) {
-	return createHash("sha256").update(value).digest("hex");
-}
 
 function hasSecretValue(text) {
 	for (const match of text.matchAll(ASSIGNMENT)) {
@@ -82,23 +114,7 @@ export function isManagedBackupFile(content) {
 	return content.startsWith(`${MANAGED_MARKER}\n`) || content.startsWith(`${MANAGED_MARKER}\r\n`);
 }
 
-function chronicleEntityHash(device, session) {
-	return sha256Hex(`chronicle\0${device}\0${session}`).slice(0, 16);
-}
-
-function topicEntityHash(topic) {
-	return sha256Hex(`topic\0${topic}`).slice(0, 16);
-}
-
-function courierEntityHash(id) {
-	return sha256Hex(`courier\0${id}`).slice(0, 16);
-}
-
-function updateHash(channel, id) {
-	return sha256Hex(`update\0${channel}\0${id}`).slice(0, 16);
-}
-
-function formatStateComment(state) {
+export function formatStateComment(state) {
 	return `${STATE_PREFIX}${JSON.stringify(state)}${COMMENT_SUFFIX}`;
 }
 
@@ -123,7 +139,7 @@ export function parseBackupState(content) {
 	if (!line.endsWith(COMMENT_SUFFIX)) return { kind: "invalid" };
 	try {
 		const raw = JSON.parse(line.slice(STATE_PREFIX.length, -COMMENT_SUFFIX.length));
-		if (!raw || typeof raw !== "object" || raw.v !== 1) return { kind: "invalid" };
+		if (!raw || typeof raw !== "object" || (raw.v !== 1 && raw.v !== 2)) return { kind: "invalid" };
 		if (!Number.isSafeInteger(raw.maxSeq) || raw.maxSeq < 0) return { kind: "invalid" };
 		if (typeof raw.content !== "string" || !SHORT_HEX.test(raw.content)) return { kind: "invalid" };
 		if (
@@ -147,9 +163,32 @@ export function parseBackupState(content) {
 			}
 			tip = { e: raw.tip.e, u: raw.tip.u };
 		}
+		let tasks;
+		if (raw.tasks !== undefined) {
+			if (raw.tasks !== true) return { kind: "invalid" };
+			tasks = true;
+		}
+		let cutover;
+		if (raw.v === 2) {
+			const { seq, freeze, id } = raw.cutover ?? {};
+			if (!Number.isSafeInteger(seq) || !Number.isSafeInteger(freeze) || typeof id !== "string" || !SHORT_HEX.test(id) || !tip) {
+				return { kind: "invalid" };
+			}
+			if (freeze < 0 || freeze >= seq || seq > raw.maxSeq) return { kind: "invalid" };
+			if (typeof raw.history !== "string" || !SHORT_HEX.test(raw.history)) return { kind: "invalid" };
+			cutover = { seq, freeze, id };
+		} else if (raw.cutover !== undefined) return { kind: "invalid" };
 		return {
 			kind: "valid",
-			state: { v: 1, maxSeq: raw.maxSeq, content: raw.content, anchors: [...raw.anchors], ...(tip ? { tip } : {}) },
+			state: {
+				v: raw.v,
+				maxSeq: raw.maxSeq,
+				content: raw.content,
+				anchors: [...raw.anchors],
+				...(tip ? { tip } : {}),
+				...(tasks ? { tasks: true } : {}),
+				...(cutover ? { cutover, history: raw.history } : {}),
+			},
 		};
 	} catch {
 		return { kind: "invalid" };
@@ -164,7 +203,11 @@ export function parseBackupMeta(content) {
 	try {
 		const raw = JSON.parse(line.slice(META_PREFIX.length, -COMMENT_SUFFIX.length));
 		if (!raw || typeof raw !== "object") return undefined;
-		if ((raw.kind === "session" || raw.kind === "topic") && typeof raw.entity === "string" && SHORT_HEX.test(raw.entity)) {
+		if (
+			(raw.kind === "session" || raw.kind === "topic" || raw.kind === "task") &&
+			typeof raw.entity === "string" &&
+			SHORT_HEX.test(raw.entity)
+		) {
 			return { kind: raw.kind, entity: raw.entity };
 		}
 		if (raw.kind === "inbox" || raw.kind === "index") {
@@ -186,6 +229,7 @@ export function getBackupLineage(files) {
 	const updateHashes = new Set(parsed.state.tip ? [parsed.state.tip.u] : []);
 	const activeSessionEntities = new Set();
 	const activeTopicEntities = new Set();
+	const activeTaskEntities = new Set();
 	for (const [filePath, content] of files.entries()) {
 		if (filePath === "README.md") continue;
 		const meta = parseBackupMeta(content);
@@ -195,6 +239,9 @@ export function getBackupLineage(files) {
 			entities.add(meta.entity);
 		} else if (meta.kind === "topic") {
 			activeTopicEntities.add(meta.entity);
+		} else if (meta.kind === "task") {
+			activeTaskEntities.add(meta.entity);
+			entities.add(meta.entity);
 		}
 	}
 	return {
@@ -204,6 +251,7 @@ export function getBackupLineage(files) {
 		activeSessionEntities,
 		forgottenEntities: new Set(),
 		activeTopicEntities,
+		activeTaskEntities,
 	};
 }
 
@@ -932,7 +980,315 @@ function renderLetterDayFile(entry, devices) {
 	return `${lines.join("\n").trimEnd()}\n`;
 }
 
-function renderDayIndex(day, sessions, letterEntries, devices, prevDay, nextDay) {
+function resolveTaskStatus(task) {
+	const { requestKind, running, outcomeKind } = task.round;
+	if (outcomeKind) {
+		return outcomeKind === "question" && task.stopSent ? "stopped" : outcomeKind;
+	}
+	if (task.stopSent) return "stop";
+	if (running) return "running";
+	return requestKind;
+}
+
+function collectTasks(updates, devices, usedPaths) {
+	const list = Array.isArray(updates) ? updates : [];
+	if (list.length === 0) return [];
+	const safeSeqOf = (seq) => (Number.isSafeInteger(seq) && seq >= 0 ? seq : 0);
+	// 任务事件按 seq 升序组织因果顺序，不依赖各设备本地时钟。
+	const ordered = list
+		.map((update, idx) => ({ update, idx }))
+		.sort((a, b) => safeSeqOf(a.update?.seq) - safeSeqOf(b.update?.seq) || a.idx - b.idx);
+
+	const seenIds = new Set();
+	const seenDeviceKeys = new Set();
+	const filteredTaskIds = new Set();
+	const filteredRequestIds = new Set();
+	const tasksById = new Map();
+
+	for (const { update } of ordered) {
+		if (!update || typeof update !== "object") continue;
+		const { id, key, device, seq, data } = update;
+		if (typeof id !== "string" || !id || typeof device !== "string" || !device || !data || typeof data !== "object") continue;
+		if (seenIds.has(id)) continue;
+		if (typeof key === "string" && key) {
+			const dk = `${device}\0${key}`;
+			if (seenDeviceKeys.has(dk)) continue;
+			seenDeviceKeys.add(dk);
+		}
+		seenIds.add(id);
+
+		// 策略事件仅用于根 README 历史连续性校验，不展示到可读备份。
+		if (data.kind === "policy") continue;
+		const stamped = safeTime(data.at);
+		if (!stamped || typeof data.to !== "string" || !data.to || data.to === device) continue;
+		const safeSeq = Number.isSafeInteger(seq) && seq >= 0 ? seq : 0;
+
+		if (data.kind === "dispatch") {
+			if (
+				typeof data.title !== "string" ||
+				data.title.includes("\0") ||
+				typeof data.text !== "string" ||
+				!data.text.trim() ||
+				data.text.includes("\0")
+			) {
+				continue;
+			}
+			if (sensitive(data.text)) {
+				filteredTaskIds.add(id);
+				continue;
+			}
+			const title = safeTitle(data.title, "未命名任务", 80);
+			const expires = safeTime(data.expires);
+			const task = {
+				id,
+				seq: safeSeq,
+				from: device,
+				to: data.to,
+				title,
+				dispatchDay: stamped.day,
+				dispatchTime: stamped.time,
+				dispatchFilePath: undefined,
+				round: { requestId: id, requestKind: "dispatch", running: false, outcomeKind: undefined },
+				validAnswerIds: new Set(),
+				stopped: false,
+				stopSent: false,
+				events: [
+					{
+						id,
+						seq: safeSeq,
+						kind: "dispatch",
+						from: device,
+						to: data.to,
+						at: data.at,
+						day: stamped.day,
+						time: stamped.time,
+						expires,
+						text: data.text,
+					},
+				],
+			};
+			tasksById.set(id, task);
+		} else if (data.kind === "followup") {
+			if (typeof data.task !== "string" || !data.task || typeof data.after !== "string" || !data.after) continue;
+			if (typeof data.text !== "string" || !data.text.trim() || data.text.includes("\0")) continue;
+			if (filteredTaskIds.has(data.task)) continue;
+			const task = tasksById.get(data.task);
+			if (!task || task.stopped || device !== task.from || data.to !== task.to) continue;
+			if (!task.validAnswerIds.has(data.after)) continue;
+			task.validAnswerIds.delete(data.after);
+			if (sensitive(data.text)) {
+				filteredRequestIds.add(id);
+				continue;
+			}
+			task.round = { requestId: id, requestKind: "followup", running: false, outcomeKind: undefined };
+			task.events.push({
+				id,
+				seq: safeSeq,
+				kind: "followup",
+				from: device,
+				to: data.to,
+				at: data.at,
+				day: stamped.day,
+				time: stamped.time,
+				after: data.after,
+				expires: safeTime(data.expires),
+				text: data.text,
+			});
+		} else if (data.kind === "stop") {
+			if (typeof data.task !== "string" || !data.task) continue;
+			if (filteredTaskIds.has(data.task)) continue;
+			const task = tasksById.get(data.task);
+			if (!task || task.stopSent || device !== task.from || data.to !== task.to) continue;
+			task.stopped = true;
+			task.stopSent = true;
+			task.events.push({
+				id,
+				seq: safeSeq,
+				kind: "stop",
+				from: device,
+				to: data.to,
+				at: data.at,
+				day: stamped.day,
+				time: stamped.time,
+				text: "",
+			});
+		} else if (TASK_REPORT_KINDS.has(data.kind)) {
+			if (typeof data.task !== "string" || !data.task || typeof data.request !== "string" || !data.request) continue;
+			if (typeof data.text !== "string" || data.text.includes("\0")) continue;
+			if (data.kind === "running" ? data.text !== "" : !data.text.trim()) continue;
+			if (filteredTaskIds.has(data.task) || filteredRequestIds.has(data.request)) continue;
+			const task = tasksById.get(data.task);
+			if (!task || device !== task.to || data.to !== task.from) continue;
+			if (data.request !== task.round.requestId || task.round.outcomeKind !== undefined) continue;
+			// 任务已请求停止后，仅允许收尾报告 stopped 或 refused，不再接收其他内容。
+			if (task.stopped && data.kind !== "stopped" && data.kind !== "refused") continue;
+			if (data.kind === "running") {
+				if (task.round.running) continue;
+				task.round.running = true;
+			} else if (TASK_TERMINAL_REPORTS.has(data.kind)) {
+				task.round.outcomeKind = data.kind;
+				if (data.kind === "result" || data.kind === "question") {
+					task.validAnswerIds.add(id);
+				} else {
+					task.stopped = true;
+				}
+			}
+			if (data.text && sensitive(data.text)) continue;
+			task.events.push({
+				id,
+				seq: safeSeq,
+				kind: data.kind,
+				from: device,
+				to: data.to,
+				at: data.at,
+				day: stamped.day,
+				time: stamped.time,
+				request: data.request,
+				text: data.text,
+			});
+		}
+	}
+
+	const taskDays = [];
+	const sortedTasks = [...tasksById.values()].sort((a, b) => compareText(a.id, b.id));
+
+	for (const task of sortedTasks) {
+		const byDay = new Map();
+		for (const ev of task.events) {
+			const arr = byDay.get(ev.day) ?? [];
+			arr.push(ev);
+			byDay.set(ev.day, arr);
+		}
+		const days = [...byDay.keys()].sort(compareText);
+		const titleSlug = sanitizePathSegment(task.title, "未命名任务", 32);
+		const shortHash = sha256Hex(`task\0${task.id}`);
+		const statusKind = resolveTaskStatus(task);
+		const statusLabel = TASK_STATUS_LABELS[statusKind] ?? statusKind;
+
+		const entries = days.map((day) => {
+			const events = byDay.get(day);
+			events.sort((a, b) => a.seq - b.seq || a.at - b.at || compareText(a.id, b.id));
+			const firstBySeq = events[0];
+			const hhmm = `${firstBySeq.time.slice(0, 2)}${firstBySeq.time.slice(3, 5)}`;
+			const filePath = allocateUniquePath(usedPaths, `${day}/letters`, `${hhmm}-task-${titleSlug}`, shortHash);
+			if (day === task.dispatchDay) task.dispatchFilePath = filePath;
+
+			const byClock = [...events].sort((a, b) => a.at - b.at || a.seq - b.seq);
+			return {
+				day,
+				taskId: task.id,
+				from: task.from,
+				to: task.to,
+				title: task.title,
+				statusLabel,
+				filePath,
+				firstAt: firstBySeq.at,
+				firstSeq: firstBySeq.seq,
+				firstTime: firstBySeq.time,
+				startTime: byClock[0].time,
+				endTime: byClock[byClock.length - 1].time,
+				dispatchDay: task.dispatchDay,
+				dispatchTime: task.dispatchTime,
+				dispatchFilePath: undefined,
+				events,
+				allEvents: task.events,
+				devices: new Set([devices.labelOf(task.from), devices.labelOf(task.to)].sort(compareText)),
+				prev: undefined,
+				next: undefined,
+				dayToFile: undefined,
+			};
+		});
+
+		const dayToFile = new Map(entries.map((entry) => [entry.day, entry.filePath]));
+		for (let i = 0; i < entries.length; i++) {
+			if (i > 0) entries[i].prev = { day: entries[i - 1].day, filePath: entries[i - 1].filePath };
+			if (i + 1 < entries.length) entries[i].next = { day: entries[i + 1].day, filePath: entries[i + 1].filePath };
+			entries[i].dayToFile = dayToFile;
+			entries[i].dispatchFilePath = task.dispatchFilePath;
+			taskDays.push(entries[i]);
+		}
+	}
+
+	return taskDays;
+}
+
+function renderTaskDayFile(entry, devices) {
+	const fromLabel = inlineCode(devices.labelOf(entry.from));
+	const toLabel = inlineCode(devices.labelOf(entry.to));
+	const lines = [
+		MANAGED_MARKER,
+		formatMetaComment({ kind: "task", entity: taskEntityHash(entry.taskId) }),
+		`# 跨设备任务：${escapeInlineMarkdown(entry.title)}`,
+		"",
+	];
+	const nav = [`[返回当日索引](${relativeLink(entry.filePath, `${entry.day}/README.md`)})`];
+	if (entry.prev) {
+		nav.push(`前一日：[${formatDayLabel(entry.prev.day)}](${relativeLink(entry.filePath, entry.prev.filePath)})`);
+	}
+	if (entry.next) {
+		nav.push(`后一日：[${formatDayLabel(entry.next.day)}](${relativeLink(entry.filePath, entry.next.filePath)})`);
+	}
+	lines.push(nav.join(" · "), "");
+	lines.push(`> ${READONLY_NOTICE}`, "");
+	lines.push(`- **日期**：${formatDayLabel(entry.day)}`);
+	lines.push(`- **时段**：${formatSpan(entry.startTime, entry.endTime)}`);
+	lines.push(`- **方向**：${fromLabel} → ${toLabel}`);
+	lines.push(`- **任务标识**：${inlineCode(safeIdentifier(entry.taskId, "task"))}`);
+	lines.push(`- **任务状态**：${entry.statusLabel}`);
+	if (entry.day !== entry.dispatchDay) {
+		const link = entry.dispatchFilePath
+			? `[${formatDayLabel(entry.dispatchDay)} ${entry.dispatchTime}](${relativeLink(entry.filePath, entry.dispatchFilePath)})`
+			: `${formatDayLabel(entry.dispatchDay)} ${entry.dispatchTime}`;
+		lines.push(`- **任务派发**：${link}`);
+	}
+	lines.push(`- **当日记录数**：${entry.events.length}`);
+	lines.push("");
+
+	for (const ev of entry.events) {
+		const evFrom = inlineCode(devices.labelOf(ev.from));
+		const evTo = inlineCode(devices.labelOf(ev.to));
+		const kindLabel = TASK_EVENT_LABELS[ev.kind] ?? ev.kind;
+		lines.push(`## ${ev.time} · ${evFrom} → ${evTo} · ${kindLabel}`, "");
+		lines.push(`- **事件编号**：${inlineCode(safeIdentifier(ev.id, "event"))}`);
+		if (ev.expires) {
+			lines.push(`- **有效期至**：${formatDayLabel(ev.expires.day)} ${ev.expires.time}`);
+		}
+		if (ev.after) {
+			lines.push(`- **承接回复**：${inlineCode(safeIdentifier(ev.after, "ref"))}`);
+		}
+		if (ev.request) {
+			lines.push(`- **对应请求**：${inlineCode(safeIdentifier(ev.request, "req"))}`);
+		}
+		lines.push("");
+		if (ev.text.trim()) {
+			lines.push(renderCodeBlock(ev.text), "");
+		}
+	}
+
+	if (entry.day === entry.dispatchDay) {
+		const otherDays = [...new Set(entry.allEvents.filter((ev) => ev.day !== entry.day).map((ev) => ev.day))].sort(compareText);
+		if (otherDays.length > 0) {
+			lines.push("## 跨日进展", "");
+			for (const targetDay of otherDays) {
+				const targetFile = entry.dayToFile.get(targetDay);
+				const actions = entry.allEvents
+					.filter((ev) => ev.day === targetDay)
+					.map((ev) => `${ev.time} ${TASK_EVENT_LABELS[ev.kind] ?? ev.kind}`)
+					.join("、");
+				if (targetFile) {
+					lines.push(`- [${formatDayLabel(targetDay)}](${relativeLink(entry.filePath, targetFile)})：${actions}`);
+				} else {
+					lines.push(`- ${formatDayLabel(targetDay)}：${actions}`);
+				}
+			}
+			lines.push("");
+		}
+	}
+
+	return `${lines.join("\n").trimEnd()}\n`;
+}
+
+function renderDayIndex(day, sessions, letterEntries, taskEntries, devices, prevDay, nextDay) {
 	const filePath = `${day}/README.md`;
 	const [year, month] = day.split("/");
 	const lines = [MANAGED_MARKER, formatMetaComment({ kind: "index" }), `# ${formatDayLabel(day)} 备份索引`, ""];
@@ -964,7 +1320,7 @@ function renderDayIndex(day, sessions, letterEntries, devices, prevDay, nextDay)
 	}
 
 	lines.push("## 当日通信", "");
-	if (letterEntries.length === 0) {
+	if (letterEntries.length === 0 && taskEntries.length === 0) {
 		lines.push("当日无通信记录。", "");
 	} else {
 		lines.push("| 时间 | 方向 | 类型 / 进展 | 任务 / 信箱 |");
@@ -995,6 +1351,20 @@ function renderDayIndex(day, sessions, letterEntries, devices, prevDay, nextDay)
 					targetLink,
 				});
 			}
+		}
+		for (const taskEntry of taskEntries) {
+			const targetLink = `[${escapeInlineMarkdown(taskEntry.title)}](${relativeLink(filePath, taskEntry.filePath)})`;
+			const labels = taskEntry.events.map((ev) => TASK_EVENT_LABELS[ev.kind] ?? ev.kind);
+			const summary =
+				labels.length <= 6 ? labels.join(" → ") : `${labels[0]} → … → ${labels[labels.length - 1]}（共 ${labels.length} 步）`;
+			rows.push({
+				at: taskEntry.firstAt,
+				seq: taskEntry.firstSeq,
+				time: taskEntry.firstTime.slice(0, 5),
+				direction: `${inlineCode(devices.labelOf(taskEntry.from), { inTable: true })} → ${inlineCode(devices.labelOf(taskEntry.to), { inTable: true })}`,
+				detail: `跨设备任务（${summary}）`,
+				targetLink,
+			});
 		}
 		rows.sort((a, b) => a.at - b.at || a.seq - b.seq || compareText(a.targetLink, b.targetLink));
 		for (const row of rows) {
@@ -1113,25 +1483,34 @@ function analyzeSnapshotLineage(snapshot) {
 		events.push({ seq, channel: "courier", id: update.id, entity, uHash });
 	}
 
+	let hasTasks = false;
+	const tasks = Array.isArray(snapshot.tasks) ? snapshot.tasks : [];
+	for (const update of tasks) {
+		if (!update || typeof update !== "object") continue;
+		recordSeq(update.seq);
+		const seq = Number.isSafeInteger(update.seq) && update.seq >= 0 ? update.seq : 0;
+		const data = update.data;
+		if (
+			typeof update.id !== "string" ||
+			!update.id ||
+			typeof update.device !== "string" ||
+			!update.device ||
+			!data ||
+			typeof data !== "object"
+		) {
+			continue;
+		}
+		hasTasks = true;
+		const entity = taskEventEntityHash(data.kind, update.id, data.task);
+		const uHash = updateHash("tasks", update.id);
+		entities.add(entity);
+		updateHashes.add(uHash);
+		events.push({ seq, channel: "tasks", id: update.id, entity, uHash });
+	}
+
 	events.sort((a, b) => a.seq - b.seq || compareText(a.channel, b.channel) || compareText(a.id, b.id));
 
-	// 取最早与最晚各最多 4 个实体哈希作为不透明锚点：既锚定库起点，也锚定远端前沿以识别回滚分叉。
-	const entityStats = new Map();
-	for (const ev of events) {
-		const stat = entityStats.get(ev.entity);
-		if (!stat) entityStats.set(ev.entity, { entity: ev.entity, firstSeq: ev.seq, lastSeq: ev.seq });
-		else if (ev.seq > stat.lastSeq) stat.lastSeq = ev.seq;
-	}
-	const statsList = [...entityStats.values()];
-	const earliest = [...statsList]
-		.sort((a, b) => a.firstSeq - b.firstSeq || compareText(a.entity, b.entity))
-		.slice(0, 4)
-		.map((s) => s.entity);
-	const latest = [...statsList]
-		.sort((a, b) => b.lastSeq - a.lastSeq || compareText(b.entity, a.entity))
-		.slice(0, 4)
-		.map((s) => s.entity);
-	const anchors = [...new Set([...earliest, ...latest])].sort(compareText);
+	const anchors = anchorsOf(events);
 
 	let tip;
 	const lastEvent = events.at(-1);
@@ -1139,7 +1518,26 @@ function analyzeSnapshotLineage(snapshot) {
 		tip = { e: lastEvent.entity, u: lastEvent.uHash };
 	}
 
-	return { maxSeq, anchors, tip, entities, forgottenEntities, updateHashes };
+	return { maxSeq, anchors, tip, entities, forgottenEntities, updateHashes, hasTasks };
+}
+
+/** 切换后的谱系取自数据库的全部事件，不受哪些对话已导出影响。 */
+function retentionLineage({ cutover, forgotten, events }, hasTasks) {
+	const last = events.at(-1);
+	const { id, seq, freeze } = cutover;
+	return {
+		maxSeq: last.seq,
+		anchors: anchorsOf(events.map(({ e, seq }) => ({ entity: e, seq }))),
+		tip: { e: last.e, u: last.u },
+		entities: new Set(events.map(({ e }) => e)),
+		forgottenEntities: new Set(forgotten),
+		updateHashes: new Set(events.map(({ u }) => u)),
+		hasTasks,
+		events,
+		cutover: { seq, freeze, id },
+		history: historyHash(events),
+		cutoverTip: cutover.tip,
+	};
 }
 
 function computeContentDigest(rawFiles, rootBody) {
@@ -1157,9 +1555,11 @@ function computeContentDigest(rawFiles, rootBody) {
  */
 export function renderBackup(snapshot) {
 	const safeSnapshot = snapshot && typeof snapshot === "object" ? snapshot : { chronicle: [], courier: [] };
+	const retention = checkRetention(safeSnapshot);
 	const devices = new DeviceDirectoryAllocator();
 	const { sessionDays, usedPaths } = collectChronicle(safeSnapshot.chronicle, devices);
 	const letterDays = collectCourier(safeSnapshot.courier, devices, usedPaths);
+	const taskDays = collectTasks(safeSnapshot.tasks, devices, usedPaths);
 
 	const rawFiles = new Map();
 	const put = (filePath, content) => {
@@ -1184,24 +1584,36 @@ export function renderBackup(snapshot) {
 		lettersByDay.set(entry.day, arr);
 	}
 
-	const allDaysAsc = [...new Set([...sessionsByDay.keys(), ...lettersByDay.keys()])].sort(compareText);
+	const tasksByDay = new Map();
+	for (const entry of taskDays) {
+		put(entry.filePath, renderTaskDayFile(entry, devices));
+		const arr = tasksByDay.get(entry.day) ?? [];
+		arr.push(entry);
+		tasksByDay.set(entry.day, arr);
+	}
+
+	const allDaysAsc = [...new Set([...sessionsByDay.keys(), ...lettersByDay.keys(), ...tasksByDay.keys()])].sort(compareText);
 	const dayStatsMap = new Map();
 
 	for (let i = 0; i < allDaysAsc.length; i++) {
 		const day = allDaysAsc[i];
 		const daySessions = sessionsByDay.get(day) ?? [];
 		const dayLetters = lettersByDay.get(day) ?? [];
+		const dayTasks = tasksByDay.get(day) ?? [];
 		const prevDay = i > 0 ? allDaysAsc[i - 1] : undefined;
 		const nextDay = i + 1 < allDaysAsc.length ? allDaysAsc[i + 1] : undefined;
-		put(`${day}/README.md`, renderDayIndex(day, daySessions, dayLetters, devices, prevDay, nextDay));
+		put(`${day}/README.md`, renderDayIndex(day, daySessions, dayLetters, dayTasks, devices, prevDay, nextDay));
 
 		const activeDevices = new Set();
 		for (const item of daySessions) activeDevices.add(item.deviceLabel);
 		for (const item of dayLetters) {
 			for (const dev of item.devices) activeDevices.add(dev);
 		}
+		for (const item of dayTasks) {
+			for (const dev of item.devices) activeDevices.add(dev);
+		}
 		const messageCount = daySessions.reduce((sum, item) => sum + item.messageCount, 0);
-		const commCount = dayLetters.reduce((sum, item) => sum + item.letters.length + item.crossDaySteps.length, 0);
+		const commCount = dayLetters.reduce((sum, item) => sum + item.letters.length + item.crossDaySteps.length, 0) + dayTasks.length;
 		dayStatsMap.set(day, {
 			day,
 			devices: [...activeDevices].sort(compareText),
@@ -1247,14 +1659,19 @@ export function renderBackup(snapshot) {
 		});
 	}
 
-	const lineage = analyzeSnapshotLineage(safeSnapshot);
+	const lineage = retention
+		? retentionLineage(retention, Boolean(safeSnapshot.tasks?.length))
+		: analyzeSnapshotLineage(safeSnapshot);
 	const rootBody = renderRootBody(yearStats);
+	// 旧版备份程序只认 v: 1，遇到 2 会中止，不会用未过滤的内容覆盖仓库。
 	const state = {
-		v: 1,
+		v: retention ? 2 : 1,
 		maxSeq: lineage.maxSeq,
 		content: computeContentDigest(rawFiles, rootBody),
 		anchors: lineage.anchors,
 		...(lineage.tip ? { tip: lineage.tip } : {}),
+		...(lineage.hasTasks ? { tasks: true } : {}),
+		...(lineage.cutover ? { cutover: lineage.cutover, history: lineage.history } : {}),
 	};
 	put("README.md", renderRootIndex(yearStats, state));
 
@@ -1266,6 +1683,7 @@ export function renderBackup(snapshot) {
 
 	const activeSessionEntities = new Set(sessionDays.map((entry) => chronicleEntityHash(entry.device, entry.session)));
 	const activeTopicEntities = new Set(letterDays.filter((entry) => entry.topic).map((entry) => topicEntityHash(entry.topic)));
+	const activeTaskEntities = new Set(taskDays.map((entry) => taskEntityHash(entry.taskId)));
 	backupLineageByFiles.set(sorted, {
 		state,
 		entities: lineage.entities,
@@ -1273,6 +1691,15 @@ export function renderBackup(snapshot) {
 		activeSessionEntities,
 		forgottenEntities: lineage.forgottenEntities,
 		activeTopicEntities,
+		activeTaskEntities,
+		...(retention ? { events: lineage.events, cutoverTip: lineage.cutoverTip } : {}),
+		getLegacyLineage:
+			lineage.hasTasks && !retention
+				? () => {
+						const legacyFiles = renderBackup({ chronicle: safeSnapshot.chronicle, courier: safeSnapshot.courier });
+						return backupLineageByFiles.get(legacyFiles);
+					}
+				: undefined,
 	});
 	return sorted;
 }

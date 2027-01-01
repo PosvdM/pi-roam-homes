@@ -19,7 +19,8 @@ export class Mailbox {
 	constructor(source: Setup | Hub<"courier">, peers: string[] = []) {
 		this.journal = "channel" in source ? new HomesPost(source) : new SignedPost(source, peers);
 		this.journal.db.exec(`CREATE TABLE IF NOT EXISTS delivery (slot INTEGER PRIMARY KEY CHECK(slot=1),session TEXT NOT NULL,notify INTEGER NOT NULL) STRICT;
-   CREATE TABLE IF NOT EXISTS noticed (session TEXT,change TEXT,PRIMARY KEY(session,change)) STRICT;`);
+   CREATE TABLE IF NOT EXISTS noticed (session TEXT,change TEXT,PRIMARY KEY(session,change)) STRICT;
+   CREATE TABLE IF NOT EXISTS card_baseline (slot INTEGER PRIMARY KEY CHECK(slot=1)) STRICT;`);
 		this.#topics = new Topics(this.journal.db);
 		this.journal.afterPull = () => this.#receive();
 	}
@@ -52,7 +53,7 @@ export class Mailbox {
 				.prepare("INSERT OR REPLACE INTO delivery VALUES (1,?,?)")
 				.run(session, Number((topics || !!session) && notify));
 			this.#topics.enabled = topics;
-			// 切换模式、开启提醒或更换会话时，把本机已有的进展记为基线，避免旧信唤醒模型。
+			// 切换模式、开启提醒或更换会话时，把本机已有的进展记为基线，旧信不唤醒模型，也不补发卡片。
 			const incoming = this.#incoming();
 			if (topics) {
 				for (const [topic, changes] of incoming) {
@@ -60,9 +61,20 @@ export class Mailbox {
 					if (!old.topics) this.#mark(dormant, changes);
 					if (!old.topics || (notify && !old.notify)) this.#mark(topic, changes);
 				}
-			} else if (session && notify && (!old.notify || old.session !== session)) this.#mark(session, incoming.get("") ?? []);
+			} else if (session && ((notify && !old.notify) || old.session !== session)) this.#mark(session, incoming.get("") ?? []);
 		});
 		return this.status();
+	}
+	/**
+	 * 首次使用会话卡片时，把关闭提醒期间积累的信件记为基线，不补发旧信的卡片。须在回放本地数据后调用一次。
+	 * 已开启提醒时不做标记，尚未提醒的信照常提醒。
+	 */
+	baseline() {
+		if (this.journal.db.prepare("SELECT 1 FROM card_baseline").get()) return;
+		this.journal.atomic(() => {
+			if (!this.route.notify) for (const { scope, changes } of this.#targets()) this.#mark(scope, changes);
+			this.journal.db.exec("INSERT INTO card_baseline VALUES (1)");
+		});
 	}
 	status(): Overview {
 		return { ...this.journal.status(), peers: this.journal.peers, route: this.route, topics: this.topics() };
@@ -133,6 +145,12 @@ export class Mailbox {
 		// 单封信始终完整。过长的历史分多次查询。
 		while (letters.length > 1 && Buffer.byteLength(JSON.stringify(letters)) > 256 * 1024) letters.pop();
 		return { letters };
+	}
+	/** 会话当前可以查看的一封信，供卡片显示。 */
+	card(id: string, session: string): Letter | undefined {
+		const { topics, session: only } = this.route;
+		if (!sessionPattern.test(session) || (!topics && session !== only)) return;
+		return this.list({ id }, session).letters[0];
 	}
 	send(args: Send, session?: string) {
 		if (session !== undefined) this.authorize(session);
@@ -205,25 +223,35 @@ export class Mailbox {
 		const insert = this.journal.db.prepare("INSERT OR IGNORE INTO noticed VALUES (?,?)");
 		for (const change of changes) insert.run(scope, change);
 	}
-	/** 只发送提醒，不把正文、设备名或其他不受信数据拼进模型提示。 */
-	notices(): Notice[] {
-		const { session, notify, topics } = this.route;
-		if (!notify) return [];
+	/** 已绑定会话的收信范围，以及各自的全部进展。 */
+	#targets() {
+		const { session, topics } = this.route;
 		const incoming = this.#incoming();
-		const targets = topics ? this.topics().map((t) => ({ session: t.session, topic: t.id })) : [{ session, topic: "" }];
-		return targets.flatMap(({ session, topic }) => {
-			const scope = topic || session;
-			const changes = session ? this.#unseen(scope, incoming.get(topic)) : [];
+		const bound = topics ? this.topics().map((t) => ({ session: t.session, topic: t.id })) : [{ session, topic: "" }];
+		return bound
+			.filter(({ session }) => session)
+			.map(({ session, topic }) => ({ session, scope: topic || session, changes: incoming.get(topic) ?? [] }));
+	}
+	/** 各会话尚未显示的进展，不论是否开启提醒。不含正文、设备名或其他不受信数据，调用方不能把它们拼进模型提示。 */
+	arrivals(): Notice[] {
+		return this.#targets().flatMap(({ session, scope, changes: all }) => {
+			const changes = this.#unseen(scope, all);
 			if (!changes.length) return [];
-			return [{ session, changes, done: () => this.journal.atomic(() => this.#mark(scope, changes)) }];
+			// 信件按收到的顺序排列。幂等键和设备名都不含冒号。
+			const letters = [...new Set(all.filter((c) => changes.includes(c)).map((c) => c.slice(0, c.lastIndexOf(":"))))];
+			return [{ session, changes, letters, done: () => this.journal.atomic(() => this.#mark(scope, changes)) }];
 		});
+	}
+	/** 需要提醒模型的进展。关闭提醒时为空。 */
+	notices(): Notice[] {
+		return this.route.notify ? this.arrivals() : [];
 	}
 	/** 单一信箱的提醒。 */
 	notice(): Notice | undefined {
 		return this.#topics.enabled ? undefined : this.notices()[0];
 	}
 }
-type Notice = { session: string; changes: string[]; done: () => void };
+export type Notice = { session: string; changes: string[]; letters: string[]; done: () => void };
 function same(first: Letter["checklist"], second: Letter["checklist"]) {
 	if (!first || !second) return first === second;
 	return (Object.keys(first) as Array<keyof typeof first>).every((key) => first[key] === second[key]);

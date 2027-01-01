@@ -1,4 +1,6 @@
+import { Buffer } from "node:buffer";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import type { MessageCursor, PageMessage, SessionCursor, SessionSummary } from "./page-kind.ts";
 
 export type Row = {
 	device: string;
@@ -10,8 +12,28 @@ export type Row = {
 	text: string;
 };
 
+/** 写入索引时的消息，可附带已过滤的会话标题。 */
+export type IndexedRow = Row & { title?: string };
+
+export type SessionsResult = {
+	devices: string[];
+	sessions: SessionSummary[];
+	more: boolean;
+};
+
+export type MessagesResult = {
+	title?: string;
+	messages: PageMessage[];
+	hasBefore: boolean;
+	hasAfter: boolean;
+};
+
 const defaultLimit = 10;
 const maxLimit = 30;
+const defaultSessionsLimit = 30;
+const defaultMessagesLimit = 50;
+const maxBrowseLimit = 50;
+const maxMessagesBytes = 320 * 1024;
 const defaultRadius = 2;
 const maxRadius = 6;
 /** 片段长度上限，按 UTF-16 码元计，包含两端的省略号。 */
@@ -20,10 +42,13 @@ const maxSnippet = 480;
 const trigram = 3;
 
 const columns = "device, session, conversation, entry, at, role, text";
+const messageColumns = "conversation, entry, at, role, text";
 const sameConversation = "device = :device AND session = :session AND conversation = :conversation";
+const sameSession = "device = :device AND session = :session";
 
 // rows.folded 供短词逐行匹配。grams 只存 trigram 索引，rowid 与 rows.id 对应。
 // 大小写由 fold 统一处理，因此分词器区分大小写，两条匹配路径的规则保持一致。
+// sessions 维护每个 (device, session) 的增量摘要，避免浏览会话列表时全表扫描。
 const schema = `
 PRAGMA temp_store = MEMORY;
 CREATE TABLE rows (
@@ -36,11 +61,44 @@ CREATE TABLE rows (
 	role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
 	text TEXT NOT NULL,
 	folded TEXT NOT NULL,
+	title TEXT,
 	UNIQUE (device, session, conversation, entry)
 ) STRICT;
 CREATE INDEX rows_at ON rows (at DESC);
+CREATE INDEX rows_session_order ON rows (device, session, entry, conversation);
+CREATE INDEX rows_session_at ON rows (device, session, at DESC, entry DESC, conversation DESC);
+CREATE TABLE sessions (
+	id INTEGER PRIMARY KEY,
+	device TEXT NOT NULL,
+	session TEXT NOT NULL,
+	title TEXT,
+	folded_title TEXT NOT NULL,
+	preview TEXT NOT NULL,
+	at INTEGER NOT NULL,
+	count INTEGER NOT NULL,
+	revision INTEGER NOT NULL,
+	UNIQUE (device, session)
+) STRICT;
+CREATE INDEX sessions_order ON sessions (at DESC, device ASC, session ASC);
+CREATE INDEX sessions_device_order ON sessions (device, at DESC, session ASC);
 CREATE VIRTUAL TABLE grams USING fts5(folded, content = '', contentless_delete = 1, tokenize = 'trigram case_sensitive 1');
 `;
+
+type SessionRow = {
+	device: string;
+	session: string;
+	title: string | null;
+	folded_title: string;
+	preview: string;
+	at: number;
+	count: number;
+};
+
+type BodyHitRow = Omit<SessionRow, "folded_title"> & {
+	match_conversation: string;
+	match_entry: number;
+	match_text: string;
+};
 
 /** 主对话消息的检索索引。明文只存在于内存数据库，关闭后即丢弃。 */
 export class SearchIndex {
@@ -51,17 +109,38 @@ export class SearchIndex {
 	readonly #dropGrams: StatementSync;
 	readonly #dropRow: StatementSync;
 	readonly #dropSession: StatementSync;
+	readonly #dropSessionRows: StatementSync;
+	readonly #sessionCount: StatementSync;
+	readonly #sessionLatest: StatementSync;
+	readonly #sessionTitle: StatementSync;
+	readonly #upsertSession: StatementSync;
+	readonly #revisionOf: StatementSync;
+	#revision = 0;
+	readonly #dropSessionSummary: StatementSync;
+	readonly #devices: StatementSync;
+	readonly #getSessionTitle: StatementSync;
+	readonly #hasBefore: StatementSync;
+	readonly #hasAfter: StatementSync;
+	readonly #hasAtOrBefore: StatementSync;
+	readonly #hasAtOrAfter: StatementSync;
 
 	constructor() {
 		this.#db = new DatabaseSync(":memory:");
 		this.#db.exec(schema);
-		// 内容未变时不返回 id，重复导入可以跳过索引更新。
+		// 内容和标题都未变时不返回 id，重复导入可以跳过索引和摘要更新。
 		this.#upsert = this.#db.prepare(`
-			INSERT INTO rows (${columns}, folded)
-			VALUES (:device, :session, :conversation, :entry, :at, :role, :text, :folded)
+			INSERT INTO rows (${columns}, folded, title)
+			VALUES (:device, :session, :conversation, :entry, :at, :role, :text, :folded, :title)
 			ON CONFLICT (device, session, conversation, entry) DO UPDATE
-			SET at = excluded.at, role = excluded.role, text = excluded.text, folded = excluded.folded
-			WHERE at <> excluded.at OR role <> excluded.role OR text <> excluded.text
+			SET at = excluded.at,
+				role = excluded.role,
+				text = excluded.text,
+				folded = excluded.folded,
+				title = COALESCE(excluded.title, title)
+			WHERE at <> excluded.at
+				OR role <> excluded.role
+				OR text <> excluded.text
+				OR (excluded.title IS NOT NULL AND title IS NOT excluded.title)
 			RETURNING id`);
 		this.#same = this.#db.prepare(
 			`SELECT id FROM rows WHERE ${sameConversation} AND entry = :entry AND at = :at AND role = :role AND text = :text`,
@@ -70,21 +149,77 @@ export class SearchIndex {
 		this.#dropGrams = this.#db.prepare("DELETE FROM grams WHERE rowid = ?");
 		this.#dropRow = this.#db.prepare("DELETE FROM rows WHERE id = ?");
 		this.#dropSession = this.#db.prepare("DELETE FROM grams WHERE rowid IN (SELECT id FROM rows WHERE device = ? AND session = ?)");
+		this.#dropSessionRows = this.#db.prepare("DELETE FROM rows WHERE device = ? AND session = ?");
+		this.#sessionCount = this.#db.prepare("SELECT count(*) AS count FROM rows WHERE device = ? AND session = ?");
+		this.#sessionLatest = this.#db.prepare(
+			"SELECT at, text FROM rows WHERE device = ? AND session = ? ORDER BY at DESC, entry DESC, conversation DESC LIMIT 1",
+		);
+		this.#sessionTitle = this.#db.prepare(
+			"SELECT title FROM rows WHERE device = ? AND session = ? AND title IS NOT NULL ORDER BY at DESC, entry DESC, conversation DESC LIMIT 1",
+		);
+		this.#revisionOf = this.#db.prepare("SELECT revision FROM sessions WHERE device = ? AND session = ?");
+		this.#upsertSession = this.#db.prepare(`
+			INSERT INTO sessions (device, session, title, folded_title, preview, at, count, revision)
+			VALUES (:device, :session, :title, :folded_title, :preview, :at, :count, :revision)
+			ON CONFLICT (device, session) DO UPDATE
+			SET title = excluded.title,
+				folded_title = excluded.folded_title,
+				preview = excluded.preview,
+				at = excluded.at,
+				count = excluded.count,
+				revision = excluded.revision`);
+		this.#dropSessionSummary = this.#db.prepare("DELETE FROM sessions WHERE device = ? AND session = ?");
+		this.#devices = this.#db.prepare("SELECT DISTINCT device FROM sessions ORDER BY device ASC");
+		this.#getSessionTitle = this.#db.prepare("SELECT title FROM sessions WHERE device = ? AND session = ?");
+		this.#hasBefore = this.#db.prepare(
+			`SELECT 1 FROM rows WHERE ${sameSession} AND (entry, conversation) < (:entry, :conversation) LIMIT 1`,
+		);
+		this.#hasAfter = this.#db.prepare(
+			`SELECT 1 FROM rows WHERE ${sameSession} AND (entry, conversation) > (:entry, :conversation) LIMIT 1`,
+		);
+		this.#hasAtOrBefore = this.#db.prepare(
+			`SELECT 1 FROM rows WHERE ${sameSession} AND (entry, conversation) <= (:entry, :conversation) LIMIT 1`,
+		);
+		this.#hasAtOrAfter = this.#db.prepare(
+			`SELECT 1 FROM rows WHERE ${sameSession} AND (entry, conversation) >= (:entry, :conversation) LIMIT 1`,
+		);
 		// FTS5 写入内部表后，run() 返回的 lastInsertRowid 可能超过 2^53，按 number 读取会抛出错误并回滚删除。
-		for (const statement of [this.#addGrams, this.#dropGrams, this.#dropRow, this.#dropSession]) statement.setReadBigInts(true);
+		for (const statement of [
+			this.#addGrams,
+			this.#dropGrams,
+			this.#dropRow,
+			this.#dropSession,
+			this.#dropSessionRows,
+			this.#upsertSession,
+			this.#dropSessionSummary,
+		])
+			statement.setReadBigInts(true);
 	}
 
 	/** 写入一批消息，任一条无效时整批回滚。同一位置的消息以最后写入的为准。 */
-	add(rows: readonly Row[]): void {
+	add(rows: readonly IndexedRow[]): void {
 		this.#transaction(() => {
-			for (const { device, session, conversation, entry, at, role, text } of rows) {
+			const touched = new Map<string, readonly [string, string]>();
+			for (const { device, session, conversation, entry, at, role, text, title } of rows) {
 				const folded = fold(text);
-				const changed = this.#upsert.get({ device, session, conversation, entry, at, role, text, folded });
+				const changed = this.#upsert.get({
+					device,
+					session,
+					conversation,
+					entry,
+					at,
+					role,
+					text,
+					folded,
+					title: normalizeTitle(title),
+				});
 				if (!changed) continue;
 				const id = changed.id as number;
 				this.#dropGrams.run(id);
 				this.#addGrams.run(id, folded);
+				touched.set(`${device}\0${session}`, [device, session]);
 			}
+			for (const [device, session] of touched.values()) this.#refreshSession(device, session);
 		});
 	}
 
@@ -96,22 +231,23 @@ export class SearchIndex {
 	/** 删除位置和内容都相同的消息。 */
 	drop(rows: readonly Row[]): void {
 		this.#transaction(() => {
+			const touched = new Map<string, readonly [string, string]>();
 			for (const { device, session, conversation, entry, at, role, text } of rows) {
 				const found = this.#same.get({ device, session, conversation, entry, at, role, text });
 				if (!found) continue;
 				this.#dropGrams.run(found.id);
 				this.#dropRow.run(found.id);
+				touched.set(`${device}\0${session}`, [device, session]);
 			}
+			for (const [device, session] of touched.values()) this.#refreshSession(device, session);
 		});
 	}
 
 	remove(device: string, session: string): void {
 		this.#transaction(() => {
 			this.#dropSession.run(device, session);
-			const dropRows = this.#db.prepare("DELETE FROM rows WHERE device = ? AND session = ?");
-			// lastInsertRowid 属于整个连接，此处仍是上一条语句留下的值。
-			dropRows.setReadBigInts(true);
-			dropRows.run(device, session);
+			this.#dropSessionRows.run(device, session);
+			this.#dropSessionSummary.run(device, session);
 		});
 	}
 
@@ -169,8 +305,278 @@ export class SearchIndex {
 		return rows.some((row) => row.entry === entry) ? rows.map((row) => ({ ...row })) : [];
 	}
 
+	/** 按 (device, session) 分页浏览会话摘要，按最近消息时间倒序，并按设备和会话 ID 稳定打破平手。 */
+	sessions(options: { device?: string; query?: string; before?: SessionCursor; limit?: number } = {}): SessionsResult {
+		const devices = (this.#devices.all() as { device: string }[]).map(({ device }) => device);
+		const limit = clamp(options.limit ?? defaultSessionsLimit, maxBrowseLimit);
+		if (limit === 0) return { devices, sessions: [], more: false };
+
+		const terms = splitTerms(options.query ?? "");
+		const before = options.before;
+		const baseValues: Record<string, string | number | null> = {
+			device: options.device ?? null,
+			before_at: before?.at ?? null,
+			before_device: before?.device ?? null,
+			before_session: before?.session ?? null,
+			fetch: limit + 1,
+		};
+		const cursorClause =
+			"(:before_at IS NULL OR (s.at <= :before_at AND (s.at < :before_at OR (s.device, s.session) > (:before_device, :before_session))))";
+
+		if (terms.length === 0) {
+			const rows = this.#db
+				.prepare(`
+					SELECT s.device, s.session, s.title, s.preview, s.at, s.count
+					FROM sessions s
+					WHERE (:device IS NULL OR s.device = :device) AND ${cursorClause}
+					ORDER BY s.at DESC, s.device ASC, s.session ASC
+					LIMIT :fetch`)
+				.all(baseValues) as Omit<SessionRow, "folded_title">[];
+			const more = rows.length > limit;
+			return {
+				devices,
+				sessions: rows.slice(0, limit).map((row) => toSummary(row)),
+				more,
+			};
+		}
+
+		// 正文命中：按最终会话排序取前 limit + 1 个，并记录每个会话最新的命中消息。
+		const bodyWhere = ["(:device IS NULL OR r.device = :device)", cursorClause];
+		const bodyValues: Record<string, string | number | null> = { ...baseValues };
+		applyTermFilters(terms, bodyWhere, bodyValues, "r");
+		const bodyHits = this.#db
+			.prepare(`
+				WITH body_hits AS (
+					SELECT r.device, r.session, r.conversation, r.entry, r.text,
+						ROW_NUMBER() OVER (PARTITION BY r.device, r.session ORDER BY r.at DESC, r.entry DESC, r.conversation DESC) AS rn
+					FROM rows r
+					JOIN sessions s ON s.device = r.device AND s.session = r.session
+					WHERE ${bodyWhere.join(" AND ")}
+				)
+				SELECT s.device, s.session, s.title, s.preview, s.at, s.count,
+					h.conversation AS match_conversation, h.entry AS match_entry, h.text AS match_text
+				FROM sessions s
+				JOIN body_hits h ON h.device = s.device AND h.session = s.session AND h.rn = 1
+				ORDER BY s.at DESC, s.device ASC, s.session ASC
+				LIMIT :fetch`)
+			.all(bodyValues) as BodyHitRow[];
+
+		const anchor = longestTerm(terms);
+		const byKey = new Map<string, SessionSummary>();
+		for (const row of bodyHits) {
+			byKey.set(
+				`${row.device}\0${row.session}`,
+				toSummary(row, snippet(row.match_text, anchor), { entry: row.match_entry, conversation: row.match_conversation }),
+			);
+		}
+		// 若正文已收集到 limit + 1 个会话，则排在最后一条之后的标题候选不会进入当前页或影响 more。
+		const cutoff = bodyHits.length > limit ? bodyHits[limit] : undefined;
+
+		const titleCandidates = this.#db
+			.prepare(`
+				SELECT s.device, s.session, s.title, s.folded_title, s.preview, s.at, s.count
+				FROM sessions s
+				WHERE s.folded_title <> ''
+					AND (:device IS NULL OR s.device = :device)
+					AND ${cursorClause}
+					AND EXISTS (SELECT 1 FROM json_each(:terms) WHERE instr(s.folded_title, value) > 0)
+				ORDER BY s.at DESC, s.device ASC, s.session ASC`)
+			.all({
+				device: baseValues.device,
+				before_at: baseValues.before_at,
+				before_device: baseValues.before_device,
+				before_session: baseValues.before_session,
+				terms: JSON.stringify(terms),
+			}) as SessionRow[];
+
+		let extraCount = 0;
+		for (const row of titleCandidates) {
+			if (cutoff !== undefined && compareSessionOrder(row, cutoff) >= 0) break;
+			const key = `${row.device}\0${row.session}`;
+			if (byKey.has(key)) continue;
+			const remaining = terms.filter((term) => !row.folded_title.includes(term));
+			if (remaining.length === 0) {
+				byKey.set(key, toSummary(row));
+				extraCount++;
+			} else {
+				// 标题命中部分关键词、正文补足其余关键词时，也定位到最新的匹配消息。
+				const matched = this.#latestMatchingMessage(row.device, row.session, remaining);
+				if (matched !== undefined) {
+					byKey.set(
+						key,
+						toSummary(row, snippet(matched.text, longestTerm(remaining)), {
+							entry: matched.entry,
+							conversation: matched.conversation,
+						}),
+					);
+					extraCount++;
+				}
+			}
+			// 额外标题命中已足够填满 limit + 1 且候选按序遍历，可提前结束。
+			if (extraCount > limit) break;
+		}
+
+		const merged = [...byKey.values()].sort(compareSessionOrder);
+		return {
+			devices,
+			sessions: merged.slice(0, limit),
+			more: merged.length > limit,
+		};
+	}
+
+	/** 按 (entry, conversation) 升序分页读取单个会话的原文，受条目数和约 320 KB 字节预算限制。 */
+	messages(options: {
+		device: string;
+		session: string;
+		direction: "older" | "newer" | "around";
+		cursor?: MessageCursor;
+		limit?: number;
+	}): MessagesResult {
+		const { device, session, direction, cursor } = options;
+		const titleRow = this.#getSessionTitle.get(device, session) as { title: string | null } | undefined;
+		const title = titleRow?.title ?? undefined;
+		const limit = clamp(options.limit ?? defaultMessagesLimit, maxBrowseLimit);
+		if (limit === 0) return { ...(title !== undefined ? { title } : {}), messages: [], hasBefore: false, hasAfter: false };
+
+		const baseBytes = Buffer.byteLength(
+			JSON.stringify({ ready: true, ...(title !== undefined ? { title } : {}), messages: [], hasBefore: false, hasAfter: false }),
+		);
+		let selected: PageMessage[];
+
+		if (direction === "older") {
+			const rows = (
+				cursor === undefined
+					? this.#db
+							.prepare(
+								`SELECT ${messageColumns} FROM rows WHERE ${sameSession} ORDER BY entry DESC, conversation DESC LIMIT :limit`,
+							)
+							.all({ device, session, limit })
+					: this.#db
+							.prepare(`
+								SELECT ${messageColumns} FROM rows
+								WHERE ${sameSession} AND (entry, conversation) < (:entry, :conversation)
+								ORDER BY entry DESC, conversation DESC
+								LIMIT :limit`)
+							.all({ device, session, entry: cursor.entry, conversation: cursor.conversation, limit })
+			) as PageMessage[];
+			selected = takeWithinBudget(rows, baseBytes).reverse();
+		} else if (direction === "newer") {
+			const rows = (
+				cursor === undefined
+					? this.#db
+							.prepare(`SELECT ${messageColumns} FROM rows WHERE ${sameSession} ORDER BY entry ASC, conversation ASC LIMIT :limit`)
+							.all({ device, session, limit })
+					: this.#db
+							.prepare(`
+								SELECT ${messageColumns} FROM rows
+								WHERE ${sameSession} AND (entry, conversation) > (:entry, :conversation)
+								ORDER BY entry ASC, conversation ASC
+								LIMIT :limit`)
+							.all({ device, session, entry: cursor.entry, conversation: cursor.conversation, limit })
+			) as PageMessage[];
+			selected = takeWithinBudget(rows, baseBytes);
+		} else {
+			if (cursor === undefined) throw new Error("around 查询必须提供消息游标");
+			const anchor = this.#db
+				.prepare(`SELECT ${messageColumns} FROM rows WHERE ${sameSession} AND entry = :entry AND conversation = :conversation`)
+				.get({ device, session, entry: cursor.entry, conversation: cursor.conversation }) as PageMessage | undefined;
+			const span = Math.max(0, limit - (anchor ? 1 : 0));
+			const before = (
+				span > 0
+					? this.#db
+							.prepare(`
+								SELECT ${messageColumns} FROM rows
+								WHERE ${sameSession} AND (entry, conversation) < (:entry, :conversation)
+								ORDER BY entry DESC, conversation DESC
+								LIMIT :span`)
+							.all({ device, session, entry: cursor.entry, conversation: cursor.conversation, span })
+					: []
+			) as PageMessage[];
+			const after = (
+				span > 0
+					? this.#db
+							.prepare(`
+								SELECT ${messageColumns} FROM rows
+								WHERE ${sameSession} AND (entry, conversation) > (:entry, :conversation)
+								ORDER BY entry ASC, conversation ASC
+								LIMIT :span`)
+							.all({ device, session, entry: cursor.entry, conversation: cursor.conversation, span })
+					: []
+			) as PageMessage[];
+			selected = takeAroundWithinBudget(anchor, before, after, limit, baseBytes);
+		}
+
+		const messages = selected.map((row) => ({ ...row }));
+		let hasBefore = false;
+		let hasAfter = false;
+		if (messages.length > 0) {
+			const first = messages[0];
+			const last = messages[messages.length - 1];
+			hasBefore = this.#hasBefore.get({ device, session, entry: first.entry, conversation: first.conversation }) !== undefined;
+			hasAfter = this.#hasAfter.get({ device, session, entry: last.entry, conversation: last.conversation }) !== undefined;
+		} else if (cursor !== undefined) {
+			if (direction === "older") {
+				hasAfter =
+					this.#hasAtOrAfter.get({ device, session, entry: cursor.entry, conversation: cursor.conversation }) !== undefined;
+			} else if (direction === "newer") {
+				hasBefore =
+					this.#hasAtOrBefore.get({ device, session, entry: cursor.entry, conversation: cursor.conversation }) !== undefined;
+			}
+		}
+
+		return {
+			...(title !== undefined ? { title } : {}),
+			messages,
+			hasBefore,
+			hasAfter,
+		};
+	}
+
 	close(): void {
 		if (this.#db.isOpen) this.#db.close();
+	}
+
+	/** 在本次打开的索引内，每次消息或标题变化都分配新版本，包括原位更正和删除后重建。 */
+	revision(device: string, session: string): number | undefined {
+		return this.#revisionOf.get(device, session)?.revision as number | undefined;
+	}
+
+	#refreshSession(device: string, session: string): void {
+		const count = Number((this.#sessionCount.get(device, session) as { count: number } | undefined)?.count ?? 0);
+		if (count === 0) {
+			this.#dropSessionSummary.run(device, session);
+			return;
+		}
+		const latest = this.#sessionLatest.get(device, session) as { at: number; text: string };
+		const titleRow = this.#sessionTitle.get(device, session) as { title: string } | undefined;
+		const title = titleRow?.title ?? null;
+		this.#upsertSession.run({
+			device,
+			session,
+			title,
+			folded_title: title === null ? "" : fold(title),
+			preview: snippet(latest.text, ""),
+			at: latest.at,
+			revision: ++this.#revision,
+			count,
+		});
+	}
+
+	#latestMatchingMessage(
+		device: string,
+		session: string,
+		terms: readonly string[],
+	): { conversation: string; entry: number; text: string } | undefined {
+		const where = ["device = :device", "session = :session"];
+		const values: Record<string, string | number | null> = { device, session };
+		applyTermFilters(terms, where, values);
+		return this.#db
+			.prepare(`
+				SELECT conversation, entry, text FROM rows
+				WHERE ${where.join(" AND ")}
+				ORDER BY at DESC, entry DESC, conversation DESC
+				LIMIT 1`)
+			.get(values) as { conversation: string; entry: number; text: string } | undefined;
 	}
 
 	#transaction(work: () => void): void {
@@ -218,4 +624,131 @@ function splitsPair(text: string, index: number): boolean {
 
 function clamp(value: number, max: number): number {
 	return Math.min(max, Math.max(0, Math.trunc(value) || 0));
+}
+
+function normalizeTitle(title?: string): string | null {
+	if (typeof title !== "string") return null;
+	return title.trim().length > 0 ? title : null;
+}
+
+function splitTerms(query: string): string[] {
+	return [...new Set(fold(query).split(/\s+/u).filter(Boolean))];
+}
+
+function longestTerm(terms: readonly string[]): string {
+	return terms.reduce((longest, term) => (term.length > longest.length ? term : longest), "");
+}
+
+function applyTermFilters(
+	terms: readonly string[],
+	where: string[],
+	values: Record<string, string | number | null>,
+	alias?: string,
+): void {
+	const prefix = alias ? `${alias}.` : "";
+	const long = terms.filter((term) => [...term].length >= trigram);
+	const short = terms.filter((term) => !long.includes(term));
+	if (long.length > 0) {
+		where.push(`${prefix}id IN (SELECT rowid FROM grams WHERE grams MATCH :match)`);
+		values.match = long.map((term) => `"${term.replaceAll('"', '""')}"`).join(" ");
+	}
+	if (short.length > 0) {
+		where.push(`NOT EXISTS (SELECT 1 FROM json_each(:short) WHERE instr(${prefix}folded, value) = 0)`);
+		values.short = JSON.stringify(short);
+	}
+}
+
+function toSummary(row: Omit<SessionRow, "folded_title">, preview = row.preview, match?: MessageCursor): SessionSummary {
+	return {
+		device: row.device,
+		session: row.session,
+		...(row.title !== null ? { title: row.title } : {}),
+		preview,
+		at: row.at,
+		count: row.count,
+		...(match !== undefined ? { match } : {}),
+	};
+}
+
+/** 与 SQLite BINARY 排序一致：按时间倒序，时间相同时按设备名、会话 ID 的 UTF-8 字节序升序。 */
+function compareSessionOrder(
+	a: { at: number; device: string; session: string },
+	b: { at: number; device: string; session: string },
+): number {
+	if (a.at !== b.at) return b.at - a.at;
+	const byDevice = Buffer.compare(Buffer.from(a.device), Buffer.from(b.device));
+	if (byDevice !== 0) return byDevice;
+	return Buffer.compare(Buffer.from(a.session), Buffer.from(b.session));
+}
+
+function messageBytes(message: PageMessage): number {
+	return Buffer.byteLength(JSON.stringify(message));
+}
+
+/** 按给定顺序纳入不超过字节预算的消息；首条消息即使超预算也完整保留。 */
+function takeWithinBudget(rows: readonly PageMessage[], baseBytes: number): PageMessage[] {
+	const kept: PageMessage[] = [];
+	let used = baseBytes;
+	for (const row of rows) {
+		const size = messageBytes(row) + (kept.length > 0 ? 1 : 0);
+		if (kept.length > 0 && used + size > maxMessagesBytes) break;
+		kept.push(row);
+		used += size;
+	}
+	return kept;
+}
+
+/** 以锚点为中心向两侧交替扩展，保持连续区间且遵守条目数和字节预算；首条消息即使超预算也完整保留。 */
+function takeAroundWithinBudget(
+	anchor: PageMessage | undefined,
+	before: readonly PageMessage[],
+	after: readonly PageMessage[],
+	limit: number,
+	baseBytes: number,
+): PageMessage[] {
+	const older: PageMessage[] = [];
+	const newer: PageMessage[] = [];
+	let used = baseBytes;
+	let count = 0;
+
+	if (anchor !== undefined) {
+		used += messageBytes(anchor);
+		count = 1;
+	}
+
+	let bi = 0;
+	let ai = 0;
+	let beforeBlocked = bi >= before.length;
+	let afterBlocked = ai >= after.length;
+
+	const tryTake = (list: readonly PageMessage[], index: number, target: PageMessage[]): boolean => {
+		const row = list[index];
+		const size = messageBytes(row) + (count > 0 ? 1 : 0);
+		if (count > 0 && used + size > maxMessagesBytes) return false;
+		target.push(row);
+		used += size;
+		count++;
+		return true;
+	};
+
+	while (count < limit && (!beforeBlocked || !afterBlocked)) {
+		if (!beforeBlocked && count < limit) {
+			if (tryTake(before, bi, older)) {
+				bi++;
+				if (bi >= before.length) beforeBlocked = true;
+			} else {
+				beforeBlocked = true;
+			}
+		}
+		if (!afterBlocked && count < limit) {
+			if (tryTake(after, ai, newer)) {
+				ai++;
+				if (ai >= after.length) afterBlocked = true;
+			} else {
+				afterBlocked = true;
+			}
+		}
+	}
+
+	return [...older.reverse(), ...(anchor !== undefined ? [anchor] : []), ...newer];
 }

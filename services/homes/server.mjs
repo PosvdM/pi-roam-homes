@@ -116,7 +116,16 @@ class Homes {
 	async #answer(request, response) {
 		if (request.headers.origin !== undefined) throw new Refusal(403, "不接受浏览器跨站请求");
 		const [path, query, ...rest] = (request.url ?? "").split("?");
-		const channel = path === homesPaths.chronicle ? "chronicle" : path === homesPaths.courier ? "courier" : undefined;
+		const channel =
+			path === homesPaths.chronicle
+				? "chronicle"
+				: path === homesPaths.courier
+					? "courier"
+					: path === homesPaths.tasks
+						? "tasks"
+						: path === homesPaths.retention && this.#store.retention
+							? "retention"
+							: undefined;
 		if (!channel && path !== homesPaths.devices) throw new Refusal(404, "接口不存在");
 		const token = /^Bearer ([\w-]+)$/i.exec(request.headers.authorization ?? "")?.[1];
 		const { device, grant } = this.#store.login(token);
@@ -137,7 +146,12 @@ class Homes {
 			return this.#store.changes(device, channel, afterOf(query ?? "after=0"), checkpoint);
 		}
 		if (query !== undefined) throw new Refusal(400, "该接口不接受查询参数");
-		if (!channel) return this.#presence(device);
+		if (!channel) {
+			const presence = this.#presence(device);
+			response.setHeader("x-homes-tasks", "1");
+			if (this.#store.retention) response.setHeader("x-homes-retention", "1");
+			return presence;
+		}
 		const submission = parseSubmission(channel, await readJson(request));
 		const { receipt, audience } = this.#store.submit(grant, channel, submission, checkpoint);
 		if (audience) this.#wake(channel, audience);
@@ -242,7 +256,9 @@ class Homes {
 			frame = binary ? undefined : JSON.parse(bytes.toString());
 		} catch {}
 		const channel = frame?.channel;
-		if (channel !== "chronicle" && channel !== "courier") throw new Refusal(400, "首帧格式错误");
+		const known =
+			channel === "chronicle" || channel === "courier" || channel === "tasks" || (channel === "retention" && this.#store.retention);
+		if (!known) throw new Refusal(400, "首帧格式错误");
 		const { device, grant } = this.#store.login(frame.token);
 		this.#spend(grant);
 		if ([...this.#watches.values()].filter((watch) => watch.device === device).length >= maxWatches)

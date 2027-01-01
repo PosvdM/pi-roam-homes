@@ -4,13 +4,24 @@ import { Journal, type Setup } from "../core/journal.ts";
 import { sensitive } from "../core/policy.ts";
 import type { Around, Defaults, Grant, Overview, Progress, Query } from "./contract.ts";
 import { type Batch, oneLine } from "./feed.ts";
-import { type Row, SearchIndex } from "./index.ts";
+import { type IndexedRow, type Row, SearchIndex } from "./index.ts";
+import type { MessagesPage, MessagesQuery, SessionsPage, SessionsQuery } from "./page-kind.ts";
+import { Retention, type Survey } from "./retention-store.ts";
 import { hubStore, isSession, journalStore, type Page, type Store, valid } from "./store.ts";
 
 const maxTitle = 200;
 
-const rowsOf = (device: string, { session, conversation, messages }: Page): Row[] =>
-	messages.map(({ entry, role, at, text }) => ({ device, session, conversation, entry, role, at, text }));
+const rowsOf = (device: string, { session, conversation, title, messages }: Page): IndexedRow[] =>
+	messages.map(({ entry, role, at, text }) => ({
+		device,
+		session,
+		conversation,
+		entry,
+		role,
+		at,
+		text,
+		...(title ? { title } : {}),
+	}));
 
 export class Library {
 	/** 仅 GitHub 私库和本地文件夹模式使用。 */
@@ -18,9 +29,15 @@ export class Library {
 	readonly #store: Store;
 	readonly #index = new SearchIndex();
 	readonly #removed = new Set<string>();
+	#policyVersion = 0;
+	/** 本设备收录过的会话。页面被服务端拒绝后仍保留，因此不能据此认为有档案。 */
+	readonly #own = new Set<string>();
 	/** 全局补录的进度，由 Sweep 更新。 */
 	progress: Progress = { total: 0, done: 0, failed: 0, running: false };
-	constructor(source: Setup | Hub<"chronicle">) {
+	/** 永久收录的状态。未启用时不存在，此时不读取活动时间，也不判断是否到期。 */
+	readonly retention?: Retention;
+	/** 传入 `retention` 时启用永久收录，`now` 返回当前的 Unix 毫秒数。 */
+	constructor(source: Setup | Hub<"chronicle">, retention?: { now(): number }) {
 		if ("remote" in source) {
 			this.journal = new Journal(source, ({ device, data }) => this.#consume(device, data));
 			this.journal.priority = ({ data }) => valid(data) && data.kind === "forget";
@@ -48,6 +65,37 @@ export class Library {
  CREATE TABLE IF NOT EXISTS defaults(slot INTEGER PRIMARY KEY CHECK(slot=1),archive INTEGER NOT NULL,read INTEGER NOT NULL) STRICT;
  CREATE TABLE IF NOT EXISTS scanned(session TEXT PRIMARY KEY) STRICT;
  CREATE TABLE IF NOT EXISTS submitted(id TEXT PRIMARY KEY,session TEXT NOT NULL,conversation TEXT NOT NULL,after INTEGER NOT NULL,state TEXT NOT NULL CHECK(state IN ('sent','refused','retrying'))) STRICT;`);
+		if (retention) {
+			const store = this.#store;
+			this.retention = new Retention({
+				db: store.db,
+				atomic: (fn) => store.atomic(fn),
+				now: () => retention.now(),
+				sessions: () => this.#own,
+				recorded: (session) => this.recorded(session),
+			});
+		}
+	}
+	get device() {
+		return this.#store.device;
+	}
+	/** 只认本机尚未禁录的档案。 */
+	recorded(session: string) {
+		return !this.#removedHere(session) && this.#index.revision(this.device, session) !== undefined;
+	}
+	/** 供所有者操作前复核。消息已被过滤时也要核对采集和活动游标。 */
+	archiveVersion(device: string, session: string) {
+		const visible = this.#index.revision(device, session);
+		if (visible === undefined || this.#removed.has(`${device}/${session}`)) return undefined;
+		if (device !== this.device || !this.retention) return { visible };
+		const db = this.#store.db;
+		return {
+			visible,
+			policy: this.#policyVersion,
+			cursors: db.prepare("SELECT conversation,through FROM cursors WHERE session=? ORDER BY conversation").all(session),
+			activity: db.prepare("SELECT known FROM retention WHERE session=?").get(session),
+			removal: db.prepare("SELECT at FROM retention_removals WHERE session=?").get(session),
+		};
 	}
 	/** 是否使用 Homes 服务。 */
 	get homes() {
@@ -66,10 +114,13 @@ export class Library {
 		return () => {
 			if (data.kind === "forget") {
 				this.#removed.add(id);
+				if (device === this.device) this.#own.delete(session);
 				this.#index.remove(device, session);
 				return;
 			}
-			if (!this.#removed.has(id)) this.#index.add(rowsOf(device, data));
+			if (this.#removed.has(id)) return;
+			if (device === this.device) this.#own.add(session);
+			this.#index.add(rowsOf(device, data));
 		};
 	}
 	#removedHere(session: string) {
@@ -127,6 +178,7 @@ export class Library {
 			if (opening) db.prepare("DELETE FROM scanned").run();
 			db.prepare("INSERT OR REPLACE INTO defaults VALUES(1,?,?)").run(Number(archive), Number(read));
 		});
+		this.#policyVersion++;
 		return this.status();
 	}
 	/** 会话没有手动授权，也没有永久禁录时，才适用全局授权。 */
@@ -152,6 +204,7 @@ export class Library {
 				// 没有手动授权的会话，其游标必须代表完整历史。仅新消息模式的游标跳过了旧消息，不能沿用。
 				if (previous.archive !== "all") this.#restart(session);
 			});
+			this.#policyVersion++;
 		}
 		return this.status();
 	}
@@ -201,6 +254,7 @@ export class Library {
 			if (changed && archive === "all") this.#restart(session);
 			db.prepare("INSERT OR REPLACE INTO grants VALUES(?,?,?,?)").run(session, archive, Number(read), since);
 		});
+		this.#policyVersion++;
 		return this.status();
 	}
 	forget(session: string) {
@@ -214,6 +268,7 @@ export class Library {
 			db.prepare("DELETE FROM cursors WHERE session=?").run(session);
 			db.prepare("DELETE FROM scanned WHERE session=?").run(session);
 			db.prepare("DELETE FROM submitted WHERE session=?").run(session);
+			this.retention?.clear(session);
 		};
 		try {
 			this.#store.forget(session, clear);
@@ -224,14 +279,29 @@ export class Library {
 		}
 		return this.status();
 	}
+	/** 归档授权的起始编号，此前的条目不能读取。没有归档权限时返回 null。 */
+	#since(session: string, personal: boolean) {
+		if (this.#removedHere(session)) return null;
+		const grant = this.#store.db.prepare("SELECT archive,since FROM grants WHERE session=?").get(session);
+		if (grant ? grant.archive === "off" : !personal || !this.covers(session, "archive")) return null;
+		return Number(grant?.since ?? 0);
+	}
+	/** 读取活动时间的起点。`personal` 与 `cursor` 相同。 */
+	surveyFrom(session: string, personal = false) {
+		const since = this.#since(session, personal);
+		return since === null ? null : (this.retention?.surveyFrom(session, since) ?? null);
+	}
+	surveyed(session: string, survey: Survey, personal = false) {
+		const since = this.#since(session, personal);
+		return since !== null && (this.retention?.surveyed(session, since, survey) ?? false);
+	}
 	/** `personal` 表示调用方刚确认会话未共享；没有手动授权时据此适用全局授权。 */
 	cursor(session: string, conversation: string, personal = false) {
 		const db = this.#store.db;
-		if (this.#removedHere(session)) return null;
-		const grant = db.prepare("SELECT archive,since FROM grants WHERE session=?").get(session);
-		if (grant ? grant.archive === "off" : !personal || !this.covers(session, "archive")) return null;
+		const since = this.#since(session, personal);
+		if (since === null) return null;
 		return Math.max(
-			Number(grant?.since ?? 0),
+			since,
 			Number(db.prepare("SELECT through FROM cursors WHERE session=? AND conversation=?").get(session, conversation)?.through ?? 0),
 		);
 	}
@@ -301,6 +371,15 @@ export class Library {
 		const messages =
 			Buffer.byteLength(JSON.stringify(rows)) > 384 * 1024 ? rows.filter((row) => row.entry === options.entry) : rows;
 		return { messages };
+	}
+	/** 仅限实例所有者只读浏览，独立于会话代理的检索授权。 */
+	sessions(options: SessionsQuery): SessionsPage {
+		return { ready: true, ...this.#index.sessions(options) };
+	}
+	/** 仅限实例所有者只读浏览，独立于会话代理的检索授权。 */
+	messages(options: MessagesQuery): MessagesPage {
+		if (options.direction === "around" && options.cursor === undefined) throw invalid("args", "定位消息时必须提供游标");
+		return { ready: true, ...this.#index.messages(options) };
 	}
 	async close() {
 		await this.#store.close();

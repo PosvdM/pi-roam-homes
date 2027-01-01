@@ -1,7 +1,7 @@
 {
 	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
 	"name": "posvdm.chronicle",
-	"version": "0.2.2",
+	"version": "0.3.0",
 	"title": "Chronicle · 编年史",
 	"description": "经授权归档主对话，在本地检索多台设备同步的消息。",
 	"requires": ["pi.harness", "pi.sessions"]

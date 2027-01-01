@@ -26,7 +26,7 @@ import { ctx, sessionWorker } from "./roam.mjs";
 export { ctx, sessionWorker };
 
 // 跳过与插件端到端流程无关的内置插件，缩短隔离测试实例冷启动时间。
-const LEAVE_OUT = [
+export const LEAVE_OUT = [
 	"agent-to-agent",
 	"backup",
 	"canvas",
@@ -60,11 +60,24 @@ export async function eventually(read, done = (value) => !!value, timeoutMs = 25
 }
 
 /** 启动独立临时目录中的 Homes 服务，支持在原端口重启并复用 SQLite 数据。 */
-export async function startHomesServer(t, { manageCleanup = true } = {}) {
+export async function startHomesServer(t, { manageCleanup = true, retention = false } = {}) {
 	const root = await mkdtemp(join(tmpdir(), "homes-e2e-"));
 	const dir = join(root, "server");
 	await mkdir(dir, { recursive: true });
-	let server = await startHomes({ dir, port: 0 });
+	let server;
+	try {
+		if (retention) {
+			// 先创建空的 v2 库，关闭所有连接后再离线切换。
+			const initial = await startHomes({ dir, port: 0 });
+			await initial.close();
+			const { activateRetention } = await import("../services/homes/activate.mjs");
+			activateRetention({ dir, empty: true });
+		}
+		server = await startHomes({ dir, port: 0 });
+	} catch (error) {
+		await rm(root, { recursive: true, force: true, maxRetries: 5 });
+		throw error;
+	}
 	const port = Number(new URL(server.url).port);
 	const baseUrl = server.url;
 	const handle = {
@@ -108,9 +121,15 @@ export async function twoHomes(
 	t,
 	service,
 	kind,
-	{ pluginPath = resolve(process.env.HOMES_PACKED_DIR ?? "dist", service), devices = ["desk", "laptop"] } = {},
+	{
+		pluginPath = resolve(process.env.HOMES_PACKED_DIR ?? "dist", service),
+		devices = ["desk", "laptop"],
+		leaveOut = LEAVE_OUT,
+		hubUrl,
+		retention = false,
+	} = {},
 ) {
-	const homes = await startHomesServer(t, { manageCleanup: false });
+	const homes = await startHomesServer(t, { manageCleanup: false, retention });
 	const tokens = Object.fromEntries(devices.map((device) => [device, homes.register(device)]));
 	const instances = [];
 	t.after(async () => {
@@ -122,9 +141,10 @@ export async function twoHomes(
 	});
 	const plugins = [pluginPath];
 	async function boot(device) {
-		let server = await testServer({ plugins: [...plugins, TEST_MODEL_PROVIDER], leaveOut: LEAVE_OUT, idleMs: 30000 }, ctx);
+		let server = await testServer({ plugins: [...plugins, TEST_MODEL_PROVIDER], leaveOut, idleMs: 30000 }, ctx);
 		const dir = directory(service, server.dataDir, server.home);
-		configureHub(dir, { url: homes.url, device, token: tokens[device] });
+		const url = hubUrl ? await hubUrl(device, homes) : homes.url;
+		configureHub(dir, { url, device, token: tokens[device] });
 		const harnesses = [];
 		let stopped = false;
 		let hostClient;
@@ -271,13 +291,13 @@ export async function setDefaultModel(node, script) {
 	return model;
 }
 
-/** 读取指定会话根对话的条目列表。 */
-export async function entriesOf(node, session) {
+/** 读取指定会话对话的条目列表，默认读取根对话。 */
+export async function entriesOf(node, session, conversation = ROOT_CONVERSATION, limit = 50) {
 	const by = await owner(node.server, ctx);
 	const client = await node.server.client(by, ctx);
 	return client.root(async (root) => {
-		const conv = await root.get(AgentConversation, { session, conversation: ROOT_CONVERSATION });
-		return (await withTicks(conv, "read").entries({ limit: 50 }, root)).items;
+		const conv = await root.get(AgentConversation, { session, conversation });
+		return (await withTicks(conv, "read").entries({ limit }, root)).items;
 	}, ctx);
 }
 

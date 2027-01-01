@@ -40,10 +40,12 @@ import {
 	WorkerRuntime,
 } from "@earendil-works/pi-roam/v1/worker";
 import { type OpenHarness, SessionHarness, SessionSettings } from "@earendil-works/pi-roam/v1/worker/harness";
-import { type Batch, Feed, type Opening, oneLine, Scan } from "./feed.ts";
+import { ActivityFeed, type Batch, Feed, type Opening, oneLine, Scan } from "./feed.ts";
 import { chronicle } from "./plugin.ts";
+import { activityOf } from "./retention-clock.ts";
 
 type FeedReference = Reference<typeof Feed>;
+type ActivityReference = Reference<typeof ActivityFeed>;
 type HarnessValue = RegistryValue<OpenHarness | undefined>;
 type SettingsValue = RegistryValue<SessionSettings | null | undefined>;
 type Message = Batch["messages"][number];
@@ -115,7 +117,8 @@ export function capture(host: FacetHost<PiRoamPrincipal>): void {
 		self.onLive(async (context) => {
 			// 使用 hold：服务端未就绪时采集等待，会话照常工作。
 			const feed = runtime.value.host.hold(Feed, {}, context);
-			const collector = new Collector(feed, harness, settings, (count) => busy.set(count));
+			const activity = runtime.value.host.hold(ActivityFeed, {}, context);
+			const collector = new Collector(feed, activity, harness, settings, (count) => busy.set(count));
 			try {
 				active = collector;
 				started.resolve(collector);
@@ -128,6 +131,7 @@ export function capture(host: FacetHost<PiRoamPrincipal>): void {
 					started = Promise.withResolvers();
 				}
 				feed.release();
+				activity.release();
 			}
 		});
 	});
@@ -139,6 +143,7 @@ type Scope = "none" | "main" | "lineage";
 /** 同一时间只运行一次扫描。扫描期间的通知合并为下一次扫描。 */
 class Collector {
 	readonly #feed: FeedReference;
+	readonly #activity: ActivityReference;
 	readonly #harness: HarnessValue;
 	readonly #settings: SettingsValue;
 	readonly #busy: (count: number) => void;
@@ -150,8 +155,15 @@ class Collector {
 	#waiting: PromiseWithResolvers<boolean>[] = [];
 	#context: Context | undefined;
 
-	constructor(feed: FeedReference, harness: HarnessValue, settings: SettingsValue, busy: (count: number) => void) {
+	constructor(
+		feed: FeedReference,
+		activity: ActivityReference,
+		harness: HarnessValue,
+		settings: SettingsValue,
+		busy: (count: number) => void,
+	) {
 		this.#feed = feed;
+		this.#activity = activity;
 		this.#harness = harness;
 		this.#settings = settings;
 		this.#busy = busy;
@@ -215,6 +227,13 @@ class Collector {
 				if (call.kind !== "value") return;
 				this.#interrupt();
 				if (call.value.kind === "live") this.#request("lineage");
+			});
+
+			// 可能晚于 Feed 连接，也可能一直没有。连接后补读活动时间，不中断正在进行的扫描。
+			const surveying = await this.#activity.state.watch(context);
+			stops.push(() => surveying.stop());
+			surveying.start(async (call) => {
+				if (call.kind === "value" && call.value.kind === "live") this.#request("main");
 			});
 
 			await this.#run(context);
@@ -292,6 +311,7 @@ class Collector {
 				const enabled = await collect(this.#feed, open.durable, main, scope === "lineage", pass.context);
 				// 未开启时保留完整范围，开启后的首次扫描可以补录分支来源。
 				if (!enabled) this.#keep("lineage");
+				else await this.#survey(open.durable, pass.context);
 				for (const waiter of waiting) waiter.resolve(enabled);
 				failures = 0;
 			} catch (error) {
@@ -310,6 +330,17 @@ class Collector {
 				pass.cancel();
 				if (!context.abortSignal?.aborted) this.#busy(0);
 			}
+		}
+	}
+
+	/** 读取活动时间。失败时不影响采集，下次扫描从同一起点重读。 */
+	async #survey(harness: Harness, context: Context): Promise<void> {
+		if (this.#activity.state.value.kind !== "live") return;
+		try {
+			await survey(this.#activity, harness, context);
+		} catch (error) {
+			if (context.abortSignal?.aborted) throw error;
+			report(error, context);
 		}
 	}
 
@@ -368,6 +399,49 @@ async function collect(
 		last = last === undefined || at < last ? at : last;
 		id = parent;
 	}
+}
+
+/**
+ * 汇总会话内所有非子代理对话的活动时间。切换主对话前后的活动都在其中，因此能确认期间没有遗漏。
+ * 编号不超过 `after` 的条目已读过，或在授权之前，不再读取。
+ */
+async function survey(feed: ActivityReference, harness: Harness, context: Context): Promise<void> {
+	const from = await feed.from({}, context);
+	if (from === null) return;
+	const { after, since } = from;
+	const { through, unread } = await harness.commit(async (tx) => {
+		const unread: { id: ConversationId; first: EntryId }[] = [];
+		let through = 0;
+		let cursor: Cursor | undefined;
+		do {
+			const page = await tx.scanConversations({}, 64, cursor);
+			for (const record of page.items) {
+				const last = (await tx.latestEntryId(record.id)) ?? 0;
+				through = Math.max(through, last);
+				// 继承的条目在来源对话中读取。
+				const first = Math.max(after, record.parent?.at ?? 0) + 1;
+				if (record.owner === undefined && last >= first) unread.push({ id: record.id, first: first as EntryId });
+			}
+			cursor = page.next;
+		} while (cursor !== undefined);
+		return { through, unread };
+	}, context);
+	const times: number[] = [];
+	for (const { id, first } of unread) {
+		const transcript = await harness.conversation(id, context);
+		let cursor: Cursor | undefined;
+		do {
+			context.abortSignal?.throwIfAborted();
+			const range = { minEntryId: first, maxEntryId: through as EntryId, order: "ascending" } as const;
+			const page = await transcript?.entries(range, PAGE_SIZE, cursor, context);
+			for (const entry of page?.items ?? []) {
+				const at = activityAt(entry);
+				if (at !== undefined && (at === 0 || at > since)) times.push(at);
+			}
+			cursor = page?.next;
+		} while (cursor !== undefined);
+	}
+	await feed.report({ after, since, through, activity: activityOf(times) ?? null }, context);
 }
 
 /** 从游标 `through` 起逐页上报，每批确认后才继续读取。 */
@@ -502,15 +576,28 @@ function messageOf(entry: EntryRecord): Message | undefined {
 	}
 	const text = parts.flatMap((part) => (part.type === "text" ? [(part as TextContent).text] : [])).join("\n\n");
 	if (text.trim() === "" || text.length > MAX_TEXT) return undefined;
-	const at = Math.round(message.timestamp);
-	// 时间无效时记为 0：不合契约的批次会被拒绝，使游标停在该条目。
 	return {
 		entry: entry.id,
 		role: message.role,
-		at: Number.isSafeInteger(at) && at >= 0 ? at : 0,
+		at: timeOf(message.timestamp),
 		text,
 		...(author === undefined ? {} : { author }),
 	};
+}
+
+/** 时间无效时记为 0：不合契约的批次会被拒绝，使游标停在该条目。 */
+function timeOf(timestamp: unknown): number {
+	const at = Math.round(Number(timestamp));
+	return Number.isSafeInteger(at) && at >= 0 ? at : 0;
+}
+
+/** 真人输入或助手最终回答的时间。不看正文，因此不会收录的消息也算活动。其他条目返回 `undefined`。 */
+function activityAt(entry: EntryRecord): number | undefined {
+	const message = entry.model?.[0];
+	if (entry.kind === INPUT_ENTRY) return inputAuthor(entry)?.kind === "person" ? timeOf(message?.timestamp) : undefined;
+	if (!AssistantEntry.is(entry) || message?.role !== "assistant") return undefined;
+	const final = message.stopReason === "stop" && !message.content.some((part) => part.type === "toolCall");
+	return final ? timeOf(message.timestamp) : undefined;
 }
 
 /** OpenAI Responses 在文本签名中标出过程说明（`commentary`），它不属于最终回答。 */
