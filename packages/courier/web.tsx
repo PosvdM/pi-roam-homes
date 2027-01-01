@@ -1,7 +1,7 @@
 import { defineFacet, Translations } from "@earendil-works/pi-roam/v1";
 import { InboxIcon, thingPage } from "@earendil-works/pi-roam/v1/web";
 import { Inbox, messages } from "./contract.ts";
-import { InboxSettings } from "./settings.tsx";
+import { InboxSettings, words } from "./settings.tsx";
 
 export default defineFacet((_host, self) => {
 	thingPage(self, Inbox, {
@@ -13,5 +13,5 @@ export default defineFacet((_host, self) => {
 		face: { share: false, manage: [] },
 		settings: { component: InboxSettings },
 	});
-	self.contribute(Translations, messages.translations);
+	self.contribute(Translations, [...messages.translations, ...words.translations]);
 });
