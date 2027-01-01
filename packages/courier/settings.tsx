@@ -1,5 +1,5 @@
 import { Button, Collapsible, Stack } from "@earendil-works/elanor-react";
-import { formatNumber, formatTime, type WorkspaceId } from "@earendil-works/pi-roam/v1";
+import { type Context, formatNumber, formatTime, type WorkspaceId } from "@earendil-works/pi-roam/v1";
 import { SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import {
 	ActionRow,
@@ -54,6 +54,8 @@ export const words = courier.messages(
 			syncedDays: (count: number) => `Synced ${formatNumber(count)} d ago`,
 			refresh: "Refresh status",
 			cancel: "Cancel",
+			expired: "Settings have changed, so the confirmation was cancelled. Check the current settings.",
+			changed: "Settings changed elsewhere, so nothing was saved. Check the current settings and try again.",
 
 			start: "Enable Courier",
 			startTitle: "Enable Courier on this device?",
@@ -232,6 +234,8 @@ export const words = courier.messages(
 			syncedDays: (count: number) => `${formatNumber(count)} 天前同步`,
 			refresh: "刷新状态",
 			cancel: "取消",
+			expired: "设置已改变，原确认已取消。请核对当前设置。",
+			changed: "设置已在别处更改，本次未保存。请核对当前设置后重试。",
 
 			start: "启用信使",
 			startTitle: "在本机启用信使？",
@@ -487,6 +491,34 @@ const isUnused = ({ route, topics }: Overview) =>
 const isLive = ({ devices, device, lastSync, status }: Overview, now: number) =>
 	status !== "error" && lagOf(lastSync, now).kind === "fresh" && devices?.find((item) => item.device === device)?.online === true;
 
+/** 首次启用确认所依据的设置。已有会话获得授权时为 `undefined`。 */
+const startBasis = (overview: Overview) =>
+	isUnused(overview) ? JSON.stringify([overview.device, overview.transport ?? ""]) : undefined;
+/** 授权确认所依据的设置。 */
+const routeBasis = ({ device, transport, route }: Overview) =>
+	JSON.stringify([device, transport ?? "", route.topics === true, route.session, route.notify]);
+/** 主题绑定确认所依据的设置。 */
+const topicBasis = ({ device, transport, route, topics }: Overview, id: string) => {
+	const topic = topics.find((item) => item.id === id);
+	return JSON.stringify([device, transport ?? "", route.topics === true, topic?.session ?? null, topic?.title ?? null]);
+};
+
+type Change = {
+	/** 最新设置是否仍与用户确认的内容一致。 */
+	readonly still: (latest: Overview) => boolean;
+	readonly act: (ctx: Context) => Promise<Overview>;
+	/** 与新状态同时生效，清除确认和草稿。 */
+	readonly done: () => void;
+	/** 设置已改变，撤销确认。 */
+	readonly cancel: () => void;
+};
+/**
+ * 唯一的授权写入途径。写入前重新读取状态，与确认时不一致就只更新页面，读取失败也不写入。
+ * 同一时间只进行一次写入。返回要显示的失败原因。
+ */
+type Write = (change: Change) => Promise<string | undefined>;
+type Writer = { readonly write: Write; readonly pending: boolean };
+
 type ManagerProps = { readonly manage: Manage; readonly use: Use; readonly readOnly: boolean };
 
 function Manager({ manage, use, readOnly }: ManagerProps) {
@@ -497,7 +529,15 @@ function Manager({ manage, use, readOnly }: ManagerProps) {
 	const [manualPending, setManualPending] = useState(false);
 	const [statusError, setStatusError] = useState<string>();
 	const [lettersError, setLettersError] = useState<string>();
+	const [starting, setStarting] = useState<string>();
+	const [startError, setStartError] = useState<string>();
 	const reading = useAction(manage);
+	const writing = useAction(manage);
+	const busy = useRef(false);
+	const locked = useRef(readOnly);
+	useEffect(() => {
+		locked.current = readOnly;
+	}, [readOnly]);
 	// 写操作和更新的读取都会推进序号，丢弃早先发出但晚到的状态与信件响应，防止乱序覆盖。
 	const version = useRef(0);
 	const inFlight = useRef(0);
@@ -513,6 +553,7 @@ function Manager({ manage, use, readOnly }: ManagerProps) {
 		version.current += 1;
 		setOverview(next);
 		setStatusError(undefined);
+		setStartError(undefined);
 		setNow(Date.now());
 	}, []);
 	const { overlap } = reading;
@@ -525,6 +566,7 @@ function Manager({ manage, use, readOnly }: ManagerProps) {
 			if (manual) {
 				manualFlight.current += 1;
 				setManualPending(true);
+				setStartError(undefined);
 			}
 			try {
 				const status = await overlap((ctx) => manage.status({}, ctx));
@@ -552,6 +594,40 @@ function Manager({ manage, use, readOnly }: ManagerProps) {
 	useEffect(() => {
 		void refresh();
 	}, [refresh]);
+	const write: Write = async ({ still, act, done, cancel }) => {
+		if (busy.current) return undefined;
+		busy.current = true;
+		// 计入进行中的读取，写入期间不发起定期刷新。
+		inFlight.current += 1;
+		try {
+			const result = await writing.run(async (ctx) => {
+				const token = version.current;
+				const latest = await manage.status({}, ctx);
+				// 读取期间页面已关闭或变为只读，不再写入。
+				if (!alive.current || locked.current) return true;
+				if (!still(latest)) {
+					cancel();
+					// 读取期间另有更新的读取时，这份状态可能更旧，改为重新读取。
+					if (version.current === token) wrote(latest);
+					else void refresh();
+					return false;
+				}
+				const next = await act(ctx);
+				done();
+				wrote(next);
+				return true;
+			});
+			if (result.kind === "done") return result.value ? undefined : t("changed");
+			if (result.kind === "busy") return undefined;
+			// 请求可能已经生效但没有收到回应，重新读取实际设置。
+			if (alive.current) void refresh();
+			return result.error;
+		} finally {
+			busy.current = false;
+			inFlight.current -= 1;
+		}
+	};
+	const writer: Writer = { write, pending: writing.pending };
 	const isHomes = overview?.transport === "homes";
 	const fastPolling = overview?.status === "syncing";
 	const pollInterval = fastPolling ? POLL_MS : isHomes ? HOMES_POLL_MS : undefined;
@@ -593,6 +669,11 @@ function Manager({ manage, use, readOnly }: ManagerProps) {
 		};
 	}, [pollInterval, refresh]);
 	const opened = overview !== undefined && isOpen(overview) ? overview : undefined;
+	const startable = opened === undefined || readOnly ? undefined : startBasis(opened);
+	if (starting !== undefined && starting !== startable) {
+		setStarting(undefined);
+		if (opened !== undefined && !readOnly) setStartError(t("expired"));
+	}
 	const headline = useHeadline(overview, now, statusError !== undefined);
 	return (
 		<Stack align="stretch" gap="small">
@@ -612,9 +693,22 @@ function Manager({ manage, use, readOnly }: ManagerProps) {
 			{overview?.status === "disabled" ? <RowNote>{t("setup")}</RowNote> : null}
 			{opened === undefined ? null : (
 				<div className={styles.folds}>
-					{isUnused(opened) ? <Start manage={manage} readOnly={readOnly} wrote={wrote} /> : null}
+					{startable === undefined ? null : (
+						<Start
+							asking={starting !== undefined}
+							manage={manage}
+							onAsk={(next) => {
+								setStarting(next ? startable : undefined);
+								setStartError(undefined);
+							}}
+							onFailed={setStartError}
+							still={(latest) => startBasis(latest) === startable}
+							writer={writer}
+						/>
+					)}
+					<ErrorLine text={startError} />
 					{use === undefined ? null : <Letters error={lettersError} letters={letters} topics={opened.topics} />}
-					<Topics active={opened.route.topics === true} manage={manage} readOnly={readOnly} topics={opened.topics} wrote={wrote} />
+					<Topics manage={manage} overview={opened} readOnly={readOnly} writer={writer} />
 					<Sync
 						live={statusError === undefined && isLive(opened, now)}
 						manage={manage}
@@ -622,9 +716,9 @@ function Manager({ manage, use, readOnly }: ManagerProps) {
 						overview={opened}
 						readOnly={readOnly}
 						refresh={refresh}
-						wrote={wrote}
+						writing={writing.pending}
 					/>
-					<Access manage={manage} readOnly={readOnly} route={opened.route} wrote={wrote} />
+					<Access manage={manage} overview={opened} readOnly={readOnly} writer={writer} />
 				</div>
 			)}
 		</Stack>
@@ -675,27 +769,38 @@ function Ask({ data, ...props }: AskProps) {
 	);
 }
 
-type StartProps = { readonly manage: Manage; readonly readOnly: boolean; readonly wrote: (next: Overview) => void };
+type StartProps = {
+	readonly manage: Manage;
+	readonly writer: Writer;
+	readonly asking: boolean;
+	readonly onAsk: (next: boolean) => void;
+	readonly still: Change["still"];
+	/** 启用后或设置改变后此入口会消失，失败原因由上级显示。 */
+	readonly onFailed: (error: string | undefined) => void;
+};
 
-function Start({ manage, readOnly, wrote }: StartProps) {
+function Start({ manage, writer, asking, onAsk, still, onFailed }: StartProps) {
 	const { t } = useMessages(words);
-	const action = useAction(manage);
-	const [asking, setAsking] = useState(false);
-	if (asking && readOnly) setAsking(false);
-	if (readOnly) return null;
-	const enable = () =>
-		action.run(async (ctx) => {
-			wrote(await manage.route({ topics: true, session: "", notify: true }, ctx));
+	const close = () => onAsk(false);
+	const enable = async () => {
+		onFailed(undefined);
+		const error = await writer.write({
+			still,
+			act: (ctx) => manage.route({ topics: true, session: "", notify: true }, ctx),
+			done: close,
+			cancel: close,
 		});
+		if (error !== undefined) onFailed(error);
+	};
 	return (
 		<>
 			<RowList>
 				<ActionRow
 					Icon={InboxIcon}
 					data={{ "data-homes-enable": "" }}
-					disabled={action.pending}
+					disabled={writer.pending}
 					label={t("start")}
-					onChoose={() => setAsking(!asking)}
+					onChoose={() => onAsk(!asking)}
 				/>
 			</RowList>
 			{asking ? (
@@ -709,12 +814,11 @@ function Start({ manage, readOnly, wrote }: StartProps) {
 					))}
 					confirmLabel={t("startAct")}
 					cancelLabel={t("cancel")}
-					disabled={action.pending}
+					disabled={writer.pending}
 					onConfirm={() => void enable()}
-					onCancel={() => setAsking(false)}
+					onCancel={close}
 				/>
 			) : null}
-			<ErrorLine text={action.error} />
 		</>
 	);
 }
@@ -723,14 +827,15 @@ type SyncProps = {
 	readonly overview: Overview;
 	readonly manage: Manage;
 	readonly readOnly: boolean;
-	readonly wrote: (next: Overview) => void;
 	readonly refresh: () => Promise<void>;
 	readonly now: number;
+	/** 是否正在写入授权设置。 */
+	readonly writing: boolean;
 	/** 设备名单是否可以当作实时状态。 */
 	readonly live: boolean;
 };
 
-function Sync({ overview, manage, readOnly, wrote, refresh, now, live }: SyncProps) {
+function Sync({ overview, manage, readOnly, refresh, writing, now, live }: SyncProps) {
 	const { t } = useMessages(words);
 	const syncing = useAction(manage);
 	const [open, setOpen] = useState(false);
@@ -738,7 +843,8 @@ function Sync({ overview, manage, readOnly, wrote, refresh, now, live }: SyncPro
 	const isHomes = transport === "homes";
 	const lag = lagOf(overview.lastSync, now);
 	const sync = async () => {
-		const done = await syncing.run(async (ctx) => wrote(await manage.sync({}, ctx)));
+		// 同步的响应可能早于同时提交的设置，因此不直接显示，改为重新读取状态。
+		const done = await syncing.run((ctx) => manage.sync({}, ctx));
 		if (done.kind === "done") await refresh();
 	};
 	return (
@@ -782,7 +888,7 @@ function Sync({ overview, manage, readOnly, wrote, refresh, now, live }: SyncPro
 					<ActionRow
 						Icon={RefreshIcon}
 						data={{ "data-courier-sync": "" }}
-						disabled={overview.status === "syncing" || syncing.pending}
+						disabled={overview.status === "syncing" || syncing.pending || writing}
 						label={t("sync")}
 						onChoose={() => void sync()}
 					/>
@@ -824,8 +930,8 @@ function Devices({ devices, ownDevice, live }: DevicesProps) {
 type AccessProps = {
 	readonly manage: Manage;
 	readonly readOnly: boolean;
-	readonly route: Route;
-	readonly wrote: (next: Overview) => void;
+	readonly overview: Overview;
+	readonly writer: Writer;
 };
 
 type AccessAsk = {
@@ -835,40 +941,56 @@ type AccessAsk = {
 	readonly basis: string;
 };
 
-function Access({ manage, readOnly, route, wrote }: AccessProps) {
+function Access({ manage, readOnly, overview, writer }: AccessProps) {
 	const { t } = useMessages(words);
-	const action = useAction(manage);
+	const { route } = overview;
+	const { pending } = writer;
 	const [open, setOpen] = useState(false);
 	const [draft, setDraft] = useState<string>();
 	const [problem, setProblem] = useState<string>();
 	const [asked, setAsked] = useState<AccessAsk>();
+	const [failure, setFailure] = useState<string>();
 	const topicsMode = route.topics === true;
-	const basis = JSON.stringify([topicsMode, route.session, route.notify]);
+	const basis = routeBasis(overview);
 	const input = draft ?? route.session;
 	const session = sessionOf(input);
 	const names = useTargetNames({ workspaces: !open || topicsMode || session === undefined ? [] : [session as WorkspaceId] });
 	const target = session === undefined ? undefined : names.workspaces.get(session as WorkspaceId);
 	const isWorkspace = target !== undefined && target.kind !== SessionWorkspace.name;
-	if (asked !== undefined && (readOnly || !open || asked.basis !== basis || (asked.kind === "authorize" && isWorkspace)))
+	if (asked !== undefined && (readOnly || !open || asked.basis !== basis || (asked.kind === "authorize" && isWorkspace))) {
 		setAsked(undefined);
+		if (!readOnly && asked.basis !== basis) setFailure(t("expired"));
+	}
 	const describe = () => {
 		if (session === undefined || names.loading) return t("sessionHint");
 		if (target === undefined) return t("sessionUnknown");
 		return isWorkspace ? t("sessionIsWorkspace") : t("sessionNamed", target.name || session);
 	};
-	const write = (next: Route) =>
-		action.run(async (ctx) => {
-			wrote(await manage.route(next, ctx));
-			setAsked(undefined);
+	const write = async (next: Route, done: () => void) => {
+		setFailure(undefined);
+		const error = await writer.write({
+			still: (latest) => routeBasis(latest) === basis,
+			act: (ctx) => manage.route(next, ctx),
+			done: () => {
+				setAsked(undefined);
+				done();
+			},
+			cancel: () => setAsked(undefined),
+		});
+		if (error !== undefined) setFailure(error);
+	};
+	const confirm = (next: Route) =>
+		void write(next, () => {
 			setDraft(undefined);
 			setProblem(undefined);
 		});
 	const ask = (kind: AccessAsk["kind"], target = "") => {
 		setProblem(undefined);
+		setFailure(undefined);
 		setAsked({ kind, session: target, basis });
 	};
 	const save = () => {
-		if (readOnly || action.pending || draft === undefined) return;
+		if (readOnly || pending || draft === undefined) return;
 		if (draft.trim() === "") return route.session === "" ? setDraft(undefined) : ask("clear");
 		if (session === undefined) return setProblem(t("invalidSession"));
 		if (isWorkspace) return setProblem(t("sessionIsWorkspace"));
@@ -876,15 +998,13 @@ function Access({ manage, readOnly, route, wrote }: AccessProps) {
 		ask("authorize", session);
 	};
 	const toggleNotify = (next: boolean) => {
-		if (action.pending) return;
+		if (pending) return;
 		if (next) return ask("notifyOn");
-		void action.run(async (ctx) => {
-			wrote(await manage.route({ topics: topicsMode, session: topicsMode ? "" : route.session, notify: false }, ctx));
-		});
+		void write({ topics: topicsMode, session: topicsMode ? "" : route.session, notify: false }, () => {});
 	};
 	const confirming = {
 		cancelLabel: t("cancel"),
-		disabled: action.pending,
+		disabled: pending,
 		onCancel: () => setAsked(undefined),
 	};
 	const mode = topicsMode ? t("accessTopics") : route.session === "" ? t("accessNone") : t("accessFixed");
@@ -901,7 +1021,7 @@ function Access({ manage, readOnly, route, wrote }: AccessProps) {
 				<SwitchRow
 					data={{ "data-courier-topics": "" }}
 					checked={topicsMode}
-					disabled={action.pending}
+					disabled={pending}
 					label={t("topicsLabel")}
 					description={t("topicsWhat")}
 					onChange={readOnly ? undefined : (next) => ask(next ? "topicsOn" : "topicsOff")}
@@ -920,7 +1040,7 @@ function Access({ manage, readOnly, route, wrote }: AccessProps) {
 						</>
 					}
 					confirmLabel={t("turnOn")}
-					onConfirm={() => void write({ topics: true, session: "", notify: false })}
+					onConfirm={() => confirm({ topics: true, session: "", notify: false })}
 				/>
 			) : asked?.kind === "topicsOff" ? (
 				<Ask
@@ -930,7 +1050,7 @@ function Access({ manage, readOnly, route, wrote }: AccessProps) {
 					title={t("topicsOffTitle")}
 					text={t("topicsOffBody")}
 					confirmLabel={t("topicsOffAct")}
-					onConfirm={() => void write({ topics: false, session: "", notify: false })}
+					onConfirm={() => confirm({ topics: false, session: "", notify: false })}
 				/>
 			) : null}
 			{topicsMode ? null : (
@@ -953,6 +1073,9 @@ function Access({ manage, readOnly, route, wrote }: AccessProps) {
 								placeholder={t("sessionUnset")}
 								value={input}
 								onChange={(value) => {
+									// 已确认的写入完成后会清空草稿，期间不接受输入。
+									if (pending) return;
+									setFailure(undefined);
 									setDraft(value);
 									setProblem(undefined);
 									setAsked(undefined);
@@ -968,7 +1091,7 @@ function Access({ manage, readOnly, route, wrote }: AccessProps) {
 								data-courier-save=""
 								disabled={input.trim() === route.session}
 								hierarchy="secondary"
-								pending={action.pending}
+								pending={pending}
 								onClick={save}
 							>
 								{t("save")}
@@ -989,7 +1112,7 @@ function Access({ manage, readOnly, route, wrote }: AccessProps) {
 								</>
 							}
 							confirmLabel={t("authorizeAct")}
-							onConfirm={() => void write({ topics: false, session: asked.session, notify: route.notify })}
+							onConfirm={() => confirm({ topics: false, session: asked.session, notify: route.notify })}
 						/>
 					) : asked?.kind === "clear" ? (
 						<Ask
@@ -999,7 +1122,7 @@ function Access({ manage, readOnly, route, wrote }: AccessProps) {
 							title={t("clearTitle")}
 							text={t("clearBody")}
 							confirmLabel={t("clearAct")}
-							onConfirm={() => void write({ topics: false, session: "", notify: false })}
+							onConfirm={() => confirm({ topics: false, session: "", notify: false })}
 						/>
 					) : null}
 				</>
@@ -1008,7 +1131,7 @@ function Access({ manage, readOnly, route, wrote }: AccessProps) {
 				<SwitchRow
 					data={{ "data-courier-notify": "" }}
 					checked={route.notify}
-					disabled={action.pending || !authorized}
+					disabled={pending || !authorized}
 					label={t("notifyLabel")}
 					description={t(topicsMode ? "notifyTopicsWhat" : "notifyFixedWhat")}
 					onChange={readOnly ? undefined : toggleNotify}
@@ -1026,10 +1149,10 @@ function Access({ manage, readOnly, route, wrote }: AccessProps) {
 						</>
 					}
 					confirmLabel={t("turnOn")}
-					onConfirm={() => void write({ topics: topicsMode, session: topicsMode ? "" : route.session, notify: true })}
+					onConfirm={() => confirm({ topics: topicsMode, session: topicsMode ? "" : route.session, notify: true })}
 				/>
 			) : null}
-			<ErrorLine text={action.error} />
+			<ErrorLine text={failure} />
 		</Fold>
 	);
 }
@@ -1049,15 +1172,16 @@ function repeated(topics: readonly Pick<Topic, "title">[]): ReadonlySet<string> 
 }
 
 type TopicsProps = {
-	readonly active: boolean;
-	readonly topics: readonly Topic[];
+	readonly overview: Overview;
 	readonly manage: Manage;
 	readonly readOnly: boolean;
-	readonly wrote: (next: Overview) => void;
+	readonly writer: Writer;
 };
 
-function Topics({ active, topics, manage, readOnly, wrote }: TopicsProps) {
+function Topics({ overview, manage, readOnly, writer }: TopicsProps) {
 	const { t } = useMessages(words);
+	const { topics } = overview;
+	const active = overview.route.topics === true;
 	const [open, setOpen] = useState(false);
 	const nameOf = useSessionNames(open ? topics.map((topic) => topic.session) : []);
 	const twice = repeated(topics);
@@ -1087,6 +1211,8 @@ function Topics({ active, topics, manage, readOnly, wrote }: TopicsProps) {
 						<TopicItem
 							key={topic.id}
 							editable={active && !readOnly}
+							readOnly={readOnly}
+							overview={overview}
 							manage={manage}
 							meta={[
 								topic.session === "" ? t("unbound") : nameOf(topic.session),
@@ -1096,8 +1222,7 @@ function Topics({ active, topics, manage, readOnly, wrote }: TopicsProps) {
 								.join(" · ")}
 							shown={open}
 							topic={topic}
-							topics={topics}
-							wrote={wrote}
+							writer={writer}
 						/>
 					))}
 				</ul>
@@ -1108,36 +1233,41 @@ function Topics({ active, topics, manage, readOnly, wrote }: TopicsProps) {
 
 type TopicItemProps = {
 	readonly topic: Topic;
-	readonly topics: readonly Topic[];
+	readonly overview: Overview;
 	readonly meta: string;
 	readonly editable: boolean;
+	readonly readOnly: boolean;
 	/** 所在的折叠区是否展开。 */
 	readonly shown: boolean;
 	readonly manage: Manage;
-	readonly wrote: (next: Overview) => void;
+	readonly writer: Writer;
 };
 
 /** 一个主题及其详情。草稿保存在这里，收起详情后仍保留。 */
-function TopicItem({ topic, topics, meta, editable, shown, manage, wrote }: TopicItemProps) {
+function TopicItem({ topic, overview, meta, editable, readOnly, shown, manage, writer }: TopicItemProps) {
 	const { t } = useMessages(words);
-	const action = useAction(manage);
+	const { topics } = overview;
+	const { pending } = writer;
 	const [open, setOpen] = useState(false);
 	const [input, setInput] = useState("");
 	const [problem, setProblem] = useState<string>();
 	const [asked, setAsked] = useState<{ readonly session: string; readonly basis: string }>();
+	const [failure, setFailure] = useState<string>();
 	const session = sessionOf(input);
 	const lookup = open && shown && session !== undefined ? [session as WorkspaceId] : [];
 	const names = useTargetNames({ workspaces: lookup });
 	const target = session === undefined ? undefined : names.workspaces.get(session as WorkspaceId);
 	const isWorkspace = target !== undefined && target.kind !== SessionWorkspace.name;
 	const conflict = session === undefined ? undefined : topics.find((item) => item.session === session && item.id !== topic.id);
-	const basis = JSON.stringify([topic.session, topic.title]);
+	const basis = topicBasis(overview, topic.id);
 	// 收起、失去权限、主题改绑或目标会话不再可选时，确认的内容不再成立。
 	if (
 		asked !== undefined &&
 		(!editable || !shown || !open || asked.basis !== basis || isWorkspace || conflict !== undefined || session === topic.session)
-	)
+	) {
 		setAsked(undefined);
+		if (!readOnly && (asked.basis !== basis || conflict !== undefined)) setFailure(t("expired"));
+	}
 	const describe = () => {
 		if (session === undefined || names.loading) return t("sessionHint");
 		if (conflict !== undefined) return t("topicConflict", conflict.title);
@@ -1145,21 +1275,30 @@ function TopicItem({ topic, topics, meta, editable, shown, manage, wrote }: Topi
 		return isWorkspace ? t("sessionIsWorkspace") : t("sessionNamed", target.name || session);
 	};
 	const save = () => {
-		if (!editable || action.pending) return;
+		if (!editable || pending) return;
 		if (session === undefined) return setProblem(t("invalidSession"));
 		if (isWorkspace) return setProblem(t("sessionIsWorkspace"));
 		if (session === topic.session) return setProblem(t("topicAlreadyBound"));
 		if (conflict !== undefined) return setProblem(t("topicConflictError", conflict.title));
 		setProblem(undefined);
+		setFailure(undefined);
 		setAsked({ session, basis });
 	};
-	const link = (next: string) =>
-		action.run(async (ctx) => {
-			wrote(await manage.link({ topic: topic.id, session: next }, ctx));
-			setAsked(undefined);
-			setInput("");
-			setOpen(false);
+	const link = async (next: string) => {
+		setFailure(undefined);
+		const error = await writer.write({
+			still: (latest) =>
+				topicBasis(latest, topic.id) === basis && latest.topics.every((item) => item.id === topic.id || item.session !== next),
+			act: (ctx) => manage.link({ topic: topic.id, session: next }, ctx),
+			done: () => {
+				setAsked(undefined);
+				setInput("");
+				setOpen(false);
+			},
+			cancel: () => setAsked(undefined),
 		});
+		if (error !== undefined) setFailure(error);
+	};
 	const rebinding = topic.session !== "";
 	const actionLabel = t(rebinding ? "rebindAct" : "bindAct");
 	return (
@@ -1190,6 +1329,8 @@ function TopicItem({ topic, topics, meta, editable, shown, manage, wrote }: Topi
 							placeholder={t("topicSessionPlaceholder")}
 							value={input}
 							onChange={(value) => {
+								if (pending) return;
+								setFailure(undefined);
 								setInput(value);
 								setProblem(undefined);
 								setAsked(undefined);
@@ -1205,7 +1346,7 @@ function TopicItem({ topic, topics, meta, editable, shown, manage, wrote }: Topi
 							data-courier-topic-save=""
 							disabled={input.trim() === "" || session === topic.session}
 							hierarchy="secondary"
-							pending={action.pending}
+							pending={pending}
 							onClick={save}
 						>
 							{actionLabel}
@@ -1225,12 +1366,12 @@ function TopicItem({ topic, topics, meta, editable, shown, manage, wrote }: Topi
 						}
 						confirmLabel={actionLabel}
 						cancelLabel={t("cancel")}
-						disabled={action.pending}
+						disabled={pending}
 						onConfirm={() => void link(asked.session)}
 						onCancel={() => setAsked(undefined)}
 					/>
 				)}
-				<ErrorLine text={action.error} />
+				<ErrorLine text={failure} />
 			</Collapsible.Panel>
 		</Collapsible.Root>
 	);
