@@ -102,10 +102,13 @@ test("不接受普通会话和其他调用者", async (t) => {
 	await assert.rejects(w.asOwner(async (r) => (await r.get(Reports, { session: plain })).lease({ task: "plain", round: "r1" }, r)));
 	assert.deepEqual(await w.requests(), []);
 
-	// 原生开关在容器的上级工作区读取。
+	// 原生开关在容器的上级工作区读取。开关对象由服务端启动后建立，没有时读取结果为 false，因此先等它出现。
+	const [{ thing }] = await eventually(
+		() => w.things(w.pi, SubagentToolsKind),
+		(rows) => rows.length > 0,
+	);
 	const native = () => w.root((r) => nativeSubagents(r, w.pi));
 	assert.equal(await native(), true);
-	const [{ thing }] = await w.things(w.pi, SubagentToolsKind);
 	await w.asOwner(async (r) =>
 		withTicks(await r.get(SubagentToolsKind.contract, { workspace: w.pi, thing }), "edit").set({ enabled: false }, r),
 	);

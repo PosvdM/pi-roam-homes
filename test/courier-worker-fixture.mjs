@@ -102,7 +102,11 @@ export async function workWorld(t, { limit = 60_000, textMax, expectErrors = fal
 		async capsule(task, script) {
 			const provider = await testModelProvider(server, { workspace: pi, by: person, script, name: `模型 ${task}` }, ctx);
 			const model = { provider, model: ids.model("faux-1"), thinking: "off" };
-			const [{ thing }] = await world.things(pi, SessionDefaultsKind);
+			// 默认对象由服务端启动后建立，首次查询时可能还没有。
+			const [{ thing }] = await eventually(
+				() => world.things(pi, SessionDefaultsKind),
+				(rows) => rows.length > 0,
+			);
 			await asOwner(async (r) =>
 				withTicks(await r.get(SessionDefaultsKind.contract, { workspace: pi, thing }), "edit").setFields({ model }, r),
 			);

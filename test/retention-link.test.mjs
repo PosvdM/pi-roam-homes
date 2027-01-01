@@ -26,7 +26,7 @@ async function until(check, message = "等待超时") {
 		if (await check()) return;
 		await delay(10);
 	}
-	assert.fail(message);
+	assert.fail(typeof message === "function" ? message() : message);
 }
 
 /** 真实的 Homes 服务，记录客户端请求。intercept 可代替服务端答复，或用 gate 扣住请求。 */
@@ -486,39 +486,86 @@ test("服务端已禁录而本机尚未得知时，只提交一次", async (t) =
 	await until(() => desk.link.state("desk", session) === "unknown");
 });
 
-test("服务端异常拒收时保留标记并提示，恢复后送达", async (t) => {
-	const world = await setup(t);
-	const session = randomUUID();
-	const desk = await world.device("desk");
-	await desk.add(session);
-	desk.link.sync();
-	await online(desk.link);
-	// 上一次同步尚未结束时，手动同步只补做一轮，不重发刚被拒收的标记，因此在新请求发出前重复触发。
-	const resend = (before) =>
-		until(() => {
-			if (world.posts() > before) return true;
-			desk.link.sync();
-			return false;
-		}, "未重新提交");
-	for (const [status, error] of [
-		[400, "invalid"],
-		[403, "forbidden"],
-		[409, "conflict"],
-	]) {
-		world.intercept = (path, options) =>
-			path === homesPaths.retention && options.method === "POST" ? refusal(status, error, options) : undefined;
-		const before = world.posts();
-		desk.keep(session);
-		await resend(before);
-		await until(() => world.posts() > before && /1 项永久标记未被/.test(desk.link.status().problem));
-		assert.equal(desk.link.state("desk", session), "pending");
-		assert.ok(world.posts() - before <= 2, "不连续重复提交");
-	}
-	world.intercept = undefined;
-	await resend(world.posts());
-	await desk.confirmed(session);
-	await until(() => desk.link.status().problem === "");
-});
+for (const [condition, slow] of [
+	["", undefined],
+	["（网络较慢）", (method) => (method === "GET" ? delay(30) : undefined)],
+	[
+		"（事件循环繁忙）",
+		() => {
+			const end = performance.now() + 15;
+			while (performance.now() < end);
+		},
+	],
+])
+	test(`服务端异常拒收时保留标记并提示，恢复后送达${condition}`, async (t) => {
+		const world = await setup(t);
+		const session = randomUUID();
+		const desk = await world.device("desk");
+		await desk.add(session);
+		desk.link.sync();
+		await online(desk.link);
+		// 只记录调用，仍执行真实的同步。返回的 Promise 在整次同步结束后完成。
+		const syncs = t.mock.method(Object.getPrototypeOf(desk.archive), "sync").mock;
+		let refused;
+		world.intercept = async (path, options) => {
+			const method = options.method ?? "GET";
+			await slow?.(method);
+			if (refused && path === homesPaths.retention && method === "POST") return refusal(...refused, options);
+		};
+		let stage;
+		let before;
+		let attempts;
+		const begin = (name) => {
+			stage = name;
+			before = world.posts();
+			attempts = 0;
+		};
+		const warned = () => /1 项永久标记未被/.test(desk.link.status().problem);
+		const explain = (text) => () =>
+			`${stage} 阶段${text}：${JSON.stringify({
+				attempts,
+				posts: world.posts() - before,
+				state: desk.link.state("desk", session),
+				pending: desk.link.status().pending,
+				warned: warned(),
+				archiveLive: desk.archive.live(),
+				ready: desk.link.ready(),
+			})}`;
+		// 同步期间再次调用只会并入当前同步，不重发刚被拒收的标记。因此等它结束后，仍未提交才再次发起。
+		const resend = async () => {
+			while (attempts < 5) {
+				attempts++;
+				desk.link.sync();
+				const call = syncs.calls.at(-1);
+				assert.equal(call?.this.channel, "retention");
+				let done = false;
+				void call.result.then(() => {
+					done = true;
+				});
+				await until(() => done, explain("同步未结束"));
+				if (world.posts() > before) return;
+			}
+			assert.fail(explain("未重新提交")());
+		};
+		for (const [status, error] of [
+			[400, "invalid"],
+			[403, "forbidden"],
+			[409, "conflict"],
+		]) {
+			refused = [status, error];
+			begin(status);
+			desk.keep(session);
+			await resend();
+			await until(() => world.posts() > before && warned(), explain("未提示拒收"));
+			assert.equal(desk.link.state("desk", session), "pending", explain("标记未保留")());
+			assert.ok(world.posts() - before <= 2, explain("连续重复提交")());
+		}
+		refused = undefined;
+		begin("恢复");
+		await resend();
+		await until(() => desk.link.state("desk", session) === "confirmed", explain("标记未确认"));
+		await until(() => desk.link.status().problem === "", explain("提示未清除"));
+	});
 
 test("历史分叉时暂停且不就绪，手动同步不解除，恢复历史并核对后继续", async (t) => {
 	const world = await setup(t);
