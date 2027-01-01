@@ -1,54 +1,26 @@
+/* 相邻的折叠行共用一条分隔线。宿主只合并紧邻的列表，折叠区的内容容器会把它们隔开。 */
+.folds [data-courier-confirm] + ul,
+.folds
+	> :is(div[hidden], div:has(> :is(div, section) > ul:last-child), div:has(> div > div > section:last-child > ul:last-child))
+	+ ul,
+.folds > div > div > ul:first-child {
+	border-block-start: 0;
+}
+
+/* 宿主行的标签只占一行，设备名和长编号须完整换行显示。 */
 .wrap {
 	min-inline-size: 0;
 	overflow-wrap: anywhere;
+	white-space: normal;
 }
 
-.deviceLabel {
-	display: flex;
-	flex-wrap: wrap;
-	align-items: center;
-	gap: var(--semantic-dimension-space-gap-x-small);
-	min-inline-size: 0;
+/* 确认说明中的一段。 */
+.point {
+	display: block;
 }
 
-.deviceName {
-	min-inline-size: 0;
-	overflow-wrap: anywhere;
-}
-
-.selfBadge {
-	flex: none;
-	padding-block: 1px;
-	padding-inline: 6px;
-	border: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
-	border-radius: 999px;
-	color: var(--semantic-color-text-secondary);
-	font: var(--semantic-typography-ui-secondary);
-}
-
-.statusOnline,
-.statusOffline {
-	display: inline-flex;
-	flex: none;
-	align-items: center;
-	gap: 6px;
-	white-space: nowrap;
-}
-
-.statusOnline {
-	color: var(--semantic-color-text-positive);
-}
-
-.statusOffline {
-	color: var(--semantic-color-text-secondary);
-}
-
-.statusDot {
-	flex: none;
-	inline-size: 8px;
-	block-size: 8px;
-	border-radius: 999px;
-	background: currentColor;
+.point + .point {
+	margin-block-start: var(--semantic-dimension-space-gap-x-small);
 }
 
 .groups {
@@ -58,49 +30,33 @@
 	min-inline-size: 0;
 }
 
-.group {
-	min-inline-size: 0;
-	border: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
-	border-radius: var(--semantic-dimension-radius-medium);
-	overflow: hidden;
-}
-
 .groupHead {
 	display: flex;
 	flex-direction: column;
-	gap: var(--semantic-dimension-space-gap-xx-small);
 	min-inline-size: 0;
 	padding: var(--semantic-dimension-space-padding-small);
-	border-block-end: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
-	background: var(--semantic-color-background-surface);
 }
 
-.groupTitle {
+.title {
 	color: var(--semantic-color-text-primary);
 	font: var(--semantic-typography-ui-primary);
-	font-weight: 600;
 	overflow-wrap: anywhere;
 }
 
-.groupMeta {
-	color: var(--semantic-color-text-secondary);
-	font: var(--semantic-typography-ui-secondary);
-	overflow-wrap: anywhere;
+.groupHead .title {
+	font-weight: var(--semantic-font-weight-ui-selected);
 }
 
-.letters {
+.items {
 	margin: 0;
 	padding: 0;
+	border-block-start: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
 	list-style: none;
 }
 
-.letter {
+.item {
 	min-inline-size: 0;
 	border-block-end: var(--semantic-dimension-border-width-small) solid var(--semantic-color-border-secondary);
-}
-
-.group .letter:last-child {
-	border-block-end: 0;
 }
 
 .trigger {
@@ -143,8 +99,14 @@
 	white-space: nowrap;
 }
 
-.chevron {
+.chevron,
+.mark {
 	flex: none;
+	color: var(--semantic-color-icon-secondary);
+}
+
+.mark {
+	color: var(--semantic-color-text-warning);
 }
 
 /* 展开后下方显示全文，隐藏摘要，箭头朝上。 */
