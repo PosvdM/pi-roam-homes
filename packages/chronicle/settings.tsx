@@ -1,29 +1,31 @@
-import { Button, Stack } from "@earendil-works/elanor-react";
-import { formatNumber, formatTime, type Static, type WorkspaceId } from "@earendil-works/pi-roam/v1";
+import { type Context, formatNumber, formatTime, type Static, type WorkspaceId } from "@earendil-works/pi-roam/v1";
 import { SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import {
 	ActionRow,
-	ConfirmSheet,
+	CheckIcon,
+	ChoiceRow,
 	DeleteIcon,
 	ErrorLine,
+	HistoryIcon,
 	InputRow,
-	PickRow,
+	RefreshIcon,
 	RowHeading,
 	RowList,
 	RowNote,
-	SheetFrame,
+	SearchIcon,
 	SwitchRow,
 	type ThingSettingsProps,
 	UndoIcon,
 	useAction,
 	useMessages,
-	useSheet,
 	useTargetNames,
 	ValueRow,
+	VisibilityOffIcon,
 	WarningIcon,
 } from "@earendil-works/pi-roam/v1/web";
-import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { type ComponentProps, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { sessionOf } from "../core/session.ts";
+import { Fold, InlineConfirm, SyncLine } from "../core/settings-ui.tsx";
 import type { Archive, Defaults, DevicePresence, Grant, Overview, Progress, Results, Transport } from "./contract.ts";
 import { chronicle } from "./plugin.ts";
 import styles from "./web.module.css";
@@ -36,90 +38,108 @@ export const words = chronicle.messages(
 		en: {
 			ownerOnly: "Only the owner can manage the archive.",
 			loading: "Loading…",
+			cancel: "Cancel",
+			saving: "Saving…",
+			changed: "Settings changed elsewhere, so nothing was saved. Check the current settings and try again.",
+			expired: "Settings have changed, so the confirmation was cancelled. Check the current settings.",
+			refresh: "Refresh status",
+			readFailed: "Couldn't read status",
+			readAt: (at: number) => `as of ${formatTime(at, WHEN)}`,
 			statusLabel: "Status",
 			disabled: "Not set up",
 			ready: "Ready",
 			syncing: "Syncing",
 			error: "Needs attention",
-			setup: "Follow the README to set up the archive, then restart Pi Roam.",
+			homesOnline: "Homes online",
+			homesUnknown: "Homes · Live status unknown",
+			homesAttention: "Homes · Needs attention",
+			homesDelayed: "Homes · Sync delayed",
+			setup: "Follow configuration.md in the plugin folder to set up syncing, then restart Pi Roam.",
 			transportLabel: "Sync mode",
 			transportHomes: "Homes service",
 			transportGithub: "GitHub (legacy)",
 			transportFolder: "Local folder (legacy)",
-			homesOnlineNote: "Live connection online",
-			homesOfflineNote: "Offline; using local cache",
-			homesSyncingNote: "Syncing with Homes service",
-			homesErrorNote: "Connection unavailable; using local cache",
-			homesDefaultNote: "Synced via Homes service with local cache",
 			device: "This device",
-			noDevice: "Not set",
 			pending: "Waiting to sync",
 			queue: "Offline queue",
 			queueEmpty: "Empty",
-			queueCount: (count: number) => `${formatNumber(count)}`,
-			queuePendingNote: "Queued locally; sent automatically on reconnect.",
-			queueEmptyNote: "All local changes sent.",
+			queuePendingNote: "Kept on this device; sent automatically once connected.",
+			queueEmptyNote: "All changes from this device have been sent.",
+			waiting: (count: number) => `${formatNumber(count)} waiting`,
 			filtered: "Possible credentials skipped here",
 			count: (count: number) => formatNumber(count),
 			lastSync: "Last synced",
-			never: "Never",
+			never: "Never synced",
 			at: (at: number) => formatTime(at, WHEN),
-			lagNone: "Waiting for first sync",
-			lagUnderMinute: "Sync lag < 1 min",
-			lagMinutes: (minutes: number) => `Sync lag ~${formatNumber(minutes)} min`,
-			lagHours: (hours: number) => `Sync lag ~${formatNumber(hours)} hr`,
-			lagDays: (days: number) => `Sync lag ~${formatNumber(days)} d`,
+			syncedAt: (at: number) => `synced ${formatTime(at, WHEN)}`,
+			syncedNow: "synced just now",
+			syncedMinutes: (minutes: number) => `synced ${formatNumber(minutes)} min ago`,
+			syncedHours: (hours: number) => `synced ${formatNumber(hours)} hr ago`,
+			syncedDays: (days: number) => `synced ${formatNumber(days)} d ago`,
+			joined: (first: string, second: string) => `${first} · ${second}`,
+			sync: "Sync now",
+			syncNote:
+				"Syncing now clears existing refusal notices. It doesn't resubmit refused content; use “Retry unfinished” for that.",
+			backupNote: "Backups run separately on the Homes host. Their status is not shown here.",
 			devicesHeading: "Devices",
 			devicesSummary: (online: number, total: number) => `${formatNumber(online)} of ${formatNumber(total)} devices online`,
 			noDevices: "No device status yet.",
 			selfTag: "This device",
 			online: "Online",
 			offline: "Offline",
+			unknown: "Unknown",
 			lastSeenAt: (at: number) => `Last seen: ${formatTime(at, WHEN)}`,
-			neverSeen: "Never seen",
-			refresh: "Refresh",
-			sync: "Sync now",
-			defaultsHeading: "Global defaults",
-			defaultsNote:
-				"Applies to a single-user Pi used only by you, including regular main sessions with inherited access across workspaces. Sessions shared with other people, groups, or active invites, as well as archived, deleted, and permanently excluded sessions, are not included. Listed sessions below override these defaults.",
-			globalArchive: "Archive by default",
-			globalArchiveWhat:
-				"Archives existing history and new messages of eligible sessions; independent of default search. Turning on starts their session workers without sending messages.",
-			globalRead: "Search the whole archive by default",
-			globalReadWhat:
-				"Lets eligible sessions' main agents search archived messages of all sessions on all devices; independent of default archiving.",
-			globalArchiveTitle: "Enable default archiving?",
-			globalArchiveConfirm:
-				"Eligible sessions will start their workers (without sending messages) to archive existing history and future messages. Archived content is stored and backed up as readable plaintext; filters can miss secrets, and existing copies and Git history cannot be erased. Exclude sensitive sessions below first (you can exclude them before turning this on). Default archiving and default search are independent.",
-			globalReadTitle: "Enable default archive search?",
-			globalReadConfirm:
-				"Warning: on this single-user Pi, the main agent of every eligible main session not listed below (including sessions with inherited access) will be able to search all archived messages across all sessions and devices. What it finds is sent to the model each session uses.",
-			enable: "Enable",
-			progress: "Scan progress",
+			neverSeen: "No record yet",
+			foldSearch: "Search the archive",
+			foldSessions: "Session access and exclusions",
+			foldSync: "Sync and devices",
+			foldAdvanced: "Advanced settings",
+			sessionsCount: (count: number) => `${formatNumber(count)} with own settings`,
+			accessSummary: (archive: boolean, read: boolean) =>
+				`Automatic archiving: ${archive ? "on" : "off"} · Main agent search: ${read ? "on" : "off"}`,
+			enable: "Enable Chronicle",
+			enableTitle: "Enable Chronicle on this device?",
+			enableAct: "Enable",
+			enableFirst: "Exclude sensitive sessions first",
+			enableArchive:
+				"Automatically archives existing conversations on this device and keeps archiving new messages. Archiving history doesn't prompt any model.",
+			enableRead:
+				"Main agents can search the synced archives of all devices. Results are sent to the model the current session uses.",
+			scope:
+				"Applies only to private main sessions on this device, including new ones. Sessions that are shared, have active invites, are archived, or are permanently excluded are left out. Individual session settings take priority.",
+			enableLater: "You can turn either one off later in Advanced settings.",
+			storedHomes:
+				"Content is stored as readable plaintext on this device and the Homes service, and in backups if they are set up. Filters can miss sensitive content. Existing copies and Git history cannot be erased.",
+			storedLegacy:
+				"Content is encrypted and synced to the configured repository or folder; any device with the recovery key can read it. Filters can miss sensitive content. Existing copies and Git history cannot be erased.",
+			globalArchive: "Archive automatically",
+			globalArchiveWhat: "Archives existing history and new messages.",
+			globalRead: "Let main agents search",
+			globalReadWhat: "Searches the archives of all devices.",
+			globalArchiveTitle: "Turn on automatic archiving?",
+			globalReadTitle: "Let main agents search?",
+			turnOn: "Turn on",
+			scanHeading: "History",
+			progress: "Scan progress (sessions)",
 			progressRunning: "Scanning…",
 			progressFailedValue: (failed: number) => `${formatNumber(failed)} failed`,
 			progressPair: (done: number, total: number) => `${formatNumber(done)} / ${formatNumber(total)}`,
-			progressRunningNote: "Starting session workers to catch up history or retry unfinished submissions.",
+			progressRunningNote: "Archiving history or retrying unfinished submissions.",
 			progressRunningFailed: (failed: number) => `Scanning sessions; ${formatNumber(failed)} failed so far.`,
 			progressFailedNote: (failed: number) =>
 				failed === 1
-					? "1 session unfinished (including refused submissions). Retry to scan it again."
-					: `${formatNumber(failed)} sessions unfinished (including refused submissions). Retry to scan them again.`,
-			progressUnfinishedNote: "Some sessions are unfinished (including refused submissions). Retry to continue scanning.",
-			progressDoneNote: "Scan finished.",
-			progressEmptyNote: "No sessions to scan.",
+					? "1 session unfinished (including refused submissions)."
+					: `${formatNumber(failed)} sessions unfinished (including refused submissions).`,
+			progressUnfinishedNote: "Some sessions are unfinished (including refused submissions).",
+			progressDoneNote: "Scan finished. See “Sync and devices” for what is still waiting to upload.",
 			retryScan: "Retry unfinished",
 			rescan: "Rescan",
-			grants: "Session access",
-			grantsNote:
-				"Sessions not listed are not archived and cannot search. You can also exclude sensitive sessions below before turning on global defaults. Granting archive access starts the session worker without sending any message.",
-			grantsDefaultsNote:
-				"Sessions listed here override global defaults. Set archiving to Paused and search off to exclude a session. Open a session to restore defaults or never archive it.",
-			noGrants: "No sessions listed.",
-			noGrantsDefaults: "No session overrides. Eligible sessions follow the global defaults above.",
+			grantsNote: "Sessions not listed are not archived and cannot search.",
+			grantsDefaultsNote: "Sessions not listed follow Advanced settings.",
+			noGrants: "No sessions have their own settings.",
 			grantLine: (archive: string, read: string) => `${archive} · ${read}`,
-			grantExcluded: (archive: string, read: string) => `Excluded · ${archive} · ${read}`,
-			readOn: "Can search the whole archive",
+			excluded: "Excluded",
+			readOn: "Can search",
 			readOff: "Cannot search",
 			archive: "Archiving",
 			off: "Paused",
@@ -129,15 +149,13 @@ export const words = chronicle.messages(
 			newWhat: "Archives messages from the moment access is given, without session titles.",
 			allWhat: "Archives the session's existing history and new messages.",
 			read: "Search the whole archive",
-			readWhat: "Lets this session's main agent read archived messages of every session on every device.",
-			inherit: "Use global defaults",
-			inheritTitle: (name: string) => `Use global defaults for ${name}?`,
-			inheritArchive:
-				"This session will follow global defaults: its existing history and new messages will be archived and synced as readable plaintext (existing copies and Git history cannot be erased), starting its session worker without sending messages.",
-			inheritAct: "Use defaults",
+			readWhat: "Lets this session's main agent search the archives of all devices.",
+			inherit: "Follow Advanced settings",
+			inheritTitle: (name: string) => `Let “${name}” follow Advanced settings?`,
+			inheritAct: "Follow",
 			add: "Add a session",
-			addDefaultsNote:
-				"You can exclude sensitive sessions even before enabling global defaults: paste a session ID or link, keep Archiving paused and search off, then choose Exclude session. Excluding does not remove earlier copies.",
+			addNote: "Excluding stops archiving and search. Content already archived stays.",
+			customize: "Give access instead",
 			session: "Session ID",
 			sessionWhat: "A session UUID, or a link containing /w/…/UUID",
 			sessionNamed: (name: string) => `Session: ${name}`,
@@ -147,20 +165,21 @@ export const words = chronicle.messages(
 			invalid: "Enter a session UUID or a session link.",
 			notSession: "This link is to a workspace. Open the session and copy its link.",
 			listed: "This session is already listed. Change it in the list above.",
-			confirmTitle: (name: string) => `Change access for ${name}?`,
-			confirmAll:
-				"The session's existing history will also be archived and synced as readable plaintext. Existing copies and Git history cannot be erased.",
+			confirmTitle: (name: string) => `Change access for “${name}”?`,
+			confirmNew: "New messages in this session will be archived.",
+			confirmAll: "This session's existing history and new messages will be archived.",
 			confirmRead:
-				"Warning: the main agent of this session will be able to search every archived message of all sessions and devices. What it finds is sent to the model it uses. Allow this only for a session you trust.",
+				"This session's main agent will be able to search every archived message of all sessions and devices. What it finds is sent to the model it uses. Allow this only for a session you trust.",
 			confirm: "Allow",
-			forget: "Never archive this session…",
-			forgetTitle: (name: string) => `Never archive ${name}?`,
+			forgetHeading: "Permanent exclusion",
+			forgetNote: "Applies to the session entered above, including sessions not listed.",
+			forget: "Never archive this session",
+			forgetTitle: (name: string) => `Never archive “${name}”?`,
 			forgetText:
-				"This device will permanently stop archiving this session, even when global defaults are enabled. Its messages are removed from the search index, and synced devices are told to clear them. Existing Git backup history cannot be erased.",
+				"This cannot be undone. This device permanently stops archiving the session, removes its messages from the search index, and tells synced devices to clear them. Existing copies and Git history cannot be erased.",
 			forgetAct: "Never archive",
-			search: "Search the archive",
-			searchNote:
-				"Finds messages containing every word. Results are old messages shown as plain text and are not sent to any agent.",
+			forgotten: "The session is permanently excluded.",
+			searchNote: "Finds messages containing every word. Your searches are not sent to any agent.",
 			query: "Keywords",
 			queryHint: "Separate words with spaces",
 			deviceFilter: "Device (optional)",
@@ -174,91 +193,108 @@ export const words = chronicle.messages(
 				`${role} · ${formatTime(at, WHEN)} · ${device} · ${session}`,
 			unnamed: (id: string) => `Session ${id}`,
 			around: "Show surrounding messages",
+			aroundHide: "Hide surrounding messages",
 			aroundTitle: "Surrounding messages",
+			match: "Match",
 			gone: "This message is no longer in the index.",
 		},
 		"zh-Hans": {
 			ownerOnly: "仅 owner 可以管理档案。",
 			loading: "正在读取…",
+			cancel: "取消",
+			saving: "正在保存…",
+			changed: "设置已在别处更改，本次未保存。请核对当前设置后重试。",
+			expired: "设置已改变，原确认已取消。请核对当前设置。",
+			refresh: "刷新状态",
+			readFailed: "状态读取失败",
+			readAt: (at: number) => `以下为 ${formatTime(at, WHEN)} 的状态`,
 			statusLabel: "状态",
 			disabled: "未初始化",
 			ready: "就绪",
 			syncing: "正在同步",
 			error: "出现问题",
-			setup: "请按 README 完成初始化，然后重启 Pi Roam。",
+			homesOnline: "Homes 在线",
+			homesUnknown: "Homes · 在线状态未知",
+			homesAttention: "Homes · 需要处理",
+			homesDelayed: "Homes · 同步延迟",
+			setup: "请按插件目录中的 configuration.md 完成初始化，然后重启 Pi Roam。",
 			transportLabel: "同步方式",
 			transportHomes: "Homes 服务",
 			transportGithub: "GitHub（旧模式）",
 			transportFolder: "本地目录（旧模式）",
-			homesOnlineNote: "实时连接在线",
-			homesOfflineNote: "当前离线，使用本机缓存",
-			homesSyncingNote: "正在与 Homes 服务同步",
-			homesErrorNote: "连接异常，使用本机缓存",
-			homesDefaultNote: "经 Homes 服务同步并缓存在本机",
 			device: "本机设备",
-			noDevice: "未设置",
 			pending: "待同步",
 			queue: "离线队列",
 			queueEmpty: "已清空",
-			queueCount: (count: number) => `${formatNumber(count)} 条`,
-			queuePendingNote: "暂存本机，恢复连接后自动补发",
-			queueEmptyNote: "本机改动已全部发出",
+			queuePendingNote: "暂存在本机，连接后自动发送。",
+			queueEmptyNote: "本机改动已全部发出。",
+			waiting: (count: number) => `${formatNumber(count)} 条待上传`,
 			filtered: "跳过疑似含凭据的消息（本机）",
 			count: (count: number) => formatNumber(count),
 			lastSync: "上次同步",
 			never: "从未同步",
 			at: (at: number) => formatTime(at, WHEN),
-			lagNone: "等待首次同步",
-			lagUnderMinute: "同步延迟 < 1 分钟",
-			lagMinutes: (minutes: number) => `同步延迟约 ${formatNumber(minutes)} 分钟`,
-			lagHours: (hours: number) => `同步延迟约 ${formatNumber(hours)} 小时`,
-			lagDays: (days: number) => `同步延迟约 ${formatNumber(days)} 天`,
+			syncedAt: (at: number) => `${formatTime(at, WHEN)} 同步`,
+			syncedNow: "刚刚同步",
+			syncedMinutes: (minutes: number) => `${formatNumber(minutes)} 分钟前同步`,
+			syncedHours: (hours: number) => `${formatNumber(hours)} 小时前同步`,
+			syncedDays: (days: number) => `${formatNumber(days)} 天前同步`,
+			joined: (first: string, second: string) => `${first} · ${second}`,
+			sync: "立即同步",
+			syncNote: "立即同步会清除已有的拒收提示，不会重新提交被拒的内容。如需重新提交，请用“重试未完成会话”。",
+			backupNote: "备份在 Homes 主机上单独运行，此处不显示备份状态。",
 			devicesHeading: "设备状态",
 			devicesSummary: (online: number, total: number) => `共 ${formatNumber(total)} 台设备，${formatNumber(online)} 台在线`,
 			noDevices: "暂未获取到设备状态。",
 			selfTag: "本机",
 			online: "在线",
 			offline: "离线",
+			unknown: "未知",
 			lastSeenAt: (at: number) => `最近在线：${formatTime(at, WHEN)}`,
-			neverSeen: "从未在线",
-			refresh: "刷新",
-			sync: "立即同步",
-			defaultsHeading: "全局默认授权",
-			defaultsNote:
-				"适用于仅自己使用的单人实例，包含所有工作区中默认继承权限的普通主会话；不含已授权给他人或群组、有有效邀请、已归档、已删除及永久禁录的会话。下方单独列出的会话优先于全局默认。",
-			globalArchive: "默认归档",
-			globalArchiveWhat: "归档符合条件会话的历史和后续消息；与默认检索相互独立。开启时会启动会话进程，不会发送消息。",
-			globalRead: "默认检索全部档案",
-			globalReadWhat: "允许符合条件会话的主代理检索所有设备、所有会话的归档消息；与默认归档相互独立。",
-			globalArchiveTitle: "开启全局默认归档？",
-			globalArchiveConfirm:
-				"将启动符合条件的会话进程，补录历史并同步后续消息，不会向模型提问。归档内容会以可读明文保存与备份，过滤可能遗漏敏感信息，已有副本和 Git 历史无法抹除。请先在下方排除敏感会话（全局未开时也可先排除）。默认归档与默认检索相互独立，不会自动开放检索。",
-			globalReadTitle: "开启全局默认检索？",
-			globalReadConfirm:
-				"所有符合条件的主会话（含今后新建的会话）都能检索各设备的全部档案，结果会发送给各自使用的模型。下方单独设置的权限优先。",
-			enable: "开启",
-			progress: "扫描进度",
+			neverSeen: "暂无在线记录",
+			foldSearch: "搜索档案",
+			foldSessions: "会话授权与排除",
+			foldSync: "同步与设备",
+			foldAdvanced: "高级设置",
+			sessionsCount: (count: number) => `${formatNumber(count)} 个单独设置`,
+			accessSummary: (archive: boolean, read: boolean) => `自动归档：${archive ? "开" : "关"} · 主代理检索：${read ? "开" : "关"}`,
+			enable: "启用编年史",
+			enableTitle: "在本机启用编年史？",
+			enableAct: "启用",
+			enableFirst: "先排除敏感会话",
+			enableArchive: "自动补录本机已有对话，持续收录新消息。补录不会向模型提问。",
+			enableRead: "主代理可以检索各设备已同步的档案。检索结果会发送给当前会话使用的模型。",
+			scope: "仅适用于本机私人主会话，包括新会话。共享、有有效邀请、已归档或永久禁录的会话除外。单独设置优先。",
+			enableLater: "启用后可在“高级设置”中分别关闭。",
+			storedHomes:
+				"内容以可读明文保存在本机和 Homes 服务，配置了备份时也会写入备份。过滤可能遗漏敏感信息，已有副本和 Git 历史无法抹除。",
+			storedLegacy:
+				"内容加密后同步到已配置的仓库或目录，持有恢复密钥的设备都能读取。过滤可能遗漏敏感信息，已有副本和 Git 历史无法抹除。",
+			globalArchive: "自动归档",
+			globalArchiveWhat: "收录已有历史和新消息。",
+			globalRead: "允许主代理检索",
+			globalReadWhat: "可检索所有设备的档案。",
+			globalArchiveTitle: "开启自动归档？",
+			globalReadTitle: "允许主代理检索？",
+			turnOn: "开启",
+			scanHeading: "历史补录",
+			progress: "扫描进度（会话）",
 			progressRunning: "正在扫描…",
 			progressFailedValue: (failed: number) => `${formatNumber(failed)} 个失败`,
 			progressPair: (done: number, total: number) => `${formatNumber(done)} / ${formatNumber(total)}`,
-			progressRunningNote: "正在启动会话进程补录历史或重试未完成提交。",
+			progressRunningNote: "正在补录历史或重试未完成的提交。",
 			progressRunningFailed: (failed: number) => `正在扫描会话，已有 ${formatNumber(failed)} 个失败。`,
-			progressFailedNote: (failed: number) => `有 ${formatNumber(failed)} 个会话未完成（含提交被拒的会话），可重试未完成会话。`,
-			progressUnfinishedNote: "仍有未完成会话（含提交被拒的会话），可点击重试继续扫描。",
-			progressDoneNote: "本轮扫描已完成。",
-			progressEmptyNote: "暂未发现待扫描的会话。",
+			progressFailedNote: (failed: number) => `有 ${formatNumber(failed)} 个会话未完成（含提交被拒的会话）。`,
+			progressUnfinishedNote: "仍有未完成的会话（含提交被拒的会话）。",
+			progressDoneNote: "本轮扫描已完成。待上传的数量见“同步与设备”。",
 			retryScan: "重试未完成会话",
 			rescan: "重新扫描",
-			grants: "会话授权",
-			grantsNote:
-				"未列出的会话不会归档，也不能检索。开启全局默认前，也可在下方先添加并排除敏感会话。开启归档时会启动会话进程，不会发送消息。",
-			grantsDefaultsNote:
-				"下方列出的会话优先于全局默认。设为“暂停”且关闭检索即可排除该会话；点开会话可恢复继承全局默认或永久禁录。",
-			noGrants: "尚未授权任何会话。",
-			noGrantsDefaults: "暂无单独设置的会话，符合条件的会话按上方全局默认生效。",
+			grantsNote: "未列出的会话不归档，也不能检索。",
+			grantsDefaultsNote: "未列出的会话按“高级设置”处理。",
+			noGrants: "没有单独设置的会话。",
 			grantLine: (archive: string, read: string) => `${archive} · ${read}`,
-			grantExcluded: (archive: string, read: string) => `已排除 · ${archive} · ${read}`,
-			readOn: "可检索全部档案",
+			excluded: "已排除",
+			readOn: "可检索",
 			readOff: "不可检索",
 			archive: "归档",
 			off: "暂停",
@@ -268,15 +304,13 @@ export const words = chronicle.messages(
 			newWhat: "归档授权之后的消息，不附带会话标题。",
 			allWhat: "归档该会话已有的历史和之后的消息。",
 			read: "检索全部档案",
-			readWhat: "允许该会话的主代理读取所有设备、所有会话的归档消息。",
-			inherit: "恢复继承全局默认",
-			inheritTitle: (name: string) => `恢复“${name}”继承全局默认？`,
-			inheritArchive:
-				"恢复后将按全局默认以可读明文归档并同步该会话的全部历史和后续消息（已有副本和 Git 历史无法抹除），并启动会话工作进程，不会向模型发送消息。",
-			inheritAct: "恢复继承",
+			readWhat: "允许该会话的主代理检索所有设备的档案。",
+			inherit: "恢复按高级设置处理",
+			inheritTitle: (name: string) => `让“${name}”按高级设置处理？`,
+			inheritAct: "恢复",
 			add: "添加会话",
-			addDefaultsNote:
-				"全局默认未开启时也可先排除敏感会话：粘贴会话链接或 ID，保持“暂停”并关闭检索后点击“排除此会话”。排除不会删除已有档案。",
+			addNote: "排除后停止归档和检索，已归档的内容保留。",
+			customize: "改为单独授权",
 			session: "会话 ID",
 			sessionWhat: "会话 UUID，或包含 /w/…/UUID 的链接",
 			sessionNamed: (name: string) => `会话：${name}`,
@@ -287,17 +321,19 @@ export const words = chronicle.messages(
 			notSession: "此链接指向工作区。请打开会话后复制链接。",
 			listed: "此会话已在列表中，请在上方列表修改。",
 			confirmTitle: (name: string) => `更改“${name}”的授权？`,
-			confirmAll: "该会话已有的全部历史也会以可读明文归档并同步，已有副本和 Git 历史无法抹除。",
-			confirmRead:
-				"警告：该会话的主代理将可以检索所有设备、所有会话的全部归档消息，检索到的内容会发送给它使用的模型。请仅授权给信任的会话。",
+			confirmNew: "将归档该会话之后的新消息。",
+			confirmAll: "将归档该会话的全部历史和之后的消息。",
+			confirmRead: "该会话的主代理将可以检索所有设备、所有会话的归档消息，查到的内容会发送给它使用的模型。请仅授权给信任的会话。",
 			confirm: "允许",
-			forget: "永久禁录此会话…",
+			forgetHeading: "永久禁录",
+			forgetNote: "对上方填写的会话生效，未列出的会话也可以禁录。",
+			forget: "永久禁录此会话",
 			forgetTitle: (name: string) => `永久禁录“${name}”？`,
 			forgetText:
-				"本机将永久停止归档此会话，开启全局默认也不会再录；同时从查询索引清除并通知其他设备同步清除。已有的 Git 备份历史无法抹除。",
+				"此操作无法撤销。本机将永久停止归档此会话，从检索中移除它的消息，并通知其他设备清除。已有副本和 Git 历史无法抹除。",
 			forgetAct: "永久禁录",
-			search: "搜索档案",
-			searchNote: "查找包含全部关键词的消息。结果是以纯文本显示的历史消息，不会发送给任何代理。",
+			forgotten: "已永久禁录该会话。",
+			searchNote: "查找包含全部关键词的消息。你的搜索不会发送给任何代理。",
 			query: "关键词",
 			queryHint: "多个词用空格分隔",
 			deviceFilter: "设备（可选）",
@@ -311,7 +347,9 @@ export const words = chronicle.messages(
 				`${role} · ${formatTime(at, WHEN)} · ${device} · ${session}`,
 			unnamed: (id: string) => `会话 ${id}`,
 			around: "查看前后消息",
+			aroundHide: "收起前后消息",
 			aroundTitle: "前后消息",
+			match: "命中",
 			gone: "索引中已没有这条消息。",
 		},
 	},
@@ -323,6 +361,41 @@ type Manage = NonNullable<Props["held"]["can"]["manage"]>;
 type Query = NonNullable<Props["held"]["can"]["query"]>;
 type Message = Static<typeof Results>["messages"][number];
 type Access = Omit<Grant, "session">;
+type Tone = "good" | "busy" | "muted" | "warning" | "error";
+type FoldId = "search" | "sessions" | "sync" | "advanced";
+/** 发起操作的位置，用于决定结果显示在哪里。除列出的名称外，均为已列出会话的 ID。 */
+const PLACES = ["enable", "scan", "sync", "advanced", "rescan", "add"] as const;
+type Place = (typeof PLACES)[number] | (string & {});
+const isSession = (at: Place) => !PLACES.some((place) => place === at);
+/** 所在的折叠区。首屏上的操作没有折叠区。 */
+const foldOf = (at: Place): FoldId | undefined => {
+	if (at === "enable" || at === "scan") return undefined;
+	if (at === "sync") return "sync";
+	return at === "advanced" || at === "rescan" ? "advanced" : "sessions";
+};
+/**
+ * 一次操作的结果，同一时间只显示一条。`changed` 为写入前发现设置已改变，`expired` 为等待确认时发现，
+ * `forgotten` 为未列出的会话已禁录。
+ */
+type Notice = { readonly at: Place } & (
+	| { readonly kind: "changed" | "expired" | "forgotten" }
+	| { readonly kind: "failed"; readonly error: string }
+);
+/** 提示确认已失效。不传 `kind` 时清除提示。 */
+type Notify = (at: Place, kind: "expired" | undefined) => void;
+type Edit = {
+	readonly at: Place;
+	/** 最新设置是否仍与用户看到的一致。省略时不核对，用于不改动授权的操作。 */
+	readonly still?: (latest: Overview) => boolean;
+	readonly act: (ctx: Context, latest: Overview | undefined) => Promise<Overview>;
+	/** 关闭确认。写入成功或设置已改变时调用，失败时保留确认以便重试。 */
+	readonly close?: () => void;
+	/** 写入成功后与新状态同时生效。发起操作的组件此时可能已收起。 */
+	readonly done?: () => void;
+	readonly told?: "forgotten";
+};
+/** 唯一的写入途径。同一时间只进行一次写入，结果由设置页保存，不随发起操作的组件消失。 */
+type Write = (edit: Edit) => void;
 
 const MODES = ["off", "new", "all"] as const;
 const MODE_NOTES = { off: "offWhat", new: "newWhat", all: "allWhat" } as const;
@@ -358,6 +431,58 @@ function lagOf(lastSync: number, now: number): LagInfo {
 	return { kind: "delayed", unit: "day", value: Math.floor(elapsed / (24 * 60 * MINUTE_MS)) };
 }
 
+/** 两项都关闭，也没有会话获得授权。只排除过会话时仍算尚未启用。 */
+const isUnused = ({ defaults, grants }: Overview) =>
+	!defaults.archive && !defaults.read && grants.every(({ archive, read }) => archive === "off" && !read);
+const isUnfinished = ({ total, done, failed }: Progress) => failed > 0 || (total > 0 && done < total);
+/**
+ * 设备名单是否可以当作实时状态。名单取自最近一次与服务端的通信，出错或延迟后可能已过时。
+ * 本机未显示在线时也无法判断，因为实时连接在首次同步完成后才建立。
+ */
+const isLive = ({ devices, device, lastSync, status }: Overview, now: number) =>
+	status !== "error" && lagOf(lastSync, now).kind === "fresh" && devices?.find((item) => item.device === device)?.online === true;
+const grantOf = ({ grants }: Overview, session: string) => grants.find((grant) => grant.session === session);
+const sameAccess = (one: Access | undefined, other: Access | undefined) =>
+	one?.archive === other?.archive && one?.read === other?.read;
+
+/**
+ * 全局权限适用于没有单独设置的会话，单独设置被移除会扩大适用范围。
+ * 只有原有设置都没有变化、新增的都是排除时，原确认才仍然有效。
+ */
+const keepsLimits = (before: readonly Grant[], after: readonly Grant[]) => {
+	const known = new Map(before.map((grant) => [grant.session, grant]));
+	const kept = after.filter((grant) => known.has(grant.session));
+	return (
+		kept.length === known.size &&
+		after.every((grant) => sameAccess(grant, known.get(grant.session) ?? { archive: "off", read: false }))
+	);
+};
+
+/**
+ * 等待确认的操作。`scope` 改变说明确认内容已过时，撤销后在 `at` 提示。确认全局权限时还须传入 `grants`，
+ * 并逐次与上一次显示的设置比较，确认期间新增的排除被移除时也会失效。
+ * 须放在设置改变后仍保留的组件中，否则提示会随组件消失。
+ */
+function useAsk<T>(at: Place, scope: string, notify: Notify, grants?: readonly Grant[]) {
+	const [asked, setAsked] = useState<{ readonly scope: string; readonly value: T; readonly grants: typeof grants }>();
+	const expired = asked !== undefined && (asked.scope !== scope || !keepsLimits(asked.grants ?? [], grants ?? []));
+	if (asked !== undefined && !expired && asked.grants !== grants) setAsked({ ...asked, grants });
+	useEffect(() => {
+		if (!expired) return;
+		setAsked(undefined);
+		notify(at, "expired");
+	}, [expired, at, notify]);
+	return {
+		value: expired ? undefined : asked?.value,
+		open: (value: T) => {
+			notify(at, undefined);
+			setAsked({ scope, value, grants });
+		},
+		close: () => setAsked(undefined),
+	};
+}
+type Ask<T> = ReturnType<typeof useAsk<T>>;
+
 export function ArchiveSettings({ held, readOnly }: Props) {
 	const { t } = useMessages(words);
 	const { manage, query } = held.can;
@@ -371,9 +496,16 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 	const { t } = useMessages(words);
 	const [overview, setOverview] = useState<Overview>();
 	const [now, setNow] = useState(() => Date.now());
+	const [failure, setFailure] = useState<string>();
 	const [manualPending, setManualPending] = useState(false);
+	const [open, setOpen] = useState<Partial<Record<FoldId, boolean>>>({});
+	const [addFocus, setAddFocus] = useState(0);
+	const [purges, setPurges] = useState(0);
+	const [notice, setNotice] = useState<Notice>();
+	const [saving, setSaving] = useState<Place>();
 	const reading = useAction(manage);
-	const syncing = useAction(manage);
+	const writing = useAction(manage);
+	const busy = useRef(false);
 	// 写操作和更新的读取都会推进序号，丢弃早先发出但晚到的状态响应，防止乱序覆盖。
 	const version = useRef(0);
 	const inFlight = useRef(0);
@@ -385,10 +517,22 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 			alive.current = false;
 		};
 	}, []);
+	const locked = useRef(readOnly);
+	useEffect(() => {
+		locked.current = readOnly;
+		if (readOnly) setNotice(undefined);
+	}, [readOnly]);
+	const notify = useCallback<Notify>((at, kind) => {
+		if (kind === undefined) return setNotice(undefined);
+		// 写入的结果比确认失效更重要，已有时保留。
+		if (!locked.current) setNotice((before) => (before !== undefined && before.kind !== "forgotten" ? before : { at, kind }));
+	}, []);
 	const wrote = useCallback((next: Overview) => {
 		version.current += 1;
 		setOverview(next);
 		setNow(Date.now());
+		setFailure(undefined);
+		setNotice(undefined);
 	}, []);
 	const { overlap } = reading;
 	const refresh = useCallback(
@@ -399,14 +543,15 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 			if (manual) {
 				manualFlight.current += 1;
 				setManualPending(true);
+				setNotice(undefined);
 			}
 			try {
-				await overlap(async (ctx) => {
-					const next = await manage.status({}, ctx);
-					if (!alive.current || version.current !== token) return;
-					setOverview(next);
-					setNow(Date.now());
-				});
+				const read = await overlap((ctx) => manage.status({}, ctx));
+				if (!alive.current || version.current !== token) return;
+				if (read.kind === "failed") return setFailure(read.error);
+				setOverview(read.value);
+				setNow(Date.now());
+				setFailure(undefined);
 			} finally {
 				inFlight.current -= 1;
 				if (manual) {
@@ -420,6 +565,46 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 	useEffect(() => {
 		void refresh();
 	}, [refresh]);
+	const write: Write = async ({ at, still, act, close, done, told }) => {
+		if (busy.current) return;
+		busy.current = true;
+		// 计入进行中的读取，写入期间不发起定期刷新。推进序号，丢弃写入前发出的读取。
+		inFlight.current += 1;
+		version.current += 1;
+		const token = version.current;
+		setSaving(at);
+		setNotice(undefined);
+		// 添加会话的输入框在写入后重新出现，不再自动获得焦点。
+		if (at === "add") setAddFocus(0);
+		let sent = false;
+		const result = await writing.run(async (ctx) => {
+			const latest = still && (await manage.status({}, ctx));
+			// 读取期间页面已关闭或变为只读，不再写入。
+			if (!alive.current || locked.current) return;
+			if (latest === undefined || still?.(latest)) {
+				sent = true;
+				const next = await act(ctx, latest);
+				close?.();
+				done?.();
+				wrote(next);
+				if (told !== undefined) setNotice({ at, kind: told });
+				return;
+			}
+			close?.();
+			// 读取期间另有更新的读取时，这份状态可能更旧，改为重新读取。
+			if (version.current === token) wrote(latest);
+			else void refresh();
+			setNotice({ at, kind: "changed" });
+		});
+		busy.current = false;
+		inFlight.current -= 1;
+		if (!alive.current) return;
+		setSaving(undefined);
+		if (result.kind !== "failed") return;
+		if (!locked.current) setNotice({ at, kind: "failed", error: result.error });
+		// 请求可能已经生效但没有收到回应，重新读取实际设置。
+		if (sent) void refresh();
+	};
 	const isHomes = overview?.transport === "homes";
 	const fastPolling = overview?.status === "syncing" || overview?.progress.running === true;
 	const pollInterval = fastPolling ? POLL_MS : isHomes ? HOMES_POLL_MS : undefined;
@@ -462,119 +647,369 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 	}, [pollInterval, refresh]);
 
 	const enabled = overview !== undefined && overview.device !== "";
-	const selfPresence = overview?.devices?.find((item) => item.device === overview.device);
-	const lag = overview === undefined ? { kind: "none" as const } : lagOf(overview.lastSync, now);
-	const lagText =
-		lag.kind === "none"
-			? t("lagNone")
-			: lag.unit === "underMinute"
-				? t("lagUnderMinute")
-				: lag.unit === "minute"
-					? t("lagMinutes", lag.value)
-					: lag.unit === "hour"
-						? t("lagHours", lag.value)
-						: t("lagDays", lag.value);
-	const homesNote =
-		overview?.status === "error"
-			? t("homesErrorNote")
-			: overview?.status === "syncing"
-				? t("homesSyncingNote")
-				: selfPresence === undefined
-					? t("homesDefaultNote")
-					: t(selfPresence.online ? "homesOnlineNote" : "homesOfflineNote");
-	const showDevices = overview !== undefined && (isHomes || overview.devices !== undefined);
+	const live = overview !== undefined && failure === undefined && isLive(overview, now);
+	const syncSummary = ({ pending, devices = [] }: Overview) => {
+		if (pending > 0) return t("waiting", pending);
+		return live ? t("devicesSummary", devices.filter((item) => item.online).length, devices.length) : undefined;
+	};
+	const unused = enabled && !readOnly && isUnused(overview);
+	// 放在入口之外：启用入口在别处获得授权后消失，提示仍须显示。
+	const enabling = useAsk<true>(
+		"enable",
+		JSON.stringify([unused, overview?.device, overview?.transport]),
+		notify,
+		overview?.grants,
+	);
+	// 所在区域已展开时在原处提示，否则显示在该区域的标题行下方。
+	const noticeBelow = (id: FoldId) =>
+		notice !== undefined && foldOf(notice.at) === id && open[id] !== true ? <NoticeLine notice={notice} /> : null;
+	const toggle = (id: FoldId) => (next: boolean) => {
+		if (id === "sessions") setAddFocus(0);
+		if (!next && notice !== undefined && foldOf(notice.at) === id) setNotice(undefined);
+		setOpen((before) => ({ ...before, [id]: next }));
+	};
+	const shared = { manage, readOnly, write, saving, notice, notify };
 	return (
-		<Stack align="stretch" gap="small">
-			{overview === undefined ? (
-				reading.error === undefined ? (
-					<RowNote>{t("loading")}</RowNote>
-				) : null
-			) : (
-				<>
-					<RowList>
-						<ValueRow data={{ "data-chronicle-status": overview.status }} label={t("statusLabel")} value={t(overview.status)} />
-						{overview.transport === undefined ? null : (
-							<ValueRow
-								data={{ "data-chronicle-transport": overview.transport }}
-								label={t("transportLabel")}
-								description={isHomes ? homesNote : undefined}
-								value={t(TRANSPORT_LABELS[overview.transport])}
-							/>
-						)}
-						<ValueRow label={t("device")} value={overview.device || t("noDevice")} />
-						{isHomes ? (
-							<ValueRow
-								data={{ "data-chronicle-queue": String(overview.pending) }}
-								Icon={overview.pending > 0 && (overview.status === "error" || lag.kind === "delayed") ? WarningIcon : undefined}
-								label={t("queue")}
-								description={t(overview.pending > 0 ? "queuePendingNote" : "queueEmptyNote")}
-								value={overview.pending === 0 ? t("queueEmpty") : t("queueCount", overview.pending)}
-							/>
-						) : (
-							<ValueRow label={t("pending")} value={t("count", overview.pending)} />
-						)}
-						<ValueRow label={t("filtered")} value={t("count", overview.filtered)} />
-						<ValueRow
-							data={isHomes ? { "data-chronicle-sync-lag": lag.kind } : undefined}
-							Icon={
-								isHomes && (lag.kind === "delayed" || (lag.kind === "none" && overview.status === "error"))
-									? WarningIcon
-									: undefined
-							}
-							label={t("lastSync")}
-							description={isHomes ? lagText : undefined}
-							value={overview.lastSync === 0 ? t("never") : t("at", overview.lastSync)}
-						/>
-					</RowList>
-					<ErrorLine text={overview.problem || undefined} />
-					{enabled ? null : <RowNote>{t("setup")}</RowNote>}
-				</>
-			)}
-			<Stack direction="row" gap="small" wrap="wrap">
-				<Button data-chronicle-refresh="" hierarchy="secondary" pending={manualPending} onClick={() => void refresh(true)}>
-					{t("refresh")}
-				</Button>
-				{enabled && !readOnly ? (
-					<Button
-						data-chronicle-sync=""
-						hierarchy="secondary"
-						disabled={overview.status === "syncing"}
-						pending={syncing.pending}
-						onClick={() => void syncing.run(async (ctx) => wrote(await manage.sync({}, ctx)))}
-					>
-						{t("sync")}
-					</Button>
-				) : null}
-			</Stack>
-			<ErrorLine text={syncing.error ?? reading.error} />
-			{showDevices ? <Devices devices={overview.devices ?? []} ownDevice={overview.device} /> : null}
-			{enabled ? (
-				<GlobalDefaults
-					defaults={overview.defaults}
-					manage={manage}
-					progress={overview.progress}
-					readOnly={readOnly}
-					wrote={wrote}
+		<div className={styles.groups}>
+			<div data-chronicle-status={overview?.status}>
+				<StatusLine
+					disabled={manualPending || saving !== undefined}
+					failed={failure !== undefined}
+					now={now}
+					overview={overview}
+					onRefresh={() => void refresh(true)}
 				/>
-			) : null}
+			</div>
+			<ErrorLine text={failure} />
+			<ErrorLine text={overview?.problem || undefined} />
+			{overview?.status === "disabled" ? <RowNote>{t("setup")}</RowNote> : null}
 			{enabled ? (
-				<Grants defaults={overview.defaults} grants={overview.grants} manage={manage} readOnly={readOnly} wrote={wrote} />
+				<>
+					<Attention {...shared} progress={overview.progress} />
+					{unused ? (
+						<Enable
+							{...shared}
+							ask={enabling}
+							overview={overview}
+							onExclude={() => {
+								setAddFocus((count) => count + 1);
+								setOpen((before) => ({ ...before, sessions: true }));
+							}}
+						/>
+					) : null}
+					{notice?.at === "enable" ? <NoticeLine notice={notice} /> : null}
+					{query === undefined ? null : (
+						<SearchFold
+							ownDevice={overview.device}
+							query={query}
+							stale={JSON.stringify([purges, overview.grants.map((grant) => grant.session)])}
+							open={open.search === true}
+							onChange={toggle("search")}
+						/>
+					)}
+					<SessionsFold
+						{...shared}
+						addFocus={addFocus}
+						overview={overview}
+						open={open.sessions === true}
+						onChange={toggle("sessions")}
+						onForgot={() => setPurges((count) => count + 1)}
+					/>
+					{noticeBelow("sessions")}
+					<Fold id="sync" title={t("foldSync")} summary={syncSummary(overview)} open={open.sync === true} onChange={toggle("sync")}>
+						{open.sync ? <SyncDetails {...shared} live={live} now={now} overview={overview} /> : null}
+					</Fold>
+					{noticeBelow("sync")}
+					<Fold
+						id="advanced"
+						title={t("foldAdvanced")}
+						summary={t("accessSummary", overview.defaults.archive, overview.defaults.read)}
+						open={open.advanced === true}
+						onChange={toggle("advanced")}
+					>
+						{open.advanced ? <Advanced {...shared} overview={overview} /> : null}
+					</Fold>
+					{noticeBelow("advanced")}
+				</>
 			) : null}
-			{enabled && query !== undefined ? (
-				<Search key={overview.grants.map((grant) => grant.session).join(",")} device={overview.device} query={query} />
-			) : null}
-		</Stack>
+		</div>
 	);
 }
 
-type DevicesProps = {
-	readonly devices: readonly DevicePresence[];
-	readonly ownDevice: string;
+type SharedProps = {
+	readonly manage: Manage;
+	readonly readOnly: boolean;
+	readonly write: Write;
+	/** 正在写入的位置。写入期间所有写操作均不可用。 */
+	readonly saving: Place | undefined;
+	readonly notice: Notice | undefined;
+	readonly notify: Notify;
 };
 
-function Devices({ devices, ownDevice }: DevicesProps) {
+function NoticeLine({ notice }: { readonly notice: Notice }) {
 	const { t } = useMessages(words);
-	const onlineCount = devices.filter((item) => item.online).length;
+	if (notice.kind === "forgotten")
+		return (
+			<output className={styles.line}>
+				<RowNote>{t("forgotten")}</RowNote>
+			</output>
+		);
+	return <ErrorLine text={notice.kind === "failed" ? notice.error : t(notice.kind)} />;
+}
+
+/** 行内确认。`data` 标明确认的是哪项操作。手机上可能出现在可见区域之外，因此出现时滚动到可见处，不移动焦点。 */
+function Ask({
+	data,
+	...props
+}: ComponentProps<typeof InlineConfirm> & { readonly data?: Readonly<Record<`data-${string}`, string>> }) {
+	const box = useRef<HTMLDivElement>(null);
+	useEffect(() => {
+		// 内容高于可见区域时，`nearest` 对齐顶部，从说明的开头显示。
+		box.current?.scrollIntoView({ block: "nearest" });
+	}, []);
+	return (
+		<div ref={box} {...data}>
+			<InlineConfirm {...props} />
+		</div>
+	);
+}
+
+/** 各段说明各占一行，用于确认内容。 */
+function Lines({ texts }: { readonly texts: readonly (string | false)[] }) {
+	return texts
+		.filter((text) => text !== false)
+		.map((text) => (
+			<span className={styles.line} key={text}>
+				{text}
+			</span>
+		));
+}
+
+function useLagText(): (overview: Overview, now: number) => string {
+	const { t } = useMessages(words);
+	return ({ lastSync, transport }, now) => {
+		const lag = lagOf(lastSync, now);
+		if (lag.kind === "none") return t("never");
+		// 旧模式的页面不定期刷新，显示相对时间会逐渐失准。
+		if (transport !== "homes") return t("syncedAt", lastSync);
+		if (lag.unit === "underMinute") return t("syncedNow");
+		if (lag.unit === "minute") return t("syncedMinutes", lag.value);
+		return lag.unit === "hour" ? t("syncedHours", lag.value) : t("syncedDays", lag.value);
+	};
+}
+
+type StatusLineProps = {
+	readonly overview: Overview | undefined;
+	readonly now: number;
+	readonly failed: boolean;
+	readonly disabled: boolean;
+	readonly onRefresh: () => void;
+};
+
+function StatusLine({ overview, now, failed, disabled, onRefresh }: StatusLineProps) {
+	const { t } = useMessages(words);
+	const lagText = useLagText();
+	const stateOf = (): { readonly status: string; readonly tone: Tone; readonly when?: string } => {
+		if (overview === undefined)
+			return failed ? { status: t("readFailed"), tone: "error" } : { status: t("loading"), tone: "muted" };
+		if (failed) return { status: t("readFailed"), tone: "error", when: t("readAt", now) };
+		if (overview.status === "disabled") return { status: t("disabled"), tone: "muted" };
+		if (overview.device === "") return { status: t("error"), tone: "error" };
+		const synced = lagText(overview, now);
+		const when = overview.pending > 0 ? t("joined", synced, t("waiting", overview.pending)) : synced;
+		if (overview.status === "syncing") return { status: t("syncing"), tone: "busy", when };
+		const failing = overview.status === "error";
+		if (overview.transport !== "homes") return { status: t(overview.status), tone: failing ? "error" : "good", when };
+		if (failing) return { status: t("homesAttention"), tone: "warning", when };
+		if (lagOf(overview.lastSync, now).kind === "delayed") return { status: t("homesDelayed"), tone: "warning", when };
+		if (isLive(overview, now)) return { status: t("homesOnline"), tone: "good", when };
+		return { status: t("homesUnknown"), tone: "muted", when };
+	};
+	const { status, tone, when = "" } = stateOf();
+	return (
+		<SyncLine
+			device={overview?.device || t("selfTag")}
+			status={status}
+			when={when}
+			tone={tone}
+			refreshLabel={t("refresh")}
+			onRefresh={onRefresh}
+			disabled={disabled}
+		/>
+	);
+}
+
+function ProgressRow({ progress }: { readonly progress: Progress }) {
+	const { t } = useMessages(words);
+	const { running, total, done, failed } = progress;
+	const value =
+		running && total === 0 ? t("progressRunning") : total > 0 ? t("progressPair", done, total) : t("progressFailedValue", failed);
+	const description = running
+		? failed > 0
+			? t("progressRunningFailed", failed)
+			: t("progressRunningNote")
+		: failed > 0
+			? t("progressFailedNote", failed)
+			: t(isUnfinished(progress) ? "progressUnfinishedNote" : "progressDoneNote");
+	return (
+		<ValueRow
+			data={{ "data-chronicle-progress": running ? "running" : failed > 0 ? "failed" : "idle" }}
+			Icon={failed > 0 ? WarningIcon : undefined}
+			label={t("progress")}
+			description={description}
+			value={value}
+		/>
+	);
+}
+
+/** 补录进行中或未完成时显示在首屏，完成后移到高级设置。 */
+function Attention({ manage, readOnly, write, saving, notice, progress }: SharedProps & { readonly progress: Progress }) {
+	const { t } = useMessages(words);
+	const unfinished = !progress.running && isUnfinished(progress);
+	return (
+		<>
+			{progress.running || unfinished ? (
+				<RowList>
+					<ProgressRow progress={progress} />
+					{unfinished && !readOnly ? (
+						<ActionRow
+							Icon={RefreshIcon}
+							data={{ "data-chronicle-rescan": "" }}
+							disabled={saving !== undefined}
+							label={t("retryScan")}
+							onChoose={() => write({ at: "scan", act: (ctx) => manage.rescan({}, ctx) })}
+						/>
+					) : null}
+				</RowList>
+			) : null}
+			{notice?.at === "scan" ? <NoticeLine notice={notice} /> : null}
+		</>
+	);
+}
+
+type EnableProps = SharedProps & { readonly ask: Ask<true>; readonly overview: Overview; readonly onExclude: () => void };
+
+/** 尚未启用时的入口。确认后同时开启自动归档和检索，不改动已排除的会话。 */
+function Enable({ manage, write, saving, ask, overview, onExclude }: EnableProps) {
+	const { t } = useMessages(words);
+	const pending = saving !== undefined;
+	const { device, transport, grants } = overview;
+	const confirm = () =>
+		write({
+			at: "enable",
+			still: (latest) =>
+				isUnused(latest) && latest.device === device && latest.transport === transport && keepsLimits(grants, latest.grants),
+			act: (ctx) => manage.defaults({ archive: true, read: true }, ctx),
+			close: ask.close,
+		});
+	return (
+		<>
+			<RowList>
+				<ActionRow
+					Icon={HistoryIcon}
+					data={{ "data-homes-enable": "" }}
+					disabled={pending}
+					label={t("enable")}
+					onChoose={() => (ask.value ? ask.close() : ask.open(true))}
+				/>
+				{ask.value ? (
+					<ActionRow
+						Icon={VisibilityOffIcon}
+						data={{ "data-chronicle-exclude-first": "" }}
+						disabled={pending}
+						label={t("enableFirst")}
+						onChoose={onExclude}
+					/>
+				) : null}
+			</RowList>
+			{ask.value ? (
+				<Ask
+					title={t("enableTitle")}
+					text={
+						<Lines
+							texts={[
+								t("enableArchive"),
+								t(transport === "homes" ? "storedHomes" : "storedLegacy"),
+								t("enableRead"),
+								t("scope"),
+								t("enableLater"),
+							]}
+						/>
+					}
+					confirmLabel={t("enableAct")}
+					cancelLabel={t("cancel")}
+					disabled={pending}
+					onConfirm={confirm}
+					onCancel={ask.close}
+				/>
+			) : null}
+		</>
+	);
+}
+
+type DetailsProps = SharedProps & { readonly overview: Overview };
+
+type SyncDetailsProps = DetailsProps & { readonly now: number; readonly live: boolean };
+
+function SyncDetails({ manage, readOnly, write, saving, notice, overview, now, live }: SyncDetailsProps) {
+	const { t } = useMessages(words);
+	const lagText = useLagText();
+	const isHomes = overview.transport === "homes";
+	const lag = lagOf(overview.lastSync, now);
+	const late = isHomes && (lag.kind === "delayed" || (lag.kind === "none" && overview.status === "error"));
+	return (
+		<>
+			<RowList>
+				<ValueRow label={t("statusLabel")} value={t(overview.status)} />
+				{overview.transport === undefined ? null : (
+					<ValueRow
+						data={{ "data-chronicle-transport": overview.transport }}
+						label={t("transportLabel")}
+						value={t(TRANSPORT_LABELS[overview.transport])}
+					/>
+				)}
+				<ValueRow label={t("device")} value={overview.device} />
+				{isHomes ? (
+					<ValueRow
+						data={{ "data-chronicle-queue": String(overview.pending) }}
+						Icon={overview.pending > 0 && (overview.status === "error" || lag.kind === "delayed") ? WarningIcon : undefined}
+						label={t("queue")}
+						description={t(overview.pending > 0 ? "queuePendingNote" : "queueEmptyNote")}
+						value={overview.pending === 0 ? t("queueEmpty") : t("waiting", overview.pending)}
+					/>
+				) : (
+					<ValueRow label={t("pending")} value={t("count", overview.pending)} />
+				)}
+				<ValueRow
+					data={isHomes ? { "data-chronicle-sync-lag": lag.kind } : undefined}
+					Icon={late ? WarningIcon : undefined}
+					label={t("lastSync")}
+					description={isHomes && overview.lastSync > 0 ? lagText(overview, now) : undefined}
+					value={overview.lastSync > 0 ? t("at", overview.lastSync) : t("never")}
+				/>
+				<ValueRow label={t("filtered")} value={t("count", overview.filtered)} />
+				{readOnly ? null : (
+					<ActionRow
+						Icon={RefreshIcon}
+						data={{ "data-chronicle-sync": "" }}
+						disabled={overview.status === "syncing" || saving !== undefined}
+						label={t("sync")}
+						onChoose={() => write({ at: "sync", act: (ctx) => manage.sync({}, ctx) })}
+					/>
+				)}
+			</RowList>
+			{notice?.at === "sync" ? <NoticeLine notice={notice} /> : null}
+			{isHomes && !readOnly ? <RowNote>{t("syncNote")}</RowNote> : null}
+			{isHomes ? <RowNote>{t("backupNote")}</RowNote> : null}
+			{isHomes || overview.devices !== undefined ? <Devices live={live} overview={overview} /> : null}
+		</>
+	);
+}
+
+function Devices({ overview, live }: { readonly overview: Overview; readonly live: boolean }) {
+	const { t } = useMessages(words);
+	const { devices = [], device: own } = overview;
+	const seenOf = (item: DevicePresence) => (item.lastSeen === 0 ? t("neverSeen") : t("lastSeenAt", item.lastSeen));
 	return (
 		<>
 			<RowHeading>{t("devicesHeading")}</RowHeading>
@@ -582,25 +1017,15 @@ function Devices({ devices, ownDevice }: DevicesProps) {
 				<RowNote data={{ "data-chronicle-devices": "empty" }}>{t("noDevices")}</RowNote>
 			) : (
 				<>
-					<RowNote>{t("devicesSummary", onlineCount, devices.length)}</RowNote>
+					{live ? <RowNote>{t("devicesSummary", devices.filter((item) => item.online).length, devices.length)}</RowNote> : null}
 					<RowList data={{ "data-chronicle-devices": "" }}>
 						{devices.map((item) => (
 							<ValueRow
 								key={item.device}
 								data={{ "data-chronicle-device-item": item.device, "data-online": String(item.online) }}
-								label={
-									<span className={styles.deviceLabel}>
-										<span className={styles.deviceName}>{item.device}</span>
-										{item.device === ownDevice ? <span className={styles.selfBadge}>{t("selfTag")}</span> : null}
-									</span>
-								}
-								description={item.lastSeen === 0 ? t("neverSeen") : t("lastSeenAt", item.lastSeen)}
-								value={
-									<span className={item.online ? styles.statusOnline : styles.statusOffline}>
-										<span aria-hidden="true" className={styles.statusDot} />
-										{t(item.online ? "online" : "offline")}
-									</span>
-								}
+								label={<span className={styles.wrap}>{item.device}</span>}
+								description={item.device === own ? t("joined", t("selfTag"), seenOf(item)) : seenOf(item)}
+								value={t(live ? (item.online ? "online" : "offline") : "unknown")}
 							/>
 						))}
 					</RowList>
@@ -610,540 +1035,616 @@ function Devices({ devices, ownDevice }: DevicesProps) {
 	);
 }
 
-type GlobalDefaultsProps = {
-	readonly defaults: Defaults;
-	readonly progress: Progress;
-	readonly manage: Manage;
-	readonly readOnly: boolean;
-	readonly wrote: (next: Overview) => void;
-};
-
-function GlobalDefaults({ defaults, progress, manage, readOnly, wrote }: GlobalDefaultsProps) {
+function Advanced({ manage, readOnly, write, saving, notice, notify, overview }: DetailsProps) {
 	const { t } = useMessages(words);
-	const action = useAction(manage);
-	const rescanning = useAction(manage);
-	const [asked, setAsked] = useState<Defaults>();
-	const change = (next: Defaults) => {
-		if ((next.archive && !defaults.archive) || (next.read && !defaults.read)) return setAsked(next);
-		void action.run(async (ctx) => wrote(await manage.defaults(next, ctx)));
-	};
-	const unfinished = progress.failed > 0 || (progress.total > 0 && progress.done < progress.total);
-	const showProgress = defaults.archive || progress.running || progress.total > 0 || progress.failed > 0;
-	const showRescan = !readOnly && (defaults.archive || unfinished);
-	const percent = progress.total > 0 ? Math.min(100, Math.max(0, Math.round((progress.done / progress.total) * 100))) : 0;
-	const progressValue =
-		progress.running && progress.total === 0
-			? t("progressRunning")
-			: progress.total > 0
-				? t("progressPair", progress.done, progress.total)
-				: progress.failed > 0
-					? t("progressFailedValue", progress.failed)
-					: t("count", 0);
-	const progressDescription = progress.running
-		? progress.failed > 0
-			? t("progressRunningFailed", progress.failed)
-			: t("progressRunningNote")
-		: progress.failed > 0
-			? t("progressFailedNote", progress.failed)
-			: unfinished
-				? t("progressUnfinishedNote")
-				: progress.total > 0
-					? t("progressDoneNote")
-					: t("progressEmptyNote");
-	const enablesArchive = Boolean(asked?.archive && !defaults.archive);
-	const enablesRead = Boolean(asked?.read && !defaults.read);
+	const pending = saving !== undefined;
+	const { defaults, device, grants, progress, transport } = overview;
+	const ask = useAsk<keyof Defaults>(
+		"advanced",
+		JSON.stringify([defaults.archive, defaults.read, device, transport, readOnly]),
+		notify,
+		grants,
+	);
+	// 写入时以最新状态为准，不改动另一项。
+	const set = (field: keyof Defaults, on: boolean) =>
+		write({
+			at: "advanced",
+			still: (latest) =>
+				latest.device === device &&
+				latest.transport === transport &&
+				latest.defaults.archive === defaults.archive &&
+				latest.defaults.read === defaults.read &&
+				// 关闭只会缩小权限，不受单独设置影响。
+				(!on || keepsLimits(grants, latest.grants)),
+			act: (ctx, latest) => manage.defaults({ ...(latest?.defaults ?? defaults), [field]: on }, ctx),
+			close: ask.close,
+		});
+	const pick = (field: keyof Defaults) =>
+		readOnly
+			? undefined
+			: (on: boolean) => {
+					if (on) return ask.open(field);
+					ask.close();
+					set(field, false);
+				};
+	const unfinished = isUnfinished(progress);
+	const settled = !progress.running && !unfinished && progress.total > 0;
 	return (
 		<>
-			<RowHeading>{t("defaultsHeading")}</RowHeading>
-			<RowNote>{t("defaultsNote")}</RowNote>
+			<RowNote>{t("scope")}</RowNote>
 			<RowList>
 				<SwitchRow
 					checked={defaults.archive}
 					data={{ "data-chronicle-global-archive": "" }}
-					disabled={action.pending}
+					disabled={pending}
 					label={t("globalArchive")}
 					description={t("globalArchiveWhat")}
-					onChange={readOnly ? undefined : (archive) => change({ ...defaults, archive })}
+					onChange={pick("archive")}
 				/>
 				<SwitchRow
 					checked={defaults.read}
 					data={{ "data-chronicle-global-read": "" }}
-					disabled={action.pending}
-					Icon={WarningIcon}
+					disabled={pending}
 					label={t("globalRead")}
 					description={t("globalReadWhat")}
-					onChange={readOnly ? undefined : (read) => change({ ...defaults, read })}
+					onChange={pick("read")}
 				/>
-				{showProgress ? (
-					<ValueRow
-						data={{ "data-chronicle-progress": progress.running ? "running" : progress.failed > 0 ? "failed" : "idle" }}
-						Icon={progress.failed > 0 ? WarningIcon : undefined}
-						label={t("progress")}
-						description={progressDescription}
-						value={progressValue}
-					/>
-				) : null}
 			</RowList>
-			{showProgress && progress.total > 0 ? (
-				<div
-					aria-label={t("progress")}
-					aria-valuemax={progress.total}
-					aria-valuemin={0}
-					aria-valuenow={Math.min(progress.done, progress.total)}
-					className={styles.progressTrack}
-					role="progressbar"
-				>
-					<div
-						className={
-							!progress.running && progress.failed > 0 ? `${styles.progressFill} ${styles.progressFillFailed}` : styles.progressFill
-						}
-						style={{ inlineSize: `${percent}%` }}
-					/>
-				</div>
-			) : null}
-			{showRescan ? (
-				<div className={styles.actions}>
-					<Button
-						data-chronicle-rescan=""
-						disabled={progress.running}
-						hierarchy="secondary"
-						pending={rescanning.pending}
-						onClick={() => void rescanning.run(async (ctx) => wrote(await manage.rescan({}, ctx)))}
-					>
-						{t(unfinished ? "retryScan" : "rescan")}
-					</Button>
-				</div>
-			) : null}
-			<ErrorLine text={rescanning.error ?? action.error} />
-			{asked === undefined ? null : (
-				<ConfirmSheet
-					title={t(enablesRead ? "globalReadTitle" : "globalArchiveTitle")}
+			{ask.value === undefined ? null : (
+				<Ask
+					key={ask.value}
+					data={{ "data-chronicle-global-confirm": ask.value }}
+					title={t(ask.value === "archive" ? "globalArchiveTitle" : "globalReadTitle")}
 					text={
-						<>
-							{enablesArchive ? <span>{t("globalArchiveConfirm")} </span> : null}
-							{enablesRead ? <strong>{t("globalReadConfirm")}</strong> : null}
-						</>
-					}
-					act={t("enable")}
-					danger={enablesRead}
-					data={{ "data-chronicle-global-confirm": "" }}
-					onConfirm={async (ctx) => wrote(await manage.defaults(asked, ctx))}
-					onClose={() => setAsked(undefined)}
-				/>
-			)}
-		</>
-	);
-}
-
-const GRANT_SHEET = "grant";
-
-type GrantsProps = {
-	readonly defaults: Defaults;
-	readonly grants: readonly Grant[];
-	readonly manage: Manage;
-	readonly readOnly: boolean;
-	readonly wrote: (next: Overview) => void;
-};
-
-function Grants({ defaults, grants, manage, readOnly, wrote }: GrantsProps) {
-	const { t } = useMessages(words);
-	const nameOf = useSessionNames(grants.map((grant) => grant.session));
-	const sheet = useSheet();
-	const [picked, setPicked] = useState<Grant>();
-	const hasDefaults = defaults.archive || defaults.read;
-	// 禁录或恢复继承后该会话会从列表中消失，此时沿用打开时的授权，直到确认框和面板依次关闭。
-	const shown = grants.find((grant) => grant.session === picked?.session) ?? picked;
-	return (
-		<>
-			<RowHeading>{t("grants")}</RowHeading>
-			<RowNote>{t(hasDefaults ? "grantsDefaultsNote" : "grantsNote")}</RowNote>
-			{grants.length === 0 ? <RowNote>{t(hasDefaults ? "noGrantsDefaults" : "noGrants")}</RowNote> : null}
-			<RowList>
-				{grants.map((grant) => {
-					const excluded = grant.archive === "off" && !grant.read;
-					return (
-						<ValueRow
-							key={grant.session}
-							data={{ "data-chronicle-grant": grant.session }}
-							label={nameOf(grant.session)}
-							description={t(excluded ? "grantExcluded" : "grantLine", t(grant.archive), t(grant.read ? "readOn" : "readOff"))}
-							onChoose={
-								readOnly
-									? undefined
-									: () => {
-											setPicked(grant);
-											sheet.open(GRANT_SHEET);
-										}
+						<Lines
+							texts={
+								ask.value === "archive"
+									? [t("enableArchive"), t(transport === "homes" ? "storedHomes" : "storedLegacy")]
+									: [t("enableRead")]
 							}
 						/>
-					);
-				})}
-			</RowList>
-			{shown !== undefined && sheet.isOpen(GRANT_SHEET) ? (
-				<SheetFrame title={nameOf(shown.session)} onClose={sheet.close}>
-					<GrantEditor
-						defaults={defaults}
-						grant={shown}
-						manage={manage}
-						name={nameOf(shown.session)}
-						wrote={wrote}
-						onClose={sheet.close}
-					/>
-				</SheetFrame>
+					}
+					confirmLabel={t("turnOn")}
+					cancelLabel={t("cancel")}
+					disabled={pending}
+					onConfirm={() => ask.value && set(ask.value, true)}
+					onCancel={ask.close}
+				/>
+			)}
+			{notice?.at === "advanced" ? <NoticeLine notice={notice} /> : null}
+			{settled || defaults.archive ? (
+				<>
+					<RowHeading>{t("scanHeading")}</RowHeading>
+					<RowList>
+						{settled ? <ProgressRow progress={progress} /> : null}
+						{defaults.archive && !readOnly ? (
+							<ActionRow
+								Icon={RefreshIcon}
+								data={{ "data-chronicle-rescan-all": "" }}
+								disabled={progress.running || unfinished || pending}
+								label={t("rescan")}
+								onChoose={() => write({ at: "rescan", act: (ctx) => manage.rescan({}, ctx) })}
+							/>
+						) : null}
+					</RowList>
+					{notice?.at === "rescan" ? <NoticeLine notice={notice} /> : null}
+				</>
 			) : null}
-			{readOnly ? null : <AddGrant grants={grants} manage={manage} wrote={wrote} />}
 		</>
 	);
 }
 
-type GrantEditorProps = {
-	readonly defaults: Defaults;
-	readonly grant: Grant;
-	readonly name: string;
-	readonly manage: Manage;
-	readonly wrote: (next: Overview) => void;
-	readonly onClose: () => void;
-};
+type FoldProps = { readonly open: boolean; readonly onChange: (open: boolean) => void };
+type Draft = { readonly input: string; readonly access: Access; readonly customized: boolean };
 
-function GrantEditor({ defaults, grant, name, manage, wrote, onClose }: GrantEditorProps) {
+const NO_DRAFT: Draft = { input: "", access: NO_ACCESS, customized: false };
+
+type SessionsFoldProps = SharedProps &
+	FoldProps & { readonly overview: Overview; readonly addFocus: number; readonly onForgot: () => void };
+
+/** 草稿保存在折叠区之外，收起后再展开仍可继续填写。 */
+function SessionsFold({ open, onChange, addFocus, onForgot, ...shared }: SessionsFoldProps) {
 	const { t } = useMessages(words);
-	const action = useAction(manage);
-	const [asked, setAsked] = useState<Grant>();
-	const [inheriting, setInheriting] = useState(false);
-	const [forgetting, setForgetting] = useState(false);
-	const inherited = useRef(false);
-	const forgotten = useRef(false);
-	const inheritedAccess: Access = { archive: defaults.archive ? "all" : "off", read: defaults.read };
-	const change = (access: Access) => {
-		const next = { ...grant, ...access };
-		if (widens(grant, next)) return setAsked(next);
-		void action.run(async (ctx) => wrote(await manage.grant(next, ctx)));
-	};
-	const askInherit = () => {
-		if (action.pending) return;
-		if (widens(grant, inheritedAccess)) return setInheriting(true);
-		void action
-			.run(async (ctx) => wrote(await manage.inherit({ session: grant.session }, ctx)))
-			.then((result) => {
-				if (result.kind === "done") onClose();
-			});
-	};
+	const [draft, setDraft] = useState(NO_DRAFT);
+	const { grants } = shared.overview;
 	return (
-		<Stack align="stretch" gap="small">
+		<Fold
+			id="sessions"
+			title={t("foldSessions")}
+			summary={grants.length > 0 ? t("sessionsCount", grants.length) : undefined}
+			open={open}
+			onChange={onChange}
+		>
+			{open ? (
+				<>
+					<Grants {...shared} onForgot={onForgot} />
+					{shared.readOnly ? null : <AddGrant {...shared} draft={draft} focus={addFocus} onDraft={setDraft} onForgot={onForgot} />}
+				</>
+			) : null}
+		</Fold>
+	);
+}
+
+type GrantsProps = DetailsProps & { readonly onForgot: () => void };
+
+function Grants({ overview, ...shared }: GrantsProps) {
+	const { t } = useMessages(words);
+	const { defaults, device, transport, grants } = overview;
+	const { readOnly, notice, notify } = shared;
+	const nameOf = useSessionNames(grants.map((grant) => grant.session));
+	const [picked, setPicked] = useState<string>();
+	const current = picked === undefined ? undefined : grantOf(overview, picked);
+	// 放在列表中：会话在别处移出列表后，编辑区消失，提示仍须显示。
+	const ask = useAsk<GrantAsk>(
+		picked ?? "",
+		JSON.stringify([current, defaults.archive, defaults.read, device, transport, readOnly]),
+		notify,
+	);
+	const pick = (session: string | undefined) => {
+		ask.close();
+		if (picked !== undefined && notice?.at === picked) notify(picked, undefined);
+		setPicked(session);
+	};
+	const noticeAt = notice !== undefined && isSession(notice.at) ? notice.at : undefined;
+	const gone = noticeAt !== undefined && grantOf(overview, noticeAt) === undefined;
+	return (
+		<>
+			<RowNote>{t(defaults.archive || defaults.read ? "grantsDefaultsNote" : "grantsNote")}</RowNote>
+			{grants.length === 0 ? <RowNote>{t("noGrants")}</RowNote> : null}
+			{notice !== undefined && gone ? <NoticeLine notice={notice} /> : null}
+			<div className={styles.grants}>
+				{grants.map((grant) => {
+					const open = picked === grant.session;
+					const excluded = grant.archive === "off" && !grant.read;
+					const summary = excluded ? t("excluded") : t("grantLine", t(grant.archive), t(grant.read ? "readOn" : "readOff"));
+					return (
+						<div key={grant.session} data-chronicle-grant={grant.session}>
+							{readOnly ? (
+								<RowList>
+									<ValueRow label={nameOf(grant.session)} value={summary} />
+								</RowList>
+							) : (
+								<Fold
+									id={`session-${grant.session}`}
+									title={nameOf(grant.session)}
+									summary={summary}
+									open={open}
+									onChange={(next) => pick(next ? grant.session : undefined)}
+								>
+									{open ? (
+										<GrantEditor {...shared} ask={ask} grant={grant} name={nameOf(grant.session)} overview={overview} />
+									) : null}
+								</Fold>
+							)}
+							{notice?.at === grant.session && !open ? (
+								<div className={styles.notice}>
+									<NoticeLine notice={notice} />
+								</div>
+							) : null}
+						</div>
+					);
+				})}
+			</div>
+		</>
+	);
+}
+
+type GrantEditorProps = GrantsProps & { readonly ask: Ask<GrantAsk>; readonly grant: Grant; readonly name: string };
+type GrantAsk = { readonly kind: "access"; readonly next: Access } | { readonly kind: "inherit" } | { readonly kind: "forget" };
+
+function GrantEditor({ manage, write, saving, notice, onForgot, ask, overview, grant, name }: GrantEditorProps) {
+	const { t } = useMessages(words);
+	const pending = saving !== undefined;
+	const { defaults, device, transport } = overview;
+	const { session } = grant;
+	const asked = ask.value;
+	const inherited: Access = { archive: defaults.archive ? "all" : "off", read: defaults.read };
+	const run = (act: Edit["act"], done?: () => void) =>
+		write({
+			at: session,
+			still: (latest) =>
+				latest.device === device &&
+				latest.transport === transport &&
+				latest.defaults.archive === defaults.archive &&
+				latest.defaults.read === defaults.read &&
+				sameAccess(grantOf(latest, session), grant),
+			act,
+			done,
+			close: ask.close,
+		});
+	const give = (next: Access) => run((ctx) => manage.grant({ session, ...next }, ctx));
+	const inherit = () => run((ctx) => manage.inherit({ session }, ctx));
+	const forget = () => run((ctx) => manage.forget({ session }, ctx), onForgot);
+	return (
+		<>
 			<RowNote>
-				<span className={styles.sessionId}>{grant.session}</span>
+				<span className={styles.wrap}>{session}</span>
 			</RowNote>
-			<RowList>
-				<AccessRows access={grant} pending={action.pending} onChange={change} />
-				<ActionRow
-					Icon={UndoIcon}
-					data={{ "data-chronicle-inherit": "" }}
-					disabled={action.pending}
-					label={t("inherit")}
-					onChoose={askInherit}
+			<div className={styles.groups}>
+				<AccessRows
+					access={grant}
+					disabled={pending}
+					onChange={(next) => {
+						if (widens(grant, next)) return ask.open({ kind: "access", next });
+						ask.close();
+						give(next);
+					}}
 				/>
+				{asked?.kind === "access" ? (
+					<AccessConfirm
+						key={JSON.stringify(asked.next)}
+						disabled={pending}
+						from={grant}
+						name={name}
+						next={asked.next}
+						transport={transport}
+						onCancel={ask.close}
+						onConfirm={() => give(asked.next)}
+					/>
+				) : null}
+				<RowList>
+					<ActionRow
+						Icon={UndoIcon}
+						data={{ "data-chronicle-inherit": "" }}
+						disabled={pending}
+						label={t("inherit")}
+						onChoose={() => (widens(grant, inherited) ? ask.open({ kind: "inherit" }) : inherit())}
+					/>
+				</RowList>
+				{asked?.kind === "inherit" ? (
+					<Ask
+						data={{ "data-chronicle-inherit-confirm": "" }}
+						title={t("inheritTitle", name)}
+						text={<AccessLines from={grant} next={inherited} transport={transport} />}
+						confirmLabel={t("inheritAct")}
+						cancelLabel={t("cancel")}
+						disabled={pending}
+						onConfirm={inherit}
+						onCancel={ask.close}
+					/>
+				) : null}
+			</div>
+			{notice?.at === session ? <NoticeLine notice={notice} /> : null}
+			<RowHeading>{t("forgetHeading")}</RowHeading>
+			<RowList>
 				<ActionRow
 					danger
 					Icon={DeleteIcon}
 					data={{ "data-chronicle-forget": "" }}
-					disabled={action.pending}
+					disabled={pending}
 					label={t("forget")}
-					onChoose={() => setForgetting(true)}
+					onChoose={() => ask.open({ kind: "forget" })}
 				/>
 			</RowList>
-			<ErrorLine text={action.error} />
-			{asked === undefined ? null : (
-				<ConfirmAccess from={grant} manage={manage} name={name} next={asked} wrote={wrote} onClose={() => setAsked(undefined)} />
-			)}
-			{inheriting ? (
-				<ConfirmSheet
-					title={t("inheritTitle", name)}
-					text={
-						<>
-							{addsHistory(grant, inheritedAccess) ? <span>{t("inheritArchive")} </span> : null}
-							{addsRead(grant, inheritedAccess) ? <strong>{t("confirmRead")}</strong> : null}
-						</>
-					}
-					act={t("inheritAct")}
-					danger={addsRead(grant, inheritedAccess)}
-					data={{ "data-chronicle-inherit-confirm": "" }}
-					onConfirm={async (ctx) => {
-						const next = await manage.inherit({ session: grant.session }, ctx);
-						inherited.current = true;
-						wrote(next);
-					}}
-					onClose={() => {
-						setInheriting(false);
-						if (inherited.current) onClose();
-					}}
-				/>
-			) : null}
-			{forgetting ? (
-				<ConfirmSheet
-					title={t("forgetTitle", name)}
-					text={t("forgetText")}
-					act={t("forgetAct")}
-					data={{ "data-chronicle-forget-confirm": "" }}
-					onConfirm={async (ctx) => {
-						const next = await manage.forget({ session: grant.session }, ctx);
-						forgotten.current = true;
-						wrote(next);
-					}}
-					onClose={() => {
-						setForgetting(false);
-						if (forgotten.current) onClose();
-					}}
-				/>
-			) : null}
-		</Stack>
+			{asked?.kind === "forget" ? <ForgetConfirm disabled={pending} name={name} onCancel={ask.close} onConfirm={forget} /> : null}
+		</>
 	);
 }
 
-type AddGrantProps = Omit<GrantsProps, "readOnly" | "defaults">;
+type AddGrantProps = GrantsProps & {
+	readonly draft: Draft;
+	readonly focus: number;
+	readonly onDraft: (next: Draft) => void;
+};
 
-function AddGrant({ grants, manage, wrote }: AddGrantProps) {
+function AddGrant({ manage, readOnly, write, saving, notice, notify, onForgot, overview, draft, focus, onDraft }: AddGrantProps) {
 	const { t } = useMessages(words);
-	const action = useAction(manage);
-	const [input, setInput] = useState("");
-	const [access, setAccess] = useState(NO_ACCESS);
+	const pending = saving !== undefined;
 	const [problem, setProblem] = useState<string>();
-	const [asked, setAsked] = useState<Grant>();
-	const [forgetting, setForgetting] = useState<string>();
+	const { input, access, customized } = draft;
+	const { device, transport } = overview;
 	const session = sessionOf(input);
 	const names = useTargetNames({ workspaces: session === undefined ? [] : [session as WorkspaceId] });
 	const target = session === undefined ? undefined : names.workspaces.get(session as WorkspaceId);
 	const isWorkspace = target !== undefined && target.kind !== SessionWorkspace.name;
+	const listed = session === undefined ? undefined : grantOf(overview, session);
+	const ask = useAsk<"access" | "forget">("add", JSON.stringify([listed, device, transport, readOnly]), notify);
+	const asked = isWorkspace ? undefined : ask.value;
+	const name = target?.name || session || "";
 	const describe = () => {
 		if (session === undefined || names.loading) return t("sessionWhat");
 		if (target === undefined) return t("sessionUnknown");
 		return isWorkspace ? t("notSession") : t("sessionNamed", target.name || target.workspace);
 	};
-	const added = (next: Overview) => {
-		wrote(next);
-		setInput("");
-		setAccess(NO_ACCESS);
+	const edit = (next: Partial<Draft>) => {
+		ask.close();
+		if (notice?.at === "add") notify("add", undefined);
+		onDraft({ ...draft, ...next });
+		setProblem(undefined);
 	};
-	const excluding = access.archive === "off" && !access.read;
+	const run = (act: (session: string, ctx: Context) => Promise<Overview>, told?: "forgotten") => {
+		if (session === undefined || isWorkspace) return;
+		write({
+			at: "add",
+			still: (latest) => latest.device === device && latest.transport === transport && sameAccess(grantOf(latest, session), listed),
+			act: (ctx) => act(session, ctx),
+			close: ask.close,
+			done: () => {
+				onDraft(NO_DRAFT);
+				if (told === "forgotten") onForgot();
+			},
+			told,
+		});
+	};
+	const give = () => run((session, ctx) => manage.grant({ session, ...access }, ctx));
+	const forget = () => run((session, ctx) => manage.forget({ session }, ctx), "forgotten");
+	const check = () => {
+		const found = session === undefined ? t("invalid") : isWorkspace ? t("notSession") : undefined;
+		setProblem(found);
+		return found === undefined;
+	};
 	const save = () => {
-		if (action.pending) return;
-		if (session === undefined) return setProblem(t("invalid"));
-		if (isWorkspace) return setProblem(t("notSession"));
-		if (grants.some((grant) => grant.session === session)) return setProblem(t("listed"));
-		setProblem(undefined);
-		const next = { session, ...access };
-		if (widens(NO_ACCESS, next)) return setAsked(next);
-		void action.run(async (ctx) => added(await manage.grant(next, ctx)));
+		if (pending || !check()) return;
+		if (listed !== undefined) return setProblem(t("listed"));
+		if (widens(NO_ACCESS, access)) return ask.open("access");
+		give();
 	};
-	const askForget = () => {
-		if (action.pending) return;
-		if (session === undefined) return setProblem(t("invalid"));
-		if (isWorkspace) return setProblem(t("notSession"));
-		setProblem(undefined);
-		setForgetting(session);
-	};
+	const empty = input.trim() === "";
+	const excluding = access.archive === "off" && !access.read;
 	return (
 		<>
 			<RowHeading>{t("add")}</RowHeading>
-			<RowNote>{t("addDefaultsNote")}</RowNote>
-			<RowList>
-				<InputRow
-					data={{ "data-chronicle-session": "" }}
-					label={t("session")}
-					description={describe()}
-					placeholder="UUID"
-					value={input}
-					onChange={(value) => {
-						setInput(value);
-						setProblem(undefined);
-					}}
-					onSubmit={save}
-				/>
-				<AccessRows access={access} pending={action.pending} onChange={setAccess} />
-			</RowList>
-			<ErrorLine text={problem ?? action.error} />
-			<div className={styles.actions}>
-				<Button
-					data-chronicle-add-forget=""
-					disabled={input.trim() === "" || action.pending}
-					hierarchy="tertiary"
-					semantic="negative"
-					onClick={askForget}
+			<div className={styles.groups}>
+				<RowList>
+					{saving === "add" ? (
+						// 写入期间显示已提交的会话，以免新输入被清空或与结果混淆。
+						<ValueRow
+							data={{ "data-chronicle-saving": "" }}
+							label={t("session")}
+							description={<span className={styles.wrap}>{session}</span>}
+							value={t("saving")}
+						/>
+					) : (
+						<InputRow
+							key={focus}
+							autoFocus={focus > 0}
+							data={{ "data-chronicle-session": "" }}
+							label={t("session")}
+							description={describe()}
+							placeholder="UUID"
+							value={input}
+							onChange={(value) => edit({ input: value })}
+							onSubmit={save}
+						/>
+					)}
+				</RowList>
+				<Fold
+					id="customize"
+					title={t("customize")}
+					summary={excluding ? undefined : t("grantLine", t(access.archive), t(access.read ? "readOn" : "readOff"))}
+					open={customized}
+					onChange={(next) => onDraft({ ...draft, customized: next })}
 				>
-					{t("forgetAct")}
-				</Button>
-				<Button
-					disabled={input.trim() === ""}
-					data-chronicle-add-save=""
-					hierarchy="secondary"
-					pending={action.pending}
-					onClick={save}
-				>
-					{t(excluding ? "exclude" : "save")}
-				</Button>
+					{customized ? <AccessRows access={access} disabled={pending} onChange={(next) => edit({ access: next })} /> : null}
+				</Fold>
+				<RowList>
+					<ActionRow
+						Icon={excluding ? VisibilityOffIcon : CheckIcon}
+						data={{ "data-chronicle-add-save": "" }}
+						disabled={empty || pending}
+						label={t(excluding ? "exclude" : "save")}
+						onChoose={save}
+					/>
+				</RowList>
 			</div>
-			{asked === undefined ? null : (
-				<ConfirmAccess
+			{excluding ? <RowNote>{t("addNote")}</RowNote> : null}
+			{asked === "access" ? (
+				<AccessConfirm
+					disabled={pending}
 					from={NO_ACCESS}
-					manage={manage}
-					name={target?.name || asked.session}
-					next={asked}
-					wrote={added}
-					onClose={() => setAsked(undefined)}
+					name={name}
+					next={access}
+					transport={transport}
+					onCancel={ask.close}
+					onConfirm={give}
 				/>
-			)}
-			{forgetting === undefined ? null : (
-				<ConfirmSheet
-					title={t("forgetTitle", target?.name || forgetting)}
-					text={t("forgetText")}
-					act={t("forgetAct")}
-					data={{ "data-chronicle-forget-confirm": "" }}
-					onConfirm={async (ctx) => added(await manage.forget({ session: forgetting }, ctx))}
-					onClose={() => setForgetting(undefined)}
+			) : null}
+			<ErrorLine text={problem} />
+			{problem === undefined && notice?.at === "add" ? <NoticeLine notice={notice} /> : null}
+			<RowHeading>{t("forgetHeading")}</RowHeading>
+			<RowNote>{t("forgetNote")}</RowNote>
+			<RowList>
+				<ActionRow
+					danger
+					Icon={DeleteIcon}
+					data={{ "data-chronicle-add-forget": "" }}
+					disabled={empty || pending}
+					label={t("forget")}
+					onChoose={() => {
+						if (check()) ask.open("forget");
+					}}
 				/>
-			)}
+			</RowList>
+			{asked === "forget" ? <ForgetConfirm disabled={pending} name={name} onCancel={ask.close} onConfirm={forget} /> : null}
 		</>
 	);
 }
 
-type AccessRowsProps = { readonly access: Access; readonly pending: boolean; readonly onChange: (next: Access) => void };
+type AccessRowsProps = { readonly access: Access; readonly disabled: boolean; readonly onChange: (next: Access) => void };
 
-function AccessRows({ access: { archive, read }, pending, onChange }: AccessRowsProps) {
+function AccessRows({ access: { archive, read }, disabled, onChange }: AccessRowsProps) {
 	const { t } = useMessages(words);
 	return (
-		<>
-			<PickRow
-				data={{ "data-chronicle-archive": archive }}
-				label={t("archive")}
-				description={t(MODE_NOTES[archive])}
-				options={MODES.map((mode) => ({ value: mode, label: t(mode) }))}
-				pending={pending}
-				presentation="dropdown"
-				value={archive}
-				onPick={(next) => {
-					if (next !== archive) onChange({ archive: next, read });
-				}}
-			/>
-			<SwitchRow
-				checked={read}
-				data={{ "data-chronicle-read": "" }}
-				disabled={pending}
-				Icon={WarningIcon}
-				label={t("read")}
-				description={t("readWhat")}
-				onChange={(next) => onChange({ archive, read: next })}
-			/>
-		</>
+		<div data-chronicle-archive={archive}>
+			<RowHeading>{t("archive")}</RowHeading>
+			<RowList>
+				{MODES.map((mode) => (
+					<ChoiceRow
+						key={mode}
+						current={mode === archive}
+						data={{ "data-chronicle-mode": mode }}
+						disabled={disabled}
+						Icon={undefined}
+						name={t(mode)}
+						description={t(MODE_NOTES[mode])}
+						end={mode === archive ? <CheckIcon /> : undefined}
+						onChoose={() => {
+							if (mode !== archive) onChange({ archive: mode, read });
+						}}
+					/>
+				))}
+				<SwitchRow
+					checked={read}
+					data={{ "data-chronicle-read": "" }}
+					disabled={disabled}
+					label={t("read")}
+					description={t("readWhat")}
+					onChange={(next) => onChange({ archive, read: next })}
+				/>
+			</RowList>
+		</div>
 	);
 }
 
-type ConfirmAccessProps = {
-	readonly from: Access;
-	readonly next: Grant;
-	readonly name: string;
-	readonly manage: Manage;
-	readonly wrote: (next: Overview) => void;
-	readonly onClose: () => void;
-};
+const addsArchive = (from: Access, next: Access) => MODES.indexOf(next.archive) > MODES.indexOf(from.archive);
+const addsRead = (from: Access, next: Access) => next.read && !from.read;
+const widens = (from: Access, next: Access) => addsArchive(from, next) || addsRead(from, next);
 
-/** 归档全部历史或开放检索前的确认，只说明本次扩大的权限。 */
-function ConfirmAccess({ from, next, name, manage, wrote, onClose }: ConfirmAccessProps) {
+type AccessLinesProps = { readonly from: Access; readonly next: Access; readonly transport: Transport | undefined };
+
+/** 只说明本次扩大的权限。 */
+function AccessLines({ from, next, transport }: AccessLinesProps) {
 	const { t } = useMessages(words);
+	const archives = addsArchive(from, next);
 	return (
-		<ConfirmSheet
-			title={t("confirmTitle", name)}
-			text={
-				<>
-					{addsHistory(from, next) ? <span>{t("confirmAll")} </span> : null}
-					{addsRead(from, next) ? <strong>{t("confirmRead")}</strong> : null}
-				</>
-			}
-			act={t("confirm")}
-			danger={addsRead(from, next)}
-			data={{ "data-chronicle-access-confirm": "" }}
-			onConfirm={async (ctx) => wrote(await manage.grant(next, ctx))}
-			onClose={onClose}
+		<Lines
+			texts={[
+				archives && t(next.archive === "all" ? "confirmAll" : "confirmNew"),
+				archives && t(transport === "homes" ? "storedHomes" : "storedLegacy"),
+				addsRead(from, next) && t("confirmRead"),
+			]}
 		/>
 	);
 }
 
-const addsHistory = (from: Access, next: Access) => next.archive === "all" && from.archive !== "all";
-const addsRead = (from: Access, next: Access) => next.read && !from.read;
-const widens = (from: Access, next: Access) => addsHistory(from, next) || addsRead(from, next);
+type ConfirmProps = {
+	readonly name: string;
+	readonly disabled: boolean;
+	readonly onConfirm: () => void;
+	readonly onCancel: () => void;
+};
 
-const AROUND_SHEET = "around";
+function AccessConfirm({ name, disabled, onConfirm, onCancel, ...access }: ConfirmProps & AccessLinesProps) {
+	const { t } = useMessages(words);
+	return (
+		<Ask
+			data={{ "data-chronicle-access-confirm": "" }}
+			title={t("confirmTitle", name)}
+			text={<AccessLines {...access} />}
+			confirmLabel={t("confirm")}
+			cancelLabel={t("cancel")}
+			disabled={disabled}
+			onConfirm={onConfirm}
+			onCancel={onCancel}
+		/>
+	);
+}
 
-function Search({ query, device: ownDevice }: { readonly query: Query; readonly device: string }) {
+function ForgetConfirm({ name, disabled, onConfirm, onCancel }: ConfirmProps) {
+	const { t } = useMessages(words);
+	return (
+		<Ask
+			data={{ "data-chronicle-forget-confirm": "" }}
+			danger
+			title={t("forgetTitle", name)}
+			text={t("forgetText")}
+			confirmLabel={t("forgetAct")}
+			cancelLabel={t("cancel")}
+			disabled={disabled}
+			onConfirm={onConfirm}
+			onCancel={onCancel}
+		/>
+	);
+}
+
+type SearchFoldProps = FoldProps & {
+	readonly query: Query;
+	readonly ownDevice: string;
+	/** 改变时清除结果，避免继续显示刚禁录的会话。 */
+	readonly stale: string;
+};
+
+/** 关键词和结果保存在折叠区之外，收起后不渲染。 */
+function SearchFold({ query, ownDevice, stale, open, onChange }: SearchFoldProps) {
 	const { t } = useMessages(words);
 	const action = useAction(query);
-	const sheet = useSheet();
 	const [text, setText] = useState("");
 	const [device, setDevice] = useState("");
-	const [results, setResults] = useState<readonly Message[]>();
-	const [picked, setPicked] = useState<Message>();
-	const nameOf = useSessionNames((results ?? []).map((message) => message.session));
+	const [found, setFound] = useState<{ readonly stale: string; readonly messages: readonly Message[] }>();
+	const results = found?.stale === stale ? found.messages : undefined;
 	const search = async () => {
 		const wanted = text.trim();
 		if (wanted === "" || action.pending) return;
 		const only = device.trim();
-		const found = await action.run((ctx) =>
+		const answer = await action.run((ctx) =>
 			query.search({ query: wanted, limit: RESULT_LIMIT, ...(only === "" ? {} : { device: only }) }, ctx),
 		);
-		if (found.kind === "done") setResults(found.value.messages);
+		if (answer.kind === "done") setFound({ stale, messages: answer.value.messages });
 	};
 	return (
-		<>
-			<RowHeading>{t("search")}</RowHeading>
-			<RowNote>{t("searchNote")}</RowNote>
-			<RowList>
-				<InputRow
-					data={{ "data-chronicle-query": "" }}
-					label={t("query")}
-					description={t("queryHint")}
-					value={text}
-					onChange={(value) => setText(value.slice(0, QUERY_MAX))}
-					onSubmit={() => void search()}
-				/>
-				<InputRow
-					data={{ "data-chronicle-device": "" }}
-					label={t("deviceFilter")}
-					description={t("deviceFilterWhat")}
-					placeholder={ownDevice}
-					value={device}
-					onChange={(value) => setDevice(value.slice(0, DEVICE_MAX))}
-					onSubmit={() => void search()}
-				/>
-			</RowList>
-			<Stack align="end">
-				<Button disabled={text.trim() === ""} hierarchy="secondary" pending={action.pending} onClick={() => void search()}>
-					{t("searchAct")}
-				</Button>
-			</Stack>
-			<ErrorLine text={action.error} />
-			{results?.length === 0 ? <RowNote>{t("noResults")}</RowNote> : null}
-			{results === undefined || results.length === 0 ? null : (
-				<ul className={styles.messages} data-chronicle-results="">
-					{results.map((message) => (
-						<MessageItem key={keyOf(message)} message={message} session={nameOf(message.session)}>
-							<Button
-								hierarchy="tertiary"
-								onClick={() => {
-									setPicked(message);
-									sheet.open(AROUND_SHEET);
-								}}
-							>
-								{t("around")}
-							</Button>
-						</MessageItem>
-					))}
-				</ul>
-			)}
-			{results?.length === RESULT_LIMIT ? <RowNote>{t("limited", RESULT_LIMIT)}</RowNote> : null}
-			{picked !== undefined && sheet.isOpen(AROUND_SHEET) ? (
-				<SheetFrame title={t("aroundTitle")} onClose={sheet.close}>
-					<Around key={keyOf(picked)} message={picked} query={query} session={nameOf(picked.session)} />
-				</SheetFrame>
+		<Fold id="search" title={t("foldSearch")} open={open} onChange={onChange}>
+			{open ? (
+				<>
+					<RowNote>{t("searchNote")}</RowNote>
+					<RowList>
+						<InputRow
+							data={{ "data-chronicle-query": "" }}
+							label={t("query")}
+							description={t("queryHint")}
+							value={text}
+							onChange={(value) => setText(value.slice(0, QUERY_MAX))}
+							onSubmit={() => void search()}
+						/>
+						<InputRow
+							data={{ "data-chronicle-device": "" }}
+							label={t("deviceFilter")}
+							description={t("deviceFilterWhat")}
+							placeholder={ownDevice}
+							value={device}
+							onChange={(value) => setDevice(value.slice(0, DEVICE_MAX))}
+							onSubmit={() => void search()}
+						/>
+						<ActionRow
+							Icon={SearchIcon}
+							data={{ "data-chronicle-search": "" }}
+							disabled={text.trim() === "" || action.pending}
+							label={t("searchAct")}
+							onChoose={() => void search()}
+						/>
+					</RowList>
+					<ErrorLine text={action.error} />
+					{results?.length === 0 ? <RowNote>{t("noResults")}</RowNote> : null}
+					{results === undefined || results.length === 0 ? null : <ResultList query={query} results={results} />}
+					{results?.length === RESULT_LIMIT ? <RowNote>{t("limited", RESULT_LIMIT)}</RowNote> : null}
+				</>
 			) : null}
-		</>
+		</Fold>
+	);
+}
+
+function ResultList({ query, results }: { readonly query: Query; readonly results: readonly Message[] }) {
+	const { t } = useMessages(words);
+	const nameOf = useSessionNames(results.map((message) => message.session));
+	const [picked, setPicked] = useState<string>();
+	return (
+		<ul className={styles.messages} data-chronicle-results="">
+			{results.map((message) => {
+				const key = keyOf(message);
+				const open = picked === key;
+				return (
+					<MessageItem key={key} message={message} session={nameOf(message.session)}>
+						<RowList>
+							<ActionRow
+								data={{ "data-chronicle-around-toggle": "" }}
+								label={t(open ? "aroundHide" : "around")}
+								onChoose={() => setPicked(open ? undefined : key)}
+							/>
+						</RowList>
+						{open ? <Around message={message} query={query} session={nameOf(message.session)} /> : null}
+					</MessageItem>
+				);
+			})}
+		</ul>
 	);
 }
 
@@ -1167,11 +1668,14 @@ function Around({ message, query, session: name }: AroundProps) {
 	if (messages === undefined) return <RowNote>{t("loading")}</RowNote>;
 	if (messages.length === 0) return <RowNote>{t("gone")}</RowNote>;
 	return (
-		<ul className={styles.messages} data-chronicle-around="">
-			{messages.map((each) => (
-				<MessageItem key={keyOf(each)} current={each.entry === entry} message={each} session={name} />
-			))}
-		</ul>
+		<>
+			<RowHeading>{t("aroundTitle")}</RowHeading>
+			<ul className={styles.messages} data-chronicle-around="">
+				{messages.map((each) => (
+					<MessageItem key={keyOf(each)} current={each.entry === entry} message={each} session={name} />
+				))}
+			</ul>
+		</>
 	);
 }
 
@@ -1185,9 +1689,12 @@ type MessageItemProps = {
 /** 归档消息按纯文本显示，不解析 Markdown、链接或 HTML。 */
 function MessageItem({ message, session, current = false, children }: MessageItemProps) {
 	const { t } = useMessages(words);
+	const source = t("source", t(message.role), message.at, message.device, session);
 	return (
-		<li aria-current={current ? "true" : undefined} className={styles.message}>
-			<p className={styles.source}>{t("source", t(message.role), message.at, message.device, session)}</p>
+		<li aria-current={current ? "true" : undefined}>
+			<RowNote>
+				<span className={styles.wrap}>{current ? t("joined", t("match"), source) : source}</span>
+			</RowNote>
 			<p className={styles.text} dir="auto">
 				{message.text}
 			</p>

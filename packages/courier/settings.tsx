@@ -1,26 +1,27 @@
 import { Button, Collapsible, Stack } from "@earendil-works/elanor-react";
-import { formatNumber, formatTime, type WorkspaceId } from "@earendil-works/pi-roam/v1";
+import { type Context, formatNumber, formatTime, type WorkspaceId } from "@earendil-works/pi-roam/v1";
 import { SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import {
-	ConfirmSheet,
+	ActionRow,
 	ErrorLine,
 	ExpandMoreIcon,
+	InboxIcon,
 	InputRow,
+	RefreshIcon,
 	RowHeading,
 	RowList,
 	RowNote,
-	SheetFrame,
 	SwitchRow,
 	type ThingSettingsProps,
 	useAction,
 	useMessages,
-	useSheet,
 	useTargetNames,
 	ValueRow,
 	WarningIcon,
 } from "@earendil-works/pi-roam/v1/web";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type ComponentProps, useCallback, useEffect, useRef, useState } from "react";
 import { sessionOf } from "../core/session.ts";
+import { Fold, InlineConfirm, SyncLine } from "../core/settings-ui.tsx";
 import type { DevicePresence, Inbox, Letter, Overview, Route, Step, Topic, Transport } from "./contract.ts";
 import { courier } from "./plugin.ts";
 import styles from "./web.module.css";
@@ -33,65 +34,127 @@ export const words = courier.messages(
 		en: {
 			ownerOnly: "Only the owner can manage the mailbox.",
 			loading: "Loading…",
-			statusLabel: "Status",
+			thisDevice: "This device",
 			disabled: "Not set up",
-			ready: "Ready",
+			setup: "Follow the plugin's README to set up syncing, then restart Pi Roam.",
+			readFailed: "Couldn't read status",
+			closed: "Mailbox didn't open",
 			syncing: "Syncing",
-			error: "Needs attention",
-			setup: "Follow the README to set up the mailbox, then restart Pi Roam.",
+			attention: "Needs attention",
+			ready: "Ready",
+			homesOnline: "Homes online",
+			homesUnknown: "Homes · Live status unknown",
+			homesAttention: "Homes · Needs attention",
+			homesDelayed: "Homes · Sync delayed",
+			backlog: (count: number) => `${formatNumber(count)} waiting to send`,
+			syncedAt: (at: number) => `Synced ${formatTime(at, WHEN)}`,
+			syncedNow: "Synced just now",
+			syncedMinutes: (count: number) => `Synced ${formatNumber(count)} min ago`,
+			syncedHours: (count: number) => `Synced ${formatNumber(count)} hr ago`,
+			syncedDays: (count: number) => `Synced ${formatNumber(count)} d ago`,
+			refresh: "Refresh status",
+			cancel: "Cancel",
+			expired: "Settings have changed, so the confirmation was cancelled. Check the current settings.",
+			changed: "Settings changed elsewhere, so nothing was saved. Check the current settings and try again.",
+
+			start: "Enable Courier",
+			startTitle: "Enable Courier on this device?",
+			startAccess:
+				"Every private main session on this Pi can write to your other devices and read and send the mail of its own task. Mail it reads is sent to its model.",
+			startSessions: "A new task from another device creates a private session here.",
+			startWake: "New mail wakes the task's session, which can run its model and use quota.",
+			startOld:
+				"Existing mail on this device will not wake sessions; older mail that hasn't synced yet still can. Tasks received before enabling need a session assigned under Task topics.",
+			startVersion:
+				"Every device needs version 0.2.0 or later and has to enable Courier itself. This Pi must have one member only.",
+			startAct: "Enable",
+
+			lettersHeading: "Recent mail",
+			lettersCount: (count: number) => `Newest ${formatNumber(count)}`,
+			lettersEmpty: "No mail yet.",
+			lettersNone: "None",
+			lettersFailed: "Couldn't read mail",
+			lettersNote: (limit: number) =>
+				`Shows the newest ${formatNumber(limit)} at most. Ask a session to send mail or handle handoffs.`,
+			legacyGroup: "Mail without a topic",
+			letterCount: (count: number) => `${formatNumber(count)} shown`,
+			letterIdLabel: "Letter ID",
+
+			topicsHeading: "Task topics",
+			topicsCount: (count: number) => formatNumber(count),
+			topicsUnbound: (count: number) => `${formatNumber(count)} without a session`,
+			topicsOff: "Per-task sessions off",
+			topicsLater: "Available with per-task sessions",
+			topicsLaterNote: "Once per-task sessions are on, tasks sent or received appear here.",
+			topicsInactiveNote: "Per-task sessions are off. Turn them on under Advanced to assign or change sessions.",
+			topicsEmptyNote: "No topics yet. They appear here once per-task mail is sent or received.",
+			topicsActiveNote: "Each topic uses one session on this device.",
+			unbound: "No session",
+			topicIdLabel: "Topic ID",
+			sessionIdLabel: "Session ID",
+			rebindInputLabel: "Change session",
+			bindInputLabel: "Assign session",
+			topicSessionPlaceholder: "Session UUID or link",
+			topicConflict: (name: string) => `Already bound to topic “${name}”.`,
+			topicAlreadyBound: "This topic already uses that session.",
+			topicConflictError: (name: string) => `This session is already bound to topic “${name}” and cannot be bound to another.`,
+			rebindAct: "Change session",
+			bindAct: "Assign session",
+			rebindTitle: (name: string) => `Change to “${name}”?`,
+			bindTitle: (name: string) => `Assign “${name}”?`,
+			bindWarning: (topic: string) =>
+				`This session can read all mail of “${topic}” on this device, including past letters, and send mail and handle handoffs for it.`,
+			bindBody: "Mail it reads is sent to its model. Only a session you alone use can be chosen; existing mail will not wake it.",
+			bindReplace: "The current session loses access to this topic.",
+
+			syncHeading: "Sync and devices",
+			devicesOnline: (online: number, total: number) => `${formatNumber(online)} of ${formatNumber(total)} devices online`,
 			transportLabel: "Sync mode",
 			transportHomes: "Homes service",
 			transportGithub: "GitHub (legacy)",
 			transportFolder: "Local folder (legacy)",
-			homesOnlineNote: "Live connection online",
-			homesOfflineNote: "Offline; using local cache",
-			homesSyncingNote: "Syncing with Homes service",
-			homesErrorNote: "Connection unavailable; using local cache",
-			homesDefaultNote: "Synced via Homes service with local cache",
-			device: "This device",
-			noDevice: "Not set",
+			device: "Device name",
 			peers: "Trusted devices",
 			none: "None",
 			peerCount: (count: number) => formatNumber(count),
 			listSep: ", ",
 			pending: "Waiting to sync",
+			queue: "Waiting to send",
 			count: (count: number) => formatNumber(count),
-			queue: "Offline queue",
-			queueEmpty: "Empty",
-			queueCount: (count: number) => `${formatNumber(count)}`,
-			queuePendingNote: "Queued locally; sent automatically on reconnect.",
-			queueEmptyNote: "All local changes sent.",
+			queuePendingNote: "Kept on this device and sent automatically.",
 			lastSync: "Last synced",
 			never: "Never",
 			at: (at: number) => formatTime(at, WHEN),
-			lagNone: "Waiting for first sync",
-			lagUnderMinute: "Sync lag < 1 min",
-			lagMinutes: (minutes: number) => `Sync lag ~${formatNumber(minutes)} min`,
-			lagHours: (hours: number) => `Sync lag ~${formatNumber(hours)} hr`,
-			lagDays: (days: number) => `Sync lag ~${formatNumber(days)} d`,
-			devicesHeading: "Devices",
-			devicesSummary: (online: number, total: number) => `${formatNumber(online)} of ${formatNumber(total)} devices online`,
 			noDevices: "No device status yet.",
-			selfTag: "This device",
+			devicesHeading: "Devices",
 			online: "Online",
 			offline: "Offline",
+			unknown: "Unknown",
 			lastSeenAt: (at: number) => `Last seen: ${formatTime(at, WHEN)}`,
 			neverSeen: "Never seen",
-			refresh: "Refresh",
 			sync: "Sync now",
-			accessTopicsHeading: "Mailbox access",
-			accessFixedHeading: "Authorized session",
+			syncNote: "Syncing by hand also clears notices about rejected items.",
+
+			advancedHeading: "Advanced",
+			accessTopics: "Per-task sessions",
+			accessFixed: "One fixed session",
+			accessNone: "No session authorized",
+			notifyOn: "alerts on",
+			notifyOff: "alerts off",
 			topicsLabel: "Per-task sessions",
 			topicsWhat:
-				"Each task topic uses its own local session, restricted to that topic's mail. Applies to a single-user Pi (including sessions with inherited access); turn off to use one fixed mailbox session.",
+				"Each task uses its own session and reads only its own mail. When off, one fixed session handles mail without a topic.",
 			notifyLabel: "New-mail alerts",
-			notifyTopicsWhat:
-				"Wakes the topic's session on new mail or handoff updates without message text (may invoke the model and use quota). Existing mail will not wake sessions.",
-			notifyFixedWhat:
-				"Wakes the authorized session to check the mailbox on new mail without message text (may invoke the model and use quota). Existing mail will not wake sessions.",
-			fixedNote: "Only this session's main agent can read and send mail. Clear and save to disable.",
+			notifyTopicsWhat: "Wakes the task's session to check mail. Can run its model and use quota.",
+			notifyFixedWhat: "Wakes the authorized session to check mail. Can run its model and use quota.",
+			fixedHeading: "Fixed session",
+			fixedNote: "Only this session's main agent can read and send mail. Clear and save to stop.",
 			sessionLabel: "Session",
 			sessionUnset: "Not authorized",
+			sessionDraft: "New session (not saved)",
+			sessionDraftEmpty: "Empty",
+			sessionClearing: "Not saved yet. Saving stops the fixed session.",
+			sessionActive: "Session in effect",
 			sessionHint: "Session UUID or /w/…/UUID link",
 			sessionUnknown: "This session was not found on this Pi. Check the ID.",
 			sessionIsWorkspace: "This link points to a workspace. Use a session link instead.",
@@ -99,58 +162,32 @@ export const words = courier.messages(
 			invalidSession: "Enter a session UUID or a session link.",
 			save: "Save",
 			authorizeTitle: (name: string) => `Authorize “${name}”?`,
-			authorizeWarning: "Warning: this session's main agent will be able to read and send all mail and handle task handoffs.",
-			authorizeBody: "Mail read by it is sent to its model; only authorize a session you trust. Existing mail will not wake it.",
-			authorizeReplace: " The previously authorized session will lose access.",
+			authorizeWarning:
+				"This session's main agent can read and send all mail without a topic and handle its handoffs, past letters included.",
+			authorizeBody: "Mail it reads is sent to its model. Existing mail will not wake it.",
+			authorizeReplace: "The session authorized now loses access.",
+			authorizeNotify: "New-mail alerts stay on and will wake this session.",
 			authorizeAct: "Authorize",
-			topicsConfirmTitle: "Enable per-task sessions?",
-			topicsConfirmWarning:
-				"Warning: every eligible main session will be able to start tasks with automatic access to its topic, and incoming new topics may create local sessions automatically.",
-			topicsConfirmBody:
-				"Applies to a single-user Pi (including sessions with inherited access). Mail read by a session is sent to its model; new-mail alerts stay off by default, and existing mail will not wake sessions.",
-			topicsConfirmReplace: " The current fixed mailbox session will be disabled.",
-			notifyConfirmTitle: "Enable new-mail alerts?",
-			notifyConfirmWarning:
-				"New mail or handoff updates will automatically wake the target session, which may invoke its model and use quota.",
-			notifyConfirmBody:
-				"Alerts only ask the session to check mail without including message text. Existing mail on this device will not wake sessions.",
-			enable: "Enable",
-			topicsHeading: "Task topics",
-			topicsInactiveNote: "Per-task sessions are off. Turn them on to assign or rebind sessions for topics.",
-			topicsEmptyNote: "No topics yet. Topics appear here automatically after sending or receiving per-task mail.",
-			topicsActiveNote:
-				"Each topic binds to one local session (single-user Pi, including sessions with inherited access). Open a topic to assign or rebind its session.",
-			bound: "Bound",
-			unbound: "Unbound",
-			topicIdLabel: "Topic ID",
-			currentSessionLabel: "Current session",
-			topicRebindNote:
-				"Applies to a single-user Pi (including sessions with inherited access). Rebinding revokes the previous session's access, and existing mail will not wake the new session.",
-			rebindInputLabel: "Change session",
-			bindInputLabel: "Assign session",
-			topicSessionPlaceholder: "Session UUID or link",
-			topicConflict: (name: string) => `Already bound to topic “${name}”.`,
-			topicAlreadyBound: "This topic is already bound to that session.",
-			topicConflictError: (name: string) => `This session is already bound to topic “${name}” and cannot be bound to another.`,
-			rebindAct: "Rebind",
-			bindAct: "Bind",
-			topicConfirmTitle: (act: string, name: string) => `${act} to “${name}”?`,
-			topicConfirmWarning: (topicName: string) =>
-				`Warning: this session's main agent will be able to read and send mail for topic “${topicName}” and handle its handoffs.`,
-			topicConfirmBody:
-				"Applies to a single-user Pi (including sessions with inherited access). Mail read by it is sent to its model; existing mail will not wake this session.",
-			topicConfirmReplace: " The previous session will lose access to this topic.",
-			lettersHeading: "Recent mail",
-			lettersEmpty: "No mail yet.",
-			lettersGroupedNote: (limit: number, target: string) =>
-				`Showing up to ${formatNumber(limit)} newest letters, grouped by task topic. Sending and handoffs are handled by the ${target}'s main agent.`,
-			lettersPlainNote: (limit: number, target: string) =>
-				`Showing up to ${formatNumber(limit)} newest letters. Sending and handoffs are handled by the ${target}'s main agent.`,
-			targetTopicSession: "topic session",
-			targetFixedSession: "authorized session",
-			legacyGroup: "No topic (legacy mode)",
-			letterCount: (count: number) => `${formatNumber(count)}`,
-			topicGroupMeta: (session: string, count: number, topicId: string) => `${session} · ${formatNumber(count)} · ${topicId}`,
+			clearTitle: "Stop using the fixed session?",
+			clearBody: "No session can read or send mail after this, and new-mail alerts turn off. Mail is kept.",
+			clearAct: "Stop",
+			topicsOnTitle: "Turn on per-task sessions?",
+			topicsOnWarning:
+				"Every private main session on this Pi can start tasks and use the mail of its own task. New tasks from other devices create private sessions here.",
+			topicsOnBody:
+				"Mail a session reads is sent to its model. New-mail alerts are off after this; turn them on separately. Every device needs version 0.2.0 or later.",
+			topicsOnReplace:
+				"The fixed session loses access, and mail without a topic isn't passed to task sessions. To go back, turn this off and authorize the session again.",
+			topicsOffTitle: "Turn off per-task sessions?",
+			topicsOffBody:
+				"Task sessions can no longer read or send mail, and new-mail alerts turn off. Mail and assigned sessions are kept. A fixed session has to be authorized separately.",
+			topicsOffAct: "Turn off",
+			notifyOnTitle: "Turn on new-mail alerts?",
+			notifyOnWarning: "New mail and handoff updates wake the session, which can run its model and use quota.",
+			notifyOnBody:
+				"Alerts don't include message text. Existing mail on this device will not wake sessions; older mail that hasn't synced yet still can.",
+			turnOn: "Turn on",
+
 			unnamedSession: (id: string) => `Session ${id}`,
 			kindMessage: "Message",
 			kindHelp: "Help",
@@ -179,65 +216,123 @@ export const words = courier.messages(
 			checkFiles: "Files",
 		},
 		"zh-Hans": {
-			ownerOnly: "仅 owner 可以管理信箱。",
+			ownerOnly: "仅所有者可以管理信箱。",
 			loading: "正在读取…",
-			statusLabel: "状态",
+			thisDevice: "本机",
 			disabled: "未初始化",
-			ready: "就绪",
+			setup: "请按插件 README 完成同步设置，然后重启 Pi Roam。",
+			readFailed: "状态读取失败",
+			closed: "信箱未能打开",
 			syncing: "正在同步",
-			error: "出现问题",
-			setup: "请按 README 完成初始化，然后重启 Pi Roam。",
+			attention: "需要处理",
+			ready: "就绪",
+			homesOnline: "Homes 在线",
+			homesUnknown: "Homes · 在线状态未知",
+			homesAttention: "Homes · 需要处理",
+			homesDelayed: "Homes · 同步延迟",
+			backlog: (count: number) => `${formatNumber(count)} 条待发送`,
+			syncedAt: (at: number) => `${formatTime(at, WHEN)} 同步`,
+			syncedNow: "刚刚同步",
+			syncedMinutes: (count: number) => `${formatNumber(count)} 分钟前同步`,
+			syncedHours: (count: number) => `${formatNumber(count)} 小时前同步`,
+			syncedDays: (count: number) => `${formatNumber(count)} 天前同步`,
+			refresh: "刷新状态",
+			cancel: "取消",
+			expired: "设置已改变，原确认已取消。请核对当前设置。",
+			changed: "设置已在别处更改，本次未保存。请核对当前设置后重试。",
+
+			start: "启用信使",
+			startTitle: "在本机启用信使？",
+			startAccess: "此 Pi 上的全部私人主会话都可以主动给其他设备发信，并读写各自任务的信件。读取的信件会发送给会话使用的模型。",
+			startSessions: "收到其他设备的新任务时，在本机新建一个私人会话。",
+			startWake: "新来信会唤醒任务对应的会话，可能调用模型并消耗额度。",
+			startOld: "本机已有的旧信不会唤醒会话，尚未同步到本机的旧信仍可能唤醒。启用前收到的任务，需在“任务主题”中指定会话。",
+			startVersion: "各设备都需要 0.2.0 或更高版本，并分别启用信使。此 Pi 只能有一位成员。",
+			startAct: "确认启用",
+
+			lettersHeading: "最近信件",
+			lettersCount: (count: number) => `最新 ${formatNumber(count)} 封`,
+			lettersEmpty: "暂无信件。",
+			lettersNone: "暂无",
+			lettersFailed: "信件读取失败",
+			lettersNote: (limit: number) => `最多显示最新 ${formatNumber(limit)} 封。发信和处理交接请在会话中进行。`,
+			legacyGroup: "无主题的信件",
+			letterCount: (count: number) => `显示 ${formatNumber(count)} 封`,
+			letterIdLabel: "信件 ID",
+
+			topicsHeading: "任务主题",
+			topicsCount: (count: number) => `${formatNumber(count)} 个`,
+			topicsUnbound: (count: number) => `${formatNumber(count)} 个未指定会话`,
+			topicsOff: "按任务分信已关闭",
+			topicsLater: "开启按任务分信后可用",
+			topicsLaterNote: "开启按任务分信后，收发的任务会显示在这里。",
+			topicsInactiveNote: "按任务分信已关闭。在“高级设置”中开启后，可以指定或更换会话。",
+			topicsEmptyNote: "暂无主题。收发任务信件后会显示在这里。",
+			topicsActiveNote: "每个主题使用一个本机会话。",
+			unbound: "未指定会话",
+			topicIdLabel: "主题 ID",
+			sessionIdLabel: "会话 ID",
+			rebindInputLabel: "更换会话",
+			bindInputLabel: "指定会话",
+			topicSessionPlaceholder: "会话 UUID 或链接",
+			topicConflict: (name: string) => `此会话已绑定到主题“${name}”`,
+			topicAlreadyBound: "该主题已在使用此会话。",
+			topicConflictError: (name: string) => `此会话已绑定到主题“${name}”，不能绑定不同主题。`,
+			rebindAct: "更换会话",
+			bindAct: "指定会话",
+			rebindTitle: (name: string) => `更换为“${name}”？`,
+			bindTitle: (name: string) => `指定“${name}”？`,
+			bindWarning: (topic: string) => `此会话可以读取“${topic}”在本机的全部往来（包括以前的信件），并发信和处理交接。`,
+			bindBody: "读取的信件会发送给它使用的模型。只能选择仅自己使用的会话；本机已有的旧信不会唤醒它。",
+			bindReplace: "当前会话将失去本主题的权限。",
+
+			syncHeading: "同步与设备",
+			devicesOnline: (online: number, total: number) => `${formatNumber(total)} 台设备，${formatNumber(online)} 台在线`,
 			transportLabel: "同步方式",
 			transportHomes: "Homes 服务",
 			transportGithub: "GitHub（旧模式）",
 			transportFolder: "本地目录（旧模式）",
-			homesOnlineNote: "实时连接在线",
-			homesOfflineNote: "当前离线，使用本机缓存",
-			homesSyncingNote: "正在与 Homes 服务同步",
-			homesErrorNote: "连接异常，使用本机缓存",
-			homesDefaultNote: "经 Homes 服务同步并缓存在本机",
-			device: "本机设备",
-			noDevice: "未设置",
+			device: "设备名",
 			peers: "受信设备",
 			none: "无",
 			peerCount: (count: number) => `${formatNumber(count)} 台`,
 			listSep: "、",
 			pending: "待同步",
-			count: (count: number) => formatNumber(count),
-			queue: "离线队列",
-			queueEmpty: "已清空",
-			queueCount: (count: number) => `${formatNumber(count)} 条`,
-			queuePendingNote: "暂存本机，恢复连接后自动补发",
-			queueEmptyNote: "本机改动已全部发出",
+			queue: "待发送",
+			count: (count: number) => `${formatNumber(count)} 条`,
+			queuePendingNote: "已保存在本机，会自动发送。",
 			lastSync: "上次同步",
 			never: "从未同步",
 			at: (at: number) => formatTime(at, WHEN),
-			lagNone: "等待首次同步",
-			lagUnderMinute: "同步延迟 < 1 分钟",
-			lagMinutes: (minutes: number) => `同步延迟约 ${formatNumber(minutes)} 分钟`,
-			lagHours: (hours: number) => `同步延迟约 ${formatNumber(hours)} 小时`,
-			lagDays: (days: number) => `同步延迟约 ${formatNumber(days)} 天`,
-			devicesHeading: "设备状态",
-			devicesSummary: (online: number, total: number) => `共 ${formatNumber(total)} 台设备，${formatNumber(online)} 台在线`,
 			noDevices: "暂未获取到设备状态。",
-			selfTag: "本机",
+			devicesHeading: "设备状态",
 			online: "在线",
 			offline: "离线",
+			unknown: "未知",
 			lastSeenAt: (at: number) => `最近在线：${formatTime(at, WHEN)}`,
-			neverSeen: "从未在线",
-			refresh: "刷新",
+			neverSeen: "暂无在线记录",
 			sync: "立即同步",
-			accessTopicsHeading: "收发权限",
-			accessFixedHeading: "授权会话",
+			syncNote: "手动同步会同时清除已有的拒收提示。",
+
+			advancedHeading: "高级设置",
+			accessTopics: "按任务分信",
+			accessFixed: "固定会话",
+			accessNone: "未授权会话",
+			notifyOn: "提醒已开启",
+			notifyOff: "提醒已关闭",
 			topicsLabel: "按任务分信",
-			topicsWhat:
-				"每个任务主题对应一个本机会话，仅可收发本主题信件。适用于仅自己使用的单人实例（含默认继承权限的会话）；关闭后改用单一授权会话。",
+			topicsWhat: "每个任务使用各自的会话，只能读写本任务的信件。关闭时由一个固定会话收发无主题的信件。",
 			notifyLabel: "新来信提醒",
-			notifyTopicsWhat: "收到新来信或交接进展时唤醒对应主题会话（不含正文，可能唤醒模型并消耗额度）。本机已有旧信不会触发唤醒。",
-			notifyFixedWhat: "只提醒授权会话检查信箱（不含正文，可能唤醒模型并消耗额度）。本机已有旧信不会触发唤醒。",
+			notifyTopicsWhat: "唤醒任务对应的会话查信，可能调用模型并消耗额度。",
+			notifyFixedWhat: "唤醒授权会话查信，可能调用模型并消耗额度。",
+			fixedHeading: "固定会话",
 			fixedNote: "仅此会话的主代理可以收发信件。清空并保存即停用。",
 			sessionLabel: "会话",
 			sessionUnset: "未授权",
+			sessionDraft: "新会话（未保存）",
+			sessionDraftEmpty: "已清空",
+			sessionClearing: "尚未保存。保存后停用固定会话。",
+			sessionActive: "当前生效的会话",
 			sessionHint: "会话 UUID 或 /w/…/UUID 链接",
 			sessionUnknown: "在本机找不到此会话，请核对 ID。",
 			sessionIsWorkspace: "此链接指向工作区，请改用会话链接。",
@@ -245,53 +340,26 @@ export const words = courier.messages(
 			invalidSession: "请输入会话 UUID 或会话链接。",
 			save: "保存",
 			authorizeTitle: (name: string) => `授权“${name}”？`,
-			authorizeWarning: "警告：此会话的主代理将可以读写所有信件，并处理任务交接。",
-			authorizeBody: "读取的信件会发送给它使用的模型，请仅授权给信任的会话；本机已有旧信不会触发唤醒。",
-			authorizeReplace: "原授权会话将失去权限。",
+			authorizeWarning: "此会话的主代理可以读写全部无主题的信件（包括以前的信件），并处理相关交接。",
+			authorizeBody: "读取的信件会发送给它使用的模型。本机已有的旧信不会唤醒它。",
+			authorizeReplace: "当前授权的会话将失去权限。",
+			authorizeNotify: "新来信提醒保持开启，会唤醒此会话。",
 			authorizeAct: "授权",
-			topicsConfirmTitle: "开启按任务分信？",
-			topicsConfirmWarning:
-				"警告：开启后，所有符合条件的主会话均可发起任务并自动拥有本主题收发权限，无须手动绑定；收到新主题来信时可能在本机自动创建会话。",
-			topicsConfirmBody:
-				"适用于仅自己使用的单人实例（含默认继承权限的会话）。读取的信件会发送给会话使用的模型；新来信提醒默认关闭，本机已有旧信不会唤醒会话。",
-			topicsConfirmReplace: "当前的单一授权会话将停用。",
-			notifyConfirmTitle: "开启新来信提醒？",
-			notifyConfirmWarning: "收到新来信或交接进展时将自动唤醒对应会话，可能触发模型调用并消耗额度。",
-			notifyConfirmBody: "提醒仅通知检查信箱，不含信件正文；本机已有旧信不会触发唤醒。",
-			enable: "开启",
-			topicsHeading: "任务主题",
-			topicsInactiveNote: "当前未开启按任务分信，开启后可指定或更换主题绑定的会话。",
-			topicsEmptyNote: "暂无主题。收到或发出新主题信件后会自动出现在这里。",
-			topicsActiveNote: "每个主题只能绑定一个本机会话（仅自己使用的单人实例，含默认继承权限的会话）。点击主题可指定或更换会话。",
-			bound: "已绑定",
-			unbound: "未绑定",
-			topicIdLabel: "主题 ID",
-			currentSessionLabel: "当前会话",
-			topicRebindNote: "仅适用于单人实例（含默认继承权限的会话）。换绑后原会话失去本主题读写权限，本机已有旧信不会唤醒新会话。",
-			rebindInputLabel: "更换会话",
-			bindInputLabel: "指定会话",
-			topicSessionPlaceholder: "会话 UUID 或链接",
-			topicConflict: (name: string) => `此会话已绑定到主题“${name}”`,
-			topicAlreadyBound: "该主题已绑定到此会话。",
-			topicConflictError: (name: string) => `此会话已绑定到主题“${name}”，不能绑定不同主题。`,
-			rebindAct: "换绑",
-			bindAct: "绑定",
-			topicConfirmTitle: (act: string, name: string) => `${act}到“${name}”？`,
-			topicConfirmWarning: (topicName: string) => `警告：此会话的主代理将可以读写主题“${topicName}”的信件，并处理相关交接。`,
-			topicConfirmBody:
-				"仅适用于单人实例（含默认继承权限的会话）。读取的信件会发送给它使用的模型，请仅绑定信任的会话；本机已有旧信不会唤醒该会话。",
-			topicConfirmReplace: "原绑定会话将失去本主题的读写权限。",
-			lettersHeading: "最近来往信件",
-			lettersEmpty: "暂无信件。",
-			lettersGroupedNote: (limit: number, target: string) =>
-				`最多显示最新 ${formatNumber(limit)} 封，按任务主题分组。发信和处理交接由${target}的主代理完成。`,
-			lettersPlainNote: (limit: number, target: string) =>
-				`最多显示最新 ${formatNumber(limit)} 封。发信和处理交接由${target}的主代理完成。`,
-			targetTopicSession: "对应主题会话",
-			targetFixedSession: "授权会话",
-			legacyGroup: "未分主题（旧模式）",
-			letterCount: (count: number) => `${formatNumber(count)} 封`,
-			topicGroupMeta: (session: string, count: number, topicId: string) => `${session} · ${formatNumber(count)} 封 · ${topicId}`,
+			clearTitle: "停用固定会话？",
+			clearBody: "停用后没有会话可以收发信件，新来信提醒也会关闭。信件会保留。",
+			clearAct: "停用",
+			topicsOnTitle: "开启按任务分信？",
+			topicsOnWarning: "此 Pi 上的全部私人主会话都可以发起任务，并读写各自任务的信件。收到其他设备的新任务时，在本机新建私人会话。",
+			topicsOnBody: "读取的信件会发送给会话使用的模型。开启后新来信提醒处于关闭状态，可另行开启。各设备都需要 0.2.0 或更高版本。",
+			topicsOnReplace: "当前的固定会话将失去权限，无主题的信件不会转给任务会话。如需恢复，请关闭按任务分信并重新授权该会话。",
+			topicsOffTitle: "关闭按任务分信？",
+			topicsOffBody: "任务会话将不能收发信件，新来信提醒也会关闭。信件和已指定的会话会保留。如需使用固定会话，须另行授权。",
+			topicsOffAct: "关闭",
+			notifyOnTitle: "开启新来信提醒？",
+			notifyOnWarning: "新来信和交接进展会唤醒对应会话，可能调用模型并消耗额度。",
+			notifyOnBody: "提醒不含信件正文。本机已有的旧信不会唤醒会话，尚未同步到本机的旧信仍可能唤醒。",
+			turnOn: "开启",
+
 			unnamedSession: (id: string) => `会话 ${id}`,
 			kindMessage: "传话",
 			kindHelp: "求助",
@@ -420,6 +488,45 @@ export function InboxSettings({ held, readOnly }: Props) {
 /** 未初始化或信箱打开失败时没有设备名，此时除读取状态外的调用都会被拒绝。 */
 const isOpen = (overview: Overview) => overview.device !== "";
 
+/** 没有任何会话获得过授权。已有固定会话或主题绑定时，改动须在“高级设置”中逐项确认。 */
+const isUnused = ({ route, topics }: Overview) =>
+	route.topics !== true && route.session === "" && topics.every((topic) => topic.session === "");
+
+/**
+ * 设备名单是否可以当作实时状态。名单取自最近一次与服务端的通信，出错或延迟后可能已过时。
+ * 本机未显示在线时也无法判断，因为实时连接在首次同步完成后才建立。
+ */
+const isLive = ({ devices, device, lastSync, status }: Overview, now: number) =>
+	status !== "error" && lagOf(lastSync, now).kind === "fresh" && devices?.find((item) => item.device === device)?.online === true;
+
+/** 首次启用确认所依据的设置。已有会话获得授权时为 `undefined`。 */
+const startBasis = (overview: Overview) =>
+	isUnused(overview) ? JSON.stringify([overview.device, overview.transport ?? ""]) : undefined;
+/** 授权确认所依据的设置。 */
+const routeBasis = ({ device, transport, route }: Overview) =>
+	JSON.stringify([device, transport ?? "", route.topics === true, route.session, route.notify]);
+/** 主题绑定确认所依据的设置。 */
+const topicBasis = ({ device, transport, route, topics }: Overview, id: string) => {
+	const topic = topics.find((item) => item.id === id);
+	return JSON.stringify([device, transport ?? "", route.topics === true, topic?.session ?? null, topic?.title ?? null]);
+};
+
+type Change = {
+	/** 最新设置是否仍与用户确认的内容一致。 */
+	readonly still: (latest: Overview) => boolean;
+	readonly act: (ctx: Context) => Promise<Overview>;
+	/** 与新状态同时生效，清除确认和草稿。 */
+	readonly done: () => void;
+	/** 设置已改变，撤销确认。 */
+	readonly cancel: () => void;
+};
+/**
+ * 唯一的授权写入途径。写入前重新读取状态，与确认时不一致就只更新页面，读取失败也不写入。
+ * 同一时间只进行一次写入。返回要显示的失败原因。
+ */
+type Write = (change: Change) => Promise<string | undefined>;
+type Writer = { readonly write: Write; readonly pending: boolean };
+
 type ManagerProps = { readonly manage: Manage; readonly use: Use; readonly readOnly: boolean };
 
 function Manager({ manage, use, readOnly }: ManagerProps) {
@@ -428,8 +535,17 @@ function Manager({ manage, use, readOnly }: ManagerProps) {
 	const [letters, setLetters] = useState<readonly Letter[]>();
 	const [now, setNow] = useState(() => Date.now());
 	const [manualPending, setManualPending] = useState(false);
+	const [statusError, setStatusError] = useState<string>();
+	const [lettersError, setLettersError] = useState<string>();
+	const [starting, setStarting] = useState<string>();
+	const [startError, setStartError] = useState<string>();
 	const reading = useAction(manage);
-	const syncing = useAction(manage);
+	const writing = useAction(manage);
+	const busy = useRef(false);
+	const locked = useRef(readOnly);
+	useEffect(() => {
+		locked.current = readOnly;
+	}, [readOnly]);
 	// 写操作和更新的读取都会推进序号，丢弃早先发出但晚到的状态与信件响应，防止乱序覆盖。
 	const version = useRef(0);
 	const inFlight = useRef(0);
@@ -444,6 +560,8 @@ function Manager({ manage, use, readOnly }: ManagerProps) {
 	const wrote = useCallback((next: Overview) => {
 		version.current += 1;
 		setOverview(next);
+		setStatusError(undefined);
+		setStartError(undefined);
 		setNow(Date.now());
 	}, []);
 	const { overlap } = reading;
@@ -451,22 +569,26 @@ function Manager({ manage, use, readOnly }: ManagerProps) {
 		async (manual = false) => {
 			version.current += 1;
 			const token = version.current;
+			const outdated = () => !alive.current || version.current !== token;
 			inFlight.current += 1;
 			if (manual) {
 				manualFlight.current += 1;
 				setManualPending(true);
+				setStartError(undefined);
 			}
 			try {
-				await overlap(async (ctx) => {
-					const next = await manage.status({}, ctx);
-					if (!alive.current || version.current !== token) return;
-					setOverview(next);
-					setNow(Date.now());
-					if (!isOpen(next) || use === undefined) return;
-					const mail = await use.list({ limit: LETTER_LIMIT }, ctx);
-					if (!alive.current || version.current !== token) return;
-					setLetters(mail.letters);
-				});
+				const status = await overlap((ctx) => manage.status({}, ctx));
+				if (outdated()) return;
+				if (status.kind === "failed") return setStatusError(status.error);
+				setStatusError(undefined);
+				setOverview(status.value);
+				setNow(Date.now());
+				if (!isOpen(status.value) || use === undefined) return;
+				const mail = await overlap((ctx) => use.list({ limit: LETTER_LIMIT }, ctx));
+				if (outdated()) return;
+				if (mail.kind === "failed") return setLettersError(mail.error);
+				setLettersError(undefined);
+				setLetters(mail.value.letters);
 			} finally {
 				inFlight.current -= 1;
 				if (manual) {
@@ -480,6 +602,40 @@ function Manager({ manage, use, readOnly }: ManagerProps) {
 	useEffect(() => {
 		void refresh();
 	}, [refresh]);
+	const write: Write = async ({ still, act, done, cancel }) => {
+		if (busy.current) return undefined;
+		busy.current = true;
+		// 计入进行中的读取，写入期间不发起定期刷新。
+		inFlight.current += 1;
+		try {
+			const result = await writing.run(async (ctx) => {
+				const token = version.current;
+				const latest = await manage.status({}, ctx);
+				// 读取期间页面已关闭或变为只读，不再写入。
+				if (!alive.current || locked.current) return true;
+				if (!still(latest)) {
+					cancel();
+					// 读取期间另有更新的读取时，这份状态可能更旧，改为重新读取。
+					if (version.current === token) wrote(latest);
+					else void refresh();
+					return false;
+				}
+				const next = await act(ctx);
+				done();
+				wrote(next);
+				return true;
+			});
+			if (result.kind === "done") return result.value ? undefined : t("changed");
+			if (result.kind === "busy") return undefined;
+			// 请求可能已经生效但没有收到回应，重新读取实际设置。
+			if (alive.current) void refresh();
+			return result.error;
+		} finally {
+			busy.current = false;
+			inFlight.current -= 1;
+		}
+	};
+	const writer: Writer = { write, pending: writing.pending };
 	const isHomes = overview?.transport === "homes";
 	const fastPolling = overview?.status === "syncing";
 	const pollInterval = fastPolling ? POLL_MS : isHomes ? HOMES_POLL_MS : undefined;
@@ -520,156 +676,261 @@ function Manager({ manage, use, readOnly }: ManagerProps) {
 			document.removeEventListener("visibilitychange", onVisibility);
 		};
 	}, [pollInterval, refresh]);
-	const sync = async () => {
-		const done = await syncing.run(async (ctx) => wrote(await manage.sync({}, ctx)));
-		if (done.kind === "done") await refresh(false);
-	};
-
-	const enabled = overview !== undefined && isOpen(overview);
-	const selfPresence = overview?.devices?.find((item) => item.device === overview.device);
-	const lag = overview === undefined ? { kind: "none" as const } : lagOf(overview.lastSync, now);
-	const lagText =
-		lag.kind === "none"
-			? t("lagNone")
-			: lag.unit === "underMinute"
-				? t("lagUnderMinute")
-				: lag.unit === "minute"
-					? t("lagMinutes", lag.value)
-					: lag.unit === "hour"
-						? t("lagHours", lag.value)
-						: t("lagDays", lag.value);
-	const homesNote =
-		overview?.status === "error"
-			? t("homesErrorNote")
-			: overview?.status === "syncing"
-				? t("homesSyncingNote")
-				: selfPresence === undefined
-					? t("homesDefaultNote")
-					: t(selfPresence.online ? "homesOnlineNote" : "homesOfflineNote");
-	const showDevices = overview !== undefined && (isHomes || overview.devices !== undefined);
+	const opened = overview !== undefined && isOpen(overview) ? overview : undefined;
+	const startable = opened === undefined || readOnly ? undefined : startBasis(opened);
+	if (starting !== undefined && starting !== startable) {
+		setStarting(undefined);
+		if (opened !== undefined && !readOnly) setStartError(t("expired"));
+	}
+	const headline = useHeadline(overview, now, statusError !== undefined);
 	return (
 		<Stack align="stretch" gap="small">
-			{overview === undefined && reading.error === undefined ? <RowNote>{t("loading")}</RowNote> : null}
-			{overview === undefined ? null : (
-				<>
-					<RowList>
-						<ValueRow data={{ "data-courier-status": overview.status }} label={t("statusLabel")} value={t(overview.status)} />
-						{overview.transport === undefined ? null : (
-							<ValueRow
-								data={{ "data-courier-transport": overview.transport }}
-								label={t("transportLabel")}
-								description={isHomes ? homesNote : undefined}
-								value={t(TRANSPORT_LABELS[overview.transport])}
-							/>
-						)}
-						<ValueRow label={t("device")} value={overview.device || t("noDevice")} />
-						<ValueRow
-							data={{ "data-courier-peers": "" }}
-							label={t("peers")}
-							description={overview.peers.join(t("listSep")) || undefined}
-							value={overview.peers.length === 0 ? t("none") : t("peerCount", overview.peers.length)}
-						/>
-						{isHomes ? (
-							<ValueRow
-								data={{ "data-courier-queue": String(overview.pending) }}
-								Icon={overview.pending > 0 && (overview.status === "error" || lag.kind === "delayed") ? WarningIcon : undefined}
-								label={t("queue")}
-								description={t(overview.pending > 0 ? "queuePendingNote" : "queueEmptyNote")}
-								value={overview.pending === 0 ? t("queueEmpty") : t("queueCount", overview.pending)}
-							/>
-						) : (
-							<ValueRow label={t("pending")} value={t("count", overview.pending)} />
-						)}
-						<ValueRow
-							data={isHomes ? { "data-courier-sync-lag": lag.kind } : undefined}
-							Icon={
-								isHomes && (lag.kind === "delayed" || (lag.kind === "none" && overview.status === "error"))
-									? WarningIcon
-									: undefined
-							}
-							label={t("lastSync")}
-							description={isHomes ? lagText : undefined}
-							value={overview.lastSync === 0 ? t("never") : t("at", overview.lastSync)}
-						/>
-					</RowList>
-					<ErrorLine text={overview.problem || undefined} />
-					{overview.status === "disabled" ? <RowNote>{t("setup")}</RowNote> : null}
-				</>
-			)}
-			<Stack direction="row" gap="small" wrap="wrap">
-				<Button data-courier-refresh="" hierarchy="secondary" pending={manualPending} onClick={() => void refresh(true)}>
-					{t("refresh")}
-				</Button>
-				{enabled && !readOnly ? (
-					<Button
-						data-courier-sync=""
-						hierarchy="secondary"
-						disabled={overview.status === "syncing"}
-						pending={syncing.pending}
-						onClick={() => void sync()}
-					>
-						{t("sync")}
-					</Button>
-				) : null}
-			</Stack>
-			<ErrorLine text={syncing.error ?? reading.error} />
-			{showDevices ? <Devices devices={overview.devices ?? []} ownDevice={overview.device} /> : null}
-			{enabled ? <Access manage={manage} readOnly={readOnly} route={overview.route} wrote={wrote} /> : null}
-			{enabled && (overview.route.topics === true || overview.topics.length > 0) ? (
-				<Topics
-					active={overview.route.topics === true}
-					manage={manage}
-					readOnly={readOnly}
-					topics={overview.topics}
-					wrote={wrote}
+			<div data-courier-status={overview?.status}>
+				<SyncLine
+					device={overview?.device || t("thisDevice")}
+					status={headline.status}
+					when={headline.when}
+					tone={headline.tone}
+					refreshLabel={t("refresh")}
+					onRefresh={() => void refresh(true)}
+					disabled={manualPending}
 				/>
-			) : null}
-			{enabled && letters !== undefined ? (
-				<Letters letters={letters} topics={overview.topics} topicsMode={overview.route.topics === true} />
-			) : null}
+			</div>
+			<ErrorLine text={statusError} />
+			<ErrorLine text={overview?.problem || undefined} />
+			{overview?.status === "disabled" ? <RowNote>{t("setup")}</RowNote> : null}
+			{opened === undefined ? null : (
+				<div className={styles.folds}>
+					{startable === undefined ? null : (
+						<Start
+							asking={starting !== undefined}
+							manage={manage}
+							onAsk={(next) => {
+								setStarting(next ? startable : undefined);
+								setStartError(undefined);
+							}}
+							onFailed={setStartError}
+							still={(latest) => startBasis(latest) === startable}
+							writer={writer}
+						/>
+					)}
+					<ErrorLine text={startError} />
+					{use === undefined ? null : <Letters error={lettersError} letters={letters} topics={opened.topics} />}
+					<Topics manage={manage} overview={opened} readOnly={readOnly} writer={writer} />
+					<Sync
+						live={statusError === undefined && isLive(opened, now)}
+						manage={manage}
+						now={now}
+						overview={opened}
+						readOnly={readOnly}
+						refresh={refresh}
+						writing={writing.pending}
+					/>
+					<Access manage={manage} overview={opened} readOnly={readOnly} writer={writer} />
+				</div>
+			)}
 		</Stack>
 	);
 }
 
-type DevicesProps = {
-	readonly devices: readonly DevicePresence[];
-	readonly ownDevice: string;
+type Headline = Pick<ComponentProps<typeof SyncLine>, "status" | "when" | "tone">;
+
+/** 顶部状态行的内容。`status: "error"` 也可能来自提醒失败或内容被拒，因此不写成断网，原因由 `problem` 说明。 */
+function useHeadline(overview: Overview | undefined, now: number, failed: boolean): Headline {
+	const { t } = useMessages(words);
+	if (failed) return { tone: "error", status: t("readFailed"), when: "" };
+	if (overview === undefined) return { tone: "muted", status: t("loading"), when: "" };
+	if (overview.status === "disabled") return { tone: "muted", status: t("disabled"), when: "" };
+	if (!isOpen(overview)) return { tone: "error", status: t("closed"), when: "" };
+	const isHomes = overview.transport === "homes";
+	const lag = lagOf(overview.lastSync, now);
+	const synced = () => {
+		if (lag.kind === "none") return t("never");
+		// 旧模式的页面不定期刷新，显示相对时间会逐渐失准。
+		if (!isHomes) return t("syncedAt", overview.lastSync);
+		if (lag.unit === "underMinute") return t("syncedNow");
+		return t(lag.unit === "minute" ? "syncedMinutes" : lag.unit === "hour" ? "syncedHours" : "syncedDays", lag.value);
+	};
+	const when = overview.pending === 0 ? synced() : `${synced()} · ${t("backlog", overview.pending)}`;
+	if (overview.status === "syncing") return { tone: "busy", status: t("syncing"), when };
+	const failing = overview.status === "error";
+	if (!isHomes) return failing ? { tone: "error", status: t("attention"), when } : { tone: "good", status: t("ready"), when };
+	if (failing) return { tone: "warning", status: t("homesAttention"), when };
+	if (lag.kind === "delayed") return { tone: "warning", status: t("homesDelayed"), when };
+	return isLive(overview, now)
+		? { tone: "good", status: t("homesOnline"), when }
+		: { tone: "muted", status: t("homesUnknown"), when };
+}
+
+type AskProps = ComponentProps<typeof InlineConfirm> & { readonly data: Readonly<Record<`data-${string}`, string>> };
+
+/** 行内确认。`data` 标明确认的是哪项操作。窄屏上可能出现在可见区域之外，因此出现时滚动到可见处。 */
+function Ask({ data, ...props }: AskProps) {
+	const box = useRef<HTMLDivElement>(null);
+	useEffect(() => {
+		box.current?.scrollIntoView({ block: "nearest" });
+	}, []);
+	return (
+		<div data-courier-confirm="" ref={box} {...data}>
+			<InlineConfirm {...props} />
+		</div>
+	);
+}
+
+type StartProps = {
+	readonly manage: Manage;
+	readonly writer: Writer;
+	readonly asking: boolean;
+	readonly onAsk: (next: boolean) => void;
+	readonly still: Change["still"];
+	/** 启用后或设置改变后此入口会消失，失败原因由上级显示。 */
+	readonly onFailed: (error: string | undefined) => void;
 };
 
-function Devices({ devices, ownDevice }: DevicesProps) {
+function Start({ manage, writer, asking, onAsk, still, onFailed }: StartProps) {
 	const { t } = useMessages(words);
-	const onlineCount = devices.filter((item) => item.online).length;
+	const close = () => onAsk(false);
+	const enable = async () => {
+		onFailed(undefined);
+		const error = await writer.write({
+			still,
+			act: (ctx) => manage.route({ topics: true, session: "", notify: true }, ctx),
+			done: close,
+			cancel: close,
+		});
+		if (error !== undefined) onFailed(error);
+	};
+	return (
+		<>
+			<RowList>
+				<ActionRow
+					Icon={InboxIcon}
+					data={{ "data-homes-enable": "" }}
+					disabled={writer.pending}
+					label={t("start")}
+					onChoose={() => onAsk(!asking)}
+				/>
+			</RowList>
+			{asking ? (
+				<Ask
+					data={{ "data-courier-start-confirm": "" }}
+					title={t("startTitle")}
+					text={(["startAccess", "startSessions", "startWake", "startOld", "startVersion"] as const).map((key) => (
+						<span className={styles.point} key={key}>
+							{t(key)}
+						</span>
+					))}
+					confirmLabel={t("startAct")}
+					cancelLabel={t("cancel")}
+					disabled={writer.pending}
+					onConfirm={() => void enable()}
+					onCancel={close}
+				/>
+			) : null}
+		</>
+	);
+}
+
+type SyncProps = {
+	readonly overview: Overview;
+	readonly manage: Manage;
+	readonly readOnly: boolean;
+	readonly refresh: () => Promise<void>;
+	readonly now: number;
+	/** 是否正在写入授权设置。 */
+	readonly writing: boolean;
+	/** 设备名单是否可以当作实时状态。 */
+	readonly live: boolean;
+};
+
+function Sync({ overview, manage, readOnly, refresh, writing, now, live }: SyncProps) {
+	const { t } = useMessages(words);
+	const syncing = useAction(manage);
+	const [open, setOpen] = useState(false);
+	const { devices, peers, pending, transport } = overview;
+	const isHomes = transport === "homes";
+	const lag = lagOf(overview.lastSync, now);
+	const sync = async () => {
+		// 同步的响应可能早于同时提交的设置，因此不直接显示，改为重新读取状态。
+		const done = await syncing.run((ctx) => manage.sync({}, ctx));
+		if (done.kind === "done") await refresh();
+	};
+	return (
+		<Fold
+			id="sync"
+			title={t("syncHeading")}
+			summary={
+				devices !== undefined && live ? t("devicesOnline", devices.filter((item) => item.online).length, devices.length) : undefined
+			}
+			open={open}
+			onChange={setOpen}
+		>
+			<RowList>
+				{transport === undefined ? null : (
+					<ValueRow
+						data={{ "data-courier-transport": transport }}
+						label={t("transportLabel")}
+						value={t(TRANSPORT_LABELS[transport])}
+					/>
+				)}
+				<ValueRow label={t("device")} value={overview.device} />
+				<ValueRow
+					data={{ "data-courier-peers": "" }}
+					label={t("peers")}
+					description={peers.length === 0 ? undefined : <span className={styles.wrap}>{peers.join(t("listSep"))}</span>}
+					value={peers.length === 0 ? t("none") : t("peerCount", peers.length)}
+				/>
+				<ValueRow
+					data={{ "data-courier-queue": String(pending) }}
+					label={t(isHomes ? "queue" : "pending")}
+					description={isHomes && pending > 0 ? t("queuePendingNote") : undefined}
+					value={pending === 0 ? t("none") : t("count", pending)}
+				/>
+				<ValueRow
+					data={isHomes ? { "data-courier-sync-lag": lag.kind } : undefined}
+					Icon={isHomes && lag.kind === "delayed" ? WarningIcon : undefined}
+					label={t("lastSync")}
+					value={overview.lastSync === 0 ? t("never") : t("at", overview.lastSync)}
+				/>
+				{readOnly ? null : (
+					<ActionRow
+						Icon={RefreshIcon}
+						data={{ "data-courier-sync": "" }}
+						disabled={overview.status === "syncing" || syncing.pending || writing}
+						label={t("sync")}
+						onChoose={() => void sync()}
+					/>
+				)}
+			</RowList>
+			<ErrorLine text={syncing.error} />
+			{readOnly ? null : <RowNote>{t("syncNote")}</RowNote>}
+			{isHomes || devices !== undefined ? <Devices devices={devices ?? []} live={live} ownDevice={overview.device} /> : null}
+		</Fold>
+	);
+}
+
+type DevicesProps = { readonly devices: readonly DevicePresence[]; readonly ownDevice: string; readonly live: boolean };
+
+function Devices({ devices, ownDevice, live }: DevicesProps) {
+	const { t } = useMessages(words);
+	if (devices.length === 0) return <RowNote data={{ "data-courier-devices": "empty" }}>{t("noDevices")}</RowNote>;
 	return (
 		<>
 			<RowHeading>{t("devicesHeading")}</RowHeading>
-			{devices.length === 0 ? (
-				<RowNote data={{ "data-courier-devices": "empty" }}>{t("noDevices")}</RowNote>
-			) : (
-				<>
-					<RowNote>{t("devicesSummary", onlineCount, devices.length)}</RowNote>
-					<RowList data={{ "data-courier-devices": "" }}>
-						{devices.map((item) => (
-							<ValueRow
-								key={item.device}
-								data={{ "data-courier-device-item": item.device, "data-online": String(item.online) }}
-								label={
-									<span className={styles.deviceLabel}>
-										<span className={styles.deviceName}>{item.device}</span>
-										{item.device === ownDevice ? <span className={styles.selfBadge}>{t("selfTag")}</span> : null}
-									</span>
-								}
-								description={item.lastSeen === 0 ? t("neverSeen") : t("lastSeenAt", item.lastSeen)}
-								value={
-									<span className={item.online ? styles.statusOnline : styles.statusOffline}>
-										<span aria-hidden="true" className={styles.statusDot} />
-										{t(item.online ? "online" : "offline")}
-									</span>
-								}
-							/>
-						))}
-					</RowList>
-				</>
-			)}
+			<RowList data={{ "data-courier-devices": "" }}>
+				{devices.map((item) => {
+					const seen = item.lastSeen === 0 ? t("neverSeen") : t("lastSeenAt", item.lastSeen);
+					return (
+						<ValueRow
+							key={item.device}
+							data={{ "data-courier-device-item": item.device, "data-online": String(item.online) }}
+							label={<span className={styles.wrap}>{item.device}</span>}
+							description={item.device === ownDevice ? `${t("thisDevice")} · ${seen}` : seen}
+							value={t(live ? (item.online ? "online" : "offline") : "unknown")}
+						/>
+					);
+				})}
+			</RowList>
 		</>
 	);
 }
@@ -677,414 +938,542 @@ function Devices({ devices, ownDevice }: DevicesProps) {
 type AccessProps = {
 	readonly manage: Manage;
 	readonly readOnly: boolean;
-	readonly route: Route;
-	readonly wrote: (next: Overview) => void;
+	readonly overview: Overview;
+	readonly writer: Writer;
 };
 
-function Access({ manage, readOnly, route, wrote }: AccessProps) {
+type AccessAsk = {
+	readonly kind: "topicsOn" | "topicsOff" | "notifyOn" | "authorize" | "clear";
+	readonly session: string;
+	/** 提出时的授权设置。设置改变后，确认的内容不再成立。 */
+	readonly basis: string;
+};
+
+function Access({ manage, readOnly, overview, writer }: AccessProps) {
 	const { t } = useMessages(words);
-	const action = useAction(manage);
+	const { route } = overview;
+	const { pending } = writer;
+	const [open, setOpen] = useState(false);
 	const [draft, setDraft] = useState<string>();
 	const [problem, setProblem] = useState<string>();
-	const [askedSession, setAskedSession] = useState<string>();
-	const [askingTopics, setAskingTopics] = useState(false);
-	const [askingNotify, setAskingNotify] = useState(false);
+	const [asked, setAsked] = useState<AccessAsk>();
+	const [failure, setFailure] = useState<string>();
 	const topicsMode = route.topics === true;
+	const basis = routeBasis(overview);
 	const input = draft ?? route.session;
 	const session = sessionOf(input);
-	const names = useTargetNames({ workspaces: topicsMode || session === undefined ? [] : [session as WorkspaceId] });
+	// 草稿与已生效的会话不同时，两者分开显示。
+	const edited = !readOnly && draft !== undefined && (draft.trim() === "" ? route.session !== "" : session !== route.session);
+	const lookup = [...new Set([session, route.session])].filter((id) => id !== undefined && id !== "") as WorkspaceId[];
+	const names = useTargetNames({ workspaces: !open || topicsMode ? [] : lookup });
+	const active = {
+		description: route.session === "" ? undefined : <span className={styles.wrap}>{route.session}</span>,
+		value: (
+			<span className={styles.wrap} dir="auto">
+				{route.session === ""
+					? t("sessionUnset")
+					: names.workspaces.get(route.session as WorkspaceId)?.name || t("unnamedSession", route.session.slice(0, 8))}
+			</span>
+		),
+	};
 	const target = session === undefined ? undefined : names.workspaces.get(session as WorkspaceId);
 	const isWorkspace = target !== undefined && target.kind !== SessionWorkspace.name;
+	if (asked !== undefined && (readOnly || !open || asked.basis !== basis || (asked.kind === "authorize" && isWorkspace))) {
+		setAsked(undefined);
+		if (!readOnly && asked.basis !== basis) setFailure(t("expired"));
+	}
 	const describe = () => {
+		if (edited && input.trim() === "") return t("sessionClearing");
 		if (session === undefined || names.loading) return t("sessionHint");
 		if (target === undefined) return t("sessionUnknown");
 		return isWorkspace ? t("sessionIsWorkspace") : t("sessionNamed", target.name || session);
 	};
-	const write = (next: Route) =>
-		action.run(async (ctx) => {
-			wrote(await manage.route(next, ctx));
+	const write = async (next: Route, done: () => void) => {
+		setFailure(undefined);
+		const error = await writer.write({
+			still: (latest) => routeBasis(latest) === basis,
+			act: (ctx) => manage.route(next, ctx),
+			done: () => {
+				setAsked(undefined);
+				done();
+			},
+			cancel: () => setAsked(undefined),
+		});
+		if (error !== undefined) setFailure(error);
+	};
+	const confirm = (next: Route) =>
+		void write(next, () => {
 			setDraft(undefined);
 			setProblem(undefined);
 		});
+	const ask = (kind: AccessAsk["kind"], target = "") => {
+		setProblem(undefined);
+		setFailure(undefined);
+		setAsked({ kind, session: target, basis });
+	};
 	const save = () => {
-		if (readOnly || action.pending || draft === undefined) return;
-		if (draft.trim() === "") return void write({ topics: false, session: "", notify: false });
+		if (readOnly || pending || draft === undefined) return;
+		if (draft.trim() === "") return route.session === "" ? setDraft(undefined) : ask("clear");
 		if (session === undefined) return setProblem(t("invalidSession"));
 		if (isWorkspace) return setProblem(t("sessionIsWorkspace"));
 		if (session === route.session) return setDraft(undefined);
-		setAskedSession(session);
-	};
-	const toggleTopics = (next: boolean) => {
-		if (action.pending) return;
-		setProblem(undefined);
-		if (next) return setAskingTopics(true);
-		void write({ topics: false, session: "", notify: false });
+		ask("authorize", session);
 	};
 	const toggleNotify = (next: boolean) => {
-		if (action.pending) return;
-		setProblem(undefined);
-		if (next) return setAskingNotify(true);
-		void action.run(async (ctx) =>
-			wrote(await manage.route({ topics: topicsMode, session: topicsMode ? "" : route.session, notify: false }, ctx)),
-		);
+		if (pending) return;
+		if (next) return ask("notifyOn");
+		void write({ topics: topicsMode, session: topicsMode ? "" : route.session, notify: false }, () => {});
 	};
-	const notifySwitch = (
-		<SwitchRow
-			data={{ "data-courier-notify": "" }}
-			checked={route.notify}
-			disabled={action.pending || (!topicsMode && route.session === "")}
-			label={t("notifyLabel")}
-			description={t(topicsMode ? "notifyTopicsWhat" : "notifyFixedWhat")}
-			onChange={readOnly ? undefined : toggleNotify}
-		/>
-	);
+	const confirming = {
+		cancelLabel: t("cancel"),
+		disabled: pending,
+		onCancel: () => setAsked(undefined),
+	};
+	const mode = topicsMode ? t("accessTopics") : route.session === "" ? t("accessNone") : t("accessFixed");
+	const authorized = topicsMode || route.session !== "";
 	return (
-		<>
-			<RowHeading>{t(topicsMode ? "accessTopicsHeading" : "accessFixedHeading")}</RowHeading>
+		<Fold
+			id="advanced"
+			title={t("advancedHeading")}
+			summary={authorized ? `${mode} · ${t(route.notify ? "notifyOn" : "notifyOff")}` : mode}
+			open={open}
+			onChange={setOpen}
+		>
 			<RowList>
 				<SwitchRow
 					data={{ "data-courier-topics": "" }}
 					checked={topicsMode}
-					disabled={action.pending}
+					disabled={pending}
 					label={t("topicsLabel")}
 					description={t("topicsWhat")}
-					onChange={readOnly ? undefined : toggleTopics}
+					onChange={readOnly ? undefined : (next) => ask(next ? "topicsOn" : "topicsOff")}
 				/>
-				{topicsMode ? notifySwitch : null}
 			</RowList>
-			{topicsMode ? (
-				<ErrorLine text={action.error} />
-			) : (
+			{asked?.kind === "topicsOn" ? (
+				<Ask
+					{...confirming}
+					data={{ "data-courier-topics-confirm": "on" }}
+					title={t("topicsOnTitle")}
+					text={
+						<>
+							<span className={styles.point}>{t("topicsOnWarning")}</span>
+							<span className={styles.point}>{t("topicsOnBody")}</span>
+							{route.session === "" ? null : <span className={styles.point}>{t("topicsOnReplace")}</span>}
+						</>
+					}
+					confirmLabel={t("turnOn")}
+					onConfirm={() => confirm({ topics: true, session: "", notify: false })}
+				/>
+			) : asked?.kind === "topicsOff" ? (
+				<Ask
+					{...confirming}
+					danger
+					data={{ "data-courier-topics-confirm": "off" }}
+					title={t("topicsOffTitle")}
+					text={t("topicsOffBody")}
+					confirmLabel={t("topicsOffAct")}
+					onConfirm={() => confirm({ topics: false, session: "", notify: false })}
+				/>
+			) : null}
+			{topicsMode ? null : (
 				<>
+					<RowHeading>{t("fixedHeading")}</RowHeading>
 					<RowNote>{t("fixedNote")}</RowNote>
 					<RowList>
 						{readOnly ? (
-							<ValueRow
-								label={t("sessionLabel")}
-								description={route.session ? describe() : undefined}
-								value={route.session || t("sessionUnset")}
-							/>
+							<ValueRow data={{ "data-courier-session": "" }} label={t("sessionLabel")} {...active} />
 						) : (
 							<InputRow
 								data={{ "data-courier-session": "" }}
-								label={t("sessionLabel")}
+								label={t(edited ? "sessionDraft" : "sessionLabel")}
 								description={describe()}
-								placeholder={t("sessionUnset")}
+								placeholder={t(edited ? "sessionDraftEmpty" : "sessionUnset")}
 								value={input}
 								onChange={(value) => {
+									// 已确认的写入完成后会清空草稿，期间不接受输入。
+									if (pending) return;
+									setFailure(undefined);
 									setDraft(value);
 									setProblem(undefined);
+									setAsked(undefined);
 								}}
 								onSubmit={save}
 							/>
 						)}
+						{open && edited ? (
+							<ValueRow data={{ "data-courier-session-active": route.session }} label={t("sessionActive")} {...active} />
+						) : null}
 					</RowList>
-					<ErrorLine text={problem ?? action.error} />
+					<ErrorLine text={problem} />
 					{readOnly ? null : (
 						<Stack align="end">
 							<Button
 								data-courier-save=""
 								disabled={input.trim() === route.session}
 								hierarchy="secondary"
-								pending={action.pending}
+								pending={pending}
 								onClick={save}
 							>
 								{t("save")}
 							</Button>
 						</Stack>
 					)}
-					<RowList>{notifySwitch}</RowList>
+					{asked?.kind === "authorize" ? (
+						<Ask
+							{...confirming}
+							data={{ "data-courier-session-confirm": "authorize" }}
+							title={t("authorizeTitle", target?.name || asked.session)}
+							text={
+								<>
+									<span className={styles.point}>{t("authorizeWarning")}</span>
+									<span className={styles.point}>{t("authorizeBody")}</span>
+									{route.session === "" ? null : <span className={styles.point}>{t("authorizeReplace")}</span>}
+									{route.notify ? <span className={styles.point}>{t("authorizeNotify")}</span> : null}
+								</>
+							}
+							confirmLabel={t("authorizeAct")}
+							onConfirm={() => confirm({ topics: false, session: asked.session, notify: route.notify })}
+						/>
+					) : asked?.kind === "clear" ? (
+						<Ask
+							{...confirming}
+							danger
+							data={{ "data-courier-session-confirm": "clear" }}
+							title={t("clearTitle")}
+							text={t("clearBody")}
+							confirmLabel={t("clearAct")}
+							onConfirm={() => confirm({ topics: false, session: "", notify: false })}
+						/>
+					) : null}
 				</>
 			)}
-			{askedSession === undefined ? null : (
-				<ConfirmSheet
-					title={t("authorizeTitle", target?.name || askedSession)}
-					text={
-						<>
-							<strong>{t("authorizeWarning")}</strong> {t("authorizeBody")}
-							{route.session === "" ? null : t("authorizeReplace")}
-						</>
-					}
-					act={t("authorizeAct")}
-					data={{ "data-courier-confirm": "" }}
-					onConfirm={async (ctx) => {
-						wrote(await manage.route({ topics: false, session: askedSession, notify: route.notify }, ctx));
-						setDraft(undefined);
-					}}
-					onClose={() => setAskedSession(undefined)}
+			<RowList>
+				<SwitchRow
+					data={{ "data-courier-notify": "" }}
+					checked={route.notify}
+					disabled={pending || !authorized}
+					label={t("notifyLabel")}
+					description={t(topicsMode ? "notifyTopicsWhat" : "notifyFixedWhat")}
+					onChange={readOnly ? undefined : toggleNotify}
 				/>
-			)}
-			{askingTopics ? (
-				<ConfirmSheet
-					title={t("topicsConfirmTitle")}
+			</RowList>
+			{asked?.kind === "notifyOn" ? (
+				<Ask
+					{...confirming}
+					data={{ "data-courier-notify-confirm": "" }}
+					title={t("notifyOnTitle")}
 					text={
 						<>
-							<strong>{t("topicsConfirmWarning")}</strong> {t("topicsConfirmBody")}
-							{route.session === "" ? null : t("topicsConfirmReplace")}
+							<span className={styles.point}>{t("notifyOnWarning")}</span>
+							<span className={styles.point}>{t("notifyOnBody")}</span>
 						</>
 					}
-					act={t("enable")}
-					data={{ "data-courier-confirm": "", "data-courier-topics-confirm": "" }}
-					onConfirm={async (ctx) => {
-						wrote(await manage.route({ topics: true, session: "", notify: false }, ctx));
-						setDraft(undefined);
-						setProblem(undefined);
-					}}
-					onClose={() => setAskingTopics(false)}
+					confirmLabel={t("turnOn")}
+					onConfirm={() => confirm({ topics: topicsMode, session: topicsMode ? "" : route.session, notify: true })}
 				/>
 			) : null}
-			{askingNotify ? (
-				<ConfirmSheet
-					title={t("notifyConfirmTitle")}
-					text={
-						<>
-							<strong>{t("notifyConfirmWarning")}</strong> {t("notifyConfirmBody")}
-						</>
-					}
-					act={t("enable")}
-					data={{ "data-courier-confirm": "", "data-courier-notify-confirm": "" }}
-					onConfirm={async (ctx) => {
-						wrote(await manage.route({ topics: topicsMode, session: topicsMode ? "" : route.session, notify: true }, ctx));
-					}}
-					onClose={() => setAskingNotify(false)}
-				/>
-			) : null}
-		</>
+			<ErrorLine text={failure} />
+		</Fold>
 	);
 }
 
-const TOPIC_SHEET = "topic";
+/** 主题 ID 的简短形式“设备 · 编号开头”，用来区分同名任务。 */
+function shortTopic(id: string): string {
+	const at = id.lastIndexOf("/");
+	return at < 0 ? id.slice(0, 8) : `${id.slice(0, at)} · ${id.slice(at + 1, at + 9)}`;
+}
+
+/** 与其他主题重名的标题。 */
+function repeated(topics: readonly Pick<Topic, "title">[]): ReadonlySet<string> {
+	const seen = new Set<string>();
+	const twice = new Set<string>();
+	for (const { title } of topics) (seen.has(title) ? twice : seen).add(title);
+	return twice;
+}
 
 type TopicsProps = {
-	readonly active: boolean;
-	readonly topics: readonly Topic[];
+	readonly overview: Overview;
 	readonly manage: Manage;
 	readonly readOnly: boolean;
-	readonly wrote: (next: Overview) => void;
+	readonly writer: Writer;
 };
 
-function Topics({ active, topics, manage, readOnly, wrote }: TopicsProps) {
+function Topics({ overview, manage, readOnly, writer }: TopicsProps) {
 	const { t } = useMessages(words);
-	const nameOf = useSessionNames(topics.map((topic) => topic.session));
-	const sheet = useSheet();
-	const [pickedId, setPickedId] = useState<string>();
-	const picked = topics.find((topic) => topic.id === pickedId);
+	const { topics } = overview;
+	const active = overview.route.topics === true;
+	const [open, setOpen] = useState(false);
+	const nameOf = useSessionNames(open ? topics.map((topic) => topic.session) : []);
+	const twice = repeated(topics);
+	const unbound = topics.filter((topic) => topic.session === "").length;
+	const summary =
+		!active && topics.length === 0
+			? t("topicsLater")
+			: [
+					topics.length === 0 ? t("none") : t("topicsCount", topics.length),
+					active ? (unbound === 0 ? "" : t("topicsUnbound", unbound)) : t("topicsOff"),
+				]
+					.filter(Boolean)
+					.join(" · ");
+	const note = active
+		? topics.length === 0
+			? "topicsEmptyNote"
+			: "topicsActiveNote"
+		: topics.length === 0
+			? "topicsLaterNote"
+			: "topicsInactiveNote";
 	return (
-		<>
-			<RowHeading>{t("topicsHeading")}</RowHeading>
-			<RowNote>{t(!active ? "topicsInactiveNote" : topics.length === 0 ? "topicsEmptyNote" : "topicsActiveNote")}</RowNote>
+		<Fold id="topics" title={t("topicsHeading")} summary={summary} open={open} onChange={setOpen}>
+			<RowNote>{t(note)}</RowNote>
 			{topics.length === 0 ? null : (
-				<RowList data={{ "data-courier-topic-list": "" }}>
-					{topics.map((topic) => {
-						const title = topic.title || topic.id;
-						const bound = topic.session !== "";
-						return (
-							<ValueRow
-								key={topic.id}
-								data={{ "data-courier-topic": topic.id }}
-								label={
-									<span className={styles.wrap} dir="auto">
-										{title}
-									</span>
-								}
-								description={
-									<span className={styles.wrap} dir="auto">
-										{bound ? `${nameOf(topic.session)} · ${topic.id}` : topic.id}
-									</span>
-								}
-								value={t(bound ? "bound" : "unbound")}
-								onChoose={
-									readOnly || !active
-										? undefined
-										: () => {
-												setPickedId(topic.id);
-												sheet.open(TOPIC_SHEET);
-											}
-								}
-							/>
-						);
-					})}
-				</RowList>
+				<ul className={styles.items} data-courier-topic-list="">
+					{topics.map((topic) => (
+						<TopicItem
+							key={topic.id}
+							editable={active && !readOnly}
+							readOnly={readOnly}
+							overview={overview}
+							manage={manage}
+							meta={[
+								topic.session === "" ? t("unbound") : nameOf(topic.session),
+								twice.has(topic.title) ? shortTopic(topic.id) : "",
+							]
+								.filter(Boolean)
+								.join(" · ")}
+							shown={open}
+							topic={topic}
+							writer={writer}
+						/>
+					))}
+				</ul>
 			)}
-			{active && picked !== undefined && sheet.isOpen(TOPIC_SHEET) ? (
-				<SheetFrame title={picked.title || picked.id} onClose={sheet.close}>
-					<TopicEditor key={picked.id} manage={manage} topic={picked} topics={topics} wrote={wrote} onClose={sheet.close} />
-				</SheetFrame>
-			) : null}
-		</>
+		</Fold>
 	);
 }
 
-type TopicEditorProps = {
+type TopicItemProps = {
 	readonly topic: Topic;
-	readonly topics: readonly Topic[];
+	readonly overview: Overview;
+	readonly meta: string;
+	readonly editable: boolean;
+	readonly readOnly: boolean;
+	/** 所在的折叠区是否展开。 */
+	readonly shown: boolean;
 	readonly manage: Manage;
-	readonly wrote: (next: Overview) => void;
-	readonly onClose: () => void;
+	readonly writer: Writer;
 };
 
-function TopicEditor({ topic, topics, manage, wrote, onClose }: TopicEditorProps) {
+/** 一个主题及其详情。草稿保存在这里，收起详情后仍保留。 */
+function TopicItem({ topic, overview, meta, editable, readOnly, shown, manage, writer }: TopicItemProps) {
 	const { t } = useMessages(words);
+	const { topics } = overview;
+	const { pending } = writer;
+	const [open, setOpen] = useState(false);
 	const [input, setInput] = useState("");
 	const [problem, setProblem] = useState<string>();
-	const [asked, setAsked] = useState<string>();
-	const linked = useRef(false);
+	const [asked, setAsked] = useState<{ readonly session: string; readonly basis: string }>();
+	const [failure, setFailure] = useState<string>();
 	const session = sessionOf(input);
-	const lookup = [topic.session, session].filter((id): id is string => id !== undefined && id !== "");
-	const names = useTargetNames({ workspaces: [...new Set(lookup)] as WorkspaceId[] });
-	const current = topic.session === "" ? undefined : names.workspaces.get(topic.session as WorkspaceId);
+	const lookup = open && shown && session !== undefined ? [session as WorkspaceId] : [];
+	const names = useTargetNames({ workspaces: lookup });
 	const target = session === undefined ? undefined : names.workspaces.get(session as WorkspaceId);
 	const isWorkspace = target !== undefined && target.kind !== SessionWorkspace.name;
 	const conflict = session === undefined ? undefined : topics.find((item) => item.session === session && item.id !== topic.id);
+	const basis = topicBasis(overview, topic.id);
+	// 收起、失去权限、主题改绑或目标会话不再可选时，确认的内容不再成立。
+	if (
+		asked !== undefined &&
+		(!editable || !shown || !open || asked.basis !== basis || isWorkspace || conflict !== undefined || session === topic.session)
+	) {
+		setAsked(undefined);
+		if (!readOnly && (asked.basis !== basis || conflict !== undefined)) setFailure(t("expired"));
+	}
 	const describe = () => {
 		if (session === undefined || names.loading) return t("sessionHint");
-		if (conflict !== undefined) return t("topicConflict", conflict.title || conflict.id);
+		if (conflict !== undefined) return t("topicConflict", conflict.title);
 		if (target === undefined) return t("sessionUnknown");
 		return isWorkspace ? t("sessionIsWorkspace") : t("sessionNamed", target.name || session);
 	};
 	const save = () => {
-		if (input.trim() === "" || session === undefined) return setProblem(t("invalidSession"));
+		if (!editable || pending) return;
+		if (session === undefined) return setProblem(t("invalidSession"));
 		if (isWorkspace) return setProblem(t("sessionIsWorkspace"));
 		if (session === topic.session) return setProblem(t("topicAlreadyBound"));
-		if (conflict !== undefined) return setProblem(t("topicConflictError", conflict.title || conflict.id));
+		if (conflict !== undefined) return setProblem(t("topicConflictError", conflict.title));
 		setProblem(undefined);
-		setAsked(session);
+		setFailure(undefined);
+		setAsked({ session, basis });
+	};
+	const link = async (next: string) => {
+		setFailure(undefined);
+		const error = await writer.write({
+			still: (latest) =>
+				topicBasis(latest, topic.id) === basis && latest.topics.every((item) => item.id === topic.id || item.session !== next),
+			act: (ctx) => manage.link({ topic: topic.id, session: next }, ctx),
+			done: () => {
+				setAsked(undefined);
+				setInput("");
+				setOpen(false);
+			},
+			cancel: () => setAsked(undefined),
+		});
+		if (error !== undefined) setFailure(error);
 	};
 	const rebinding = topic.session !== "";
 	const actionLabel = t(rebinding ? "rebindAct" : "bindAct");
 	return (
-		<Stack align="stretch" gap="small">
-			<RowList>
-				<ValueRow label={t("topicIdLabel")} description={<span className={styles.wrap}>{topic.id}</span>} />
-				<ValueRow
-					label={t("currentSessionLabel")}
-					description={topic.session === "" ? undefined : <span className={styles.wrap}>{topic.session}</span>}
-					value={topic.session === "" ? t("unbound") : current?.name || t("unnamedSession", topic.session.slice(0, 8))}
-				/>
-			</RowList>
-			<RowNote>{t("topicRebindNote")}</RowNote>
-			<RowList>
-				<InputRow
-					data={{ "data-courier-topic-session": "" }}
-					label={t(rebinding ? "rebindInputLabel" : "bindInputLabel")}
-					description={describe()}
-					placeholder={t("topicSessionPlaceholder")}
-					value={input}
-					onChange={(value) => {
-						setInput(value);
-						setProblem(undefined);
-					}}
-					onSubmit={save}
-				/>
-			</RowList>
-			<ErrorLine text={problem} />
-			<Stack align="end">
-				<Button
-					data-courier-topic-save=""
-					disabled={input.trim() === "" || session === topic.session}
-					hierarchy="secondary"
-					onClick={save}
-				>
-					{actionLabel}
-				</Button>
-			</Stack>
-			{asked === undefined ? null : (
-				<ConfirmSheet
-					title={t("topicConfirmTitle", actionLabel, target?.name || asked)}
-					text={
-						<>
-							<strong>{t("topicConfirmWarning", topic.title || topic.id)}</strong> {t("topicConfirmBody")}
-							{rebinding ? t("topicConfirmReplace") : null}
-						</>
-					}
-					act={actionLabel}
-					data={{ "data-courier-confirm": "", "data-courier-topic-confirm": "" }}
-					onConfirm={async (ctx) => {
-						const next = await manage.link({ topic: topic.id, session: asked }, ctx);
-						linked.current = true;
-						wrote(next);
-						setInput("");
-					}}
-					onClose={() => {
-						setAsked(undefined);
-						if (linked.current) onClose();
-					}}
-				/>
-			)}
-		</Stack>
+		<Collapsible.Root className={styles.item} open={open} onOpenChange={setOpen} render={<li />}>
+			<Collapsible.Trigger className={styles.trigger} data-courier-topic={topic.id}>
+				{rebinding ? null : <WarningIcon className={styles.mark} />}
+				<span className={styles.summary}>
+					<span className={styles.title} dir="auto">
+						{topic.title}
+					</span>
+					<span className={styles.meta} dir="auto">
+						{meta}
+					</span>
+				</span>
+				<ExpandMoreIcon className={styles.chevron} />
+			</Collapsible.Trigger>
+			<Collapsible.Panel className={styles.detail}>
+				<RowList>
+					<ValueRow label={t("topicIdLabel")} description={<span className={styles.wrap}>{topic.id}</span>} />
+					{rebinding ? (
+						<ValueRow label={t("sessionIdLabel")} description={<span className={styles.wrap}>{topic.session}</span>} />
+					) : null}
+					{editable ? (
+						<InputRow
+							data={{ "data-courier-topic-session": "" }}
+							label={t(rebinding ? "rebindInputLabel" : "bindInputLabel")}
+							description={describe()}
+							placeholder={t("topicSessionPlaceholder")}
+							value={input}
+							onChange={(value) => {
+								if (pending) return;
+								setFailure(undefined);
+								setInput(value);
+								setProblem(undefined);
+								setAsked(undefined);
+							}}
+							onSubmit={save}
+						/>
+					) : null}
+				</RowList>
+				<ErrorLine text={problem} />
+				{editable ? (
+					<Stack align="end">
+						<Button
+							data-courier-topic-save=""
+							disabled={input.trim() === "" || session === topic.session}
+							hierarchy="secondary"
+							pending={pending}
+							onClick={save}
+						>
+							{actionLabel}
+						</Button>
+					</Stack>
+				) : null}
+				{asked === undefined ? null : (
+					<Ask
+						data={{ "data-courier-topic-confirm": "" }}
+						title={t(rebinding ? "rebindTitle" : "bindTitle", target?.name || asked.session)}
+						text={
+							<>
+								<span className={styles.point}>{t("bindWarning", topic.title)}</span>
+								<span className={styles.point}>{t("bindBody")}</span>
+								{rebinding ? <span className={styles.point}>{t("bindReplace")}</span> : null}
+							</>
+						}
+						confirmLabel={actionLabel}
+						cancelLabel={t("cancel")}
+						disabled={pending}
+						onConfirm={() => void link(asked.session)}
+						onCancel={() => setAsked(undefined)}
+					/>
+				)}
+				<ErrorLine text={failure} />
+			</Collapsible.Panel>
+		</Collapsible.Root>
 	);
 }
 
 type LettersProps = {
-	readonly letters: readonly Letter[];
+	readonly letters: readonly Letter[] | undefined;
 	readonly topics: readonly Topic[];
-	readonly topicsMode: boolean;
+	readonly error: string | undefined;
 };
 
-function Letters({ letters, topics, topicsMode }: LettersProps) {
+function Letters({ letters, topics, error }: LettersProps) {
 	const { t } = useMessages(words);
-	const hasTopics = letters.some((letter) => letter.topic !== undefined);
-	const nameOf = useSessionNames(hasTopics ? topics.map((topic) => topic.session) : []);
+	const [open, setOpen] = useState(false);
 	const byTopic = new Map(topics.map((topic) => [topic.id, topic]));
 	const grouped = new Map<string, Letter[]>();
-	if (hasTopics) {
-		for (const letter of letters) {
-			const key = letter.topic ?? "";
-			const list = grouped.get(key);
-			if (list === undefined) grouped.set(key, [letter]);
-			else list.push(letter);
-		}
+	for (const letter of letters ?? []) {
+		const key = letter.topic ?? "";
+		const list = grouped.get(key);
+		if (list === undefined) grouped.set(key, [letter]);
+		else list.push(letter);
 	}
-	const targetLabel = t(topicsMode ? "targetTopicSession" : "targetFixedSession");
+	const groups = [...grouped].map(([id, items]) => ({
+		id,
+		items,
+		session: byTopic.get(id)?.session ?? "",
+		title: id === "" ? t("legacyGroup") : byTopic.get(id)?.title || items.find((item) => item.title)?.title || shortTopic(id),
+	}));
+	const nameOf = useSessionNames(open ? groups.map((group) => group.session) : []);
+	const twice = repeated(groups);
+	const summary =
+		error !== undefined
+			? t("lettersFailed")
+			: letters === undefined
+				? undefined
+				: letters.length === 0
+					? t("lettersNone")
+					: t("lettersCount", letters.length);
+	// 全部是无主题的信件时不分组。
+	const plain = groups.length === 1 && groups[0]?.id === "";
 	return (
-		<>
-			<RowHeading>{t("lettersHeading")}</RowHeading>
-			<RowNote>
-				{letters.length === 0
-					? t("lettersEmpty")
-					: t(hasTopics ? "lettersGroupedNote" : "lettersPlainNote", LETTER_LIMIT, targetLabel)}
-			</RowNote>
-			{letters.length === 0 ? null : hasTopics ? (
-				<div className={styles.groups} data-courier-letters="">
-					{[...grouped.entries()].map(([topicId, items]) => {
-						const topic = topicId === "" ? undefined : byTopic.get(topicId);
-						const title = topicId === "" ? t("legacyGroup") : topic?.title || items.find((item) => item.title)?.title || topicId;
-						const meta =
-							topicId === ""
-								? t("letterCount", items.length)
-								: t(
-										"topicGroupMeta",
-										topic === undefined || topic.session === "" ? t("unbound") : nameOf(topic.session),
-										items.length,
-										topicId,
-									);
-						return (
-							<section className={styles.group} data-courier-letter-topic={topicId} key={topicId}>
-								<div className={styles.groupHead}>
-									<span className={styles.groupTitle} dir="auto">
-										{title}
-									</span>
-									<span className={styles.groupMeta} dir="auto">
-										{meta}
-									</span>
-								</div>
-								<ul className={styles.letters}>
-									{items.map((letter) => (
-										<LetterItem key={letter.id} letter={letter} />
-									))}
-								</ul>
-							</section>
-						);
-					})}
-				</div>
+		<Fold id="letters" title={t("lettersHeading")} summary={summary} open={open} onChange={setOpen}>
+			<ErrorLine text={error} />
+			{letters === undefined ? (
+				error === undefined ? (
+					<RowNote>{t("loading")}</RowNote>
+				) : null
 			) : (
-				<ul className={styles.letters} data-courier-letters="">
-					{letters.map((letter) => (
-						<LetterItem key={letter.id} letter={letter} />
-					))}
-				</ul>
+				<>
+					<RowNote>{letters.length === 0 ? t("lettersEmpty") : t("lettersNote", LETTER_LIMIT)}</RowNote>
+					{letters.length === 0 ? null : (
+						<div className={styles.groups} data-courier-letters="">
+							{groups.map(({ id, items, session, title }) => (
+								<section data-courier-letter-topic={id} key={id}>
+									{plain ? null : (
+										<div className={styles.groupHead}>
+											<span className={styles.title} dir="auto">
+												{title}
+											</span>
+											<span className={styles.meta} dir="auto">
+												{[
+													id === "" ? "" : session === "" ? t("unbound") : nameOf(session),
+													t("letterCount", items.length),
+													id !== "" && twice.has(title) ? shortTopic(id) : "",
+												]
+													.filter(Boolean)
+													.join(" · ")}
+											</span>
+										</div>
+									)}
+									<ul className={styles.items}>
+										{items.map((letter) => (
+											<LetterItem key={letter.id} letter={letter} />
+										))}
+									</ul>
+								</section>
+							))}
+						</div>
+					)}
+				</>
 			)}
-		</>
+		</Fold>
 	);
 }
 
@@ -1100,7 +1489,7 @@ function useSessionNames(sessions: readonly string[]): (session: string) => stri
 function LetterItem({ letter }: { readonly letter: Letter }) {
 	const { t } = useMessages(words);
 	return (
-		<Collapsible.Root className={styles.letter} data-courier-letter={letter.id} render={<li />}>
+		<Collapsible.Root className={styles.item} data-courier-letter={letter.id} render={<li />}>
 			<Collapsible.Trigger className={styles.trigger}>
 				<span className={styles.summary}>
 					<span className={styles.meta}>
@@ -1123,6 +1512,16 @@ function LetterItem({ letter }: { readonly letter: Letter }) {
 						<Body checklist={step.checklist} text={step.text} />
 					</div>
 				))}
+				<div className={styles.meta}>
+					{letter.topic === undefined ? null : (
+						<div>
+							{t("topicIdLabel")} · {letter.topic}
+						</div>
+					)}
+					<div>
+						{t("letterIdLabel")} · {letter.id}
+					</div>
+				</div>
 			</Collapsible.Panel>
 		</Collapsible.Root>
 	);

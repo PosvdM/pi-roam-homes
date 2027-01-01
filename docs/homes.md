@@ -8,7 +8,7 @@ Homes 服务（`services/homes/server.mjs`）是 Pi Roam Homes 的常驻同步�
 
 - **Homes 服务（`services/homes/server.mjs`）**：单进程常驻服务，在数据目录的 `homes-server.sqlite` 中维护设备令牌哈希、持久递增序号 `seq`、事件位置标识（`anchor`）、更新流与禁录记录。仅监听本机回环地址 `127.0.0.1`，对外 TLS 终止由外部反向代理完成。
 - **插件客户端（`packages/core/hub.ts`）**：Chronicle 与 Courier 各自在插件设备目录下读取 `homes.json`，在本地 `homes.sqlite` 维护缓存、离线队列、同步游标、水位记录与授权元数据。同一设备的令牌可供两个插件复用，两插件的本地缓存与授权相互独立。
-- **可读 Markdown 备份（`services/homes/backup.mjs`）**：独立运行的定时导出脚本，默认关闭。通过 `readSnapshot(dir)` 同步只读读取一致快照，过滤已禁录会话的归档页，不导出设备令牌或在线状态。
+- **可读 Markdown 备份（`services/homes/backup.mjs`）**：部署在服务端主机上的独立定时导出脚本，初始关闭，不属于插件自动功能。通过 `readSnapshot(dir)` 同步只读读取一致快照，过滤已禁录会话的归档页，不导出设备令牌或在线状态。
 
 模式由本地配置决定：插件设备目录存在 `homes.json` 时只使用 Homes 模式，配置非法、凭据错配或断线时不会回退到旧模式；不存在 `homes.json` 时才读取 `device.json` 走 0.1.1 的 GitHub 密文分块或本地目录模式。升级插件不会默认切换模式，也不会自动迁移旧数据、凭据或授权。
 
@@ -67,10 +67,10 @@ Homes 服务以明文保存对话与信件，部署和运维须落实以下边�
 - 令牌与其他凭据不得写入 URL、查询参数、进程日志、Git 仓库或备份文件。
 - 设备丢失、报废或疑似令牌泄漏时，立即在服务端执行 `node services/homes/server.mjs revoke DIR DEVICE`。服务端同时在每秒定时检查中主动断开已撤销设备的 WebSocket 连接。
 
-### 升级不默认切换
+### 升级不切换模式且不自动授权
 
-- 从 0.1.1 升级两个插件时，已有 `device.json` 实例继续以旧模式运行，不会自动接入 Homes 服务，也不会自动迁移历史密文、凭据或会话授权。
-- 切换到 Homes 服务需由所有者手动在客户端执行 `setup.mjs homes` 配置，并在插件设置页重新核对授权。
+- 从 0.1.1 或 0.2.0 升级两个插件时，已有 `device.json` 实例继续以旧模式运行，不会自动接入 Homes 服务，也不会自动迁移历史密文、凭据或会话授权；已有 `homes.json` 实例保持原连接与配置不变，不自动授予新权限。
+- 切换到 Homes 服务需由实例所有者手动在客户端执行 `setup.mjs homes` 配置，并在插件全局设置页重新核对并确认授权。
 
 ## 同步协议与数据限制
 
@@ -128,7 +128,7 @@ Homes 服务以明文保存对话与信件，部署和运维须落实以下边�
 
 ## 可读 Markdown 私有备份
 
-`services/homes/backup.mjs` 从 Homes 数据库读取快照、渲染可读 Markdown 并单向增量推送到个人 GitHub 私有仓库。脚本默认关闭，须由运维方按需配置独立的系统定时任务（如 systemd timer 或 cron）调用：
+`services/homes/backup.mjs` 从 Homes 数据库读取快照、渲染可读 Markdown 并单向增量推送到个人 GitHub 私有仓库。该脚本属于服务端独立运维工具，默认关闭，不由 Chronicle 或 Courier 插件自动触发，须由运维方按需配置独立的系统定时任务（如 systemd timer 或 cron）调用：
 
 ```sh
 node services/homes/backup.mjs /var/lib/pi-homes owner/homes-backup
