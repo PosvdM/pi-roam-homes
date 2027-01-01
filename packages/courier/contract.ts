@@ -1,5 +1,7 @@
 import { admin, arr, bool, int, method, obj, oneOf, opt, type Static, str, viewer } from "@earendil-works/pi-roam/v1";
 import { courier } from "./plugin.ts";
+import { Followup, PeerPolicy, Spawn, StopTask, TaskAccess, TaskList, TaskView, TaskViews } from "./task-schema.ts";
+
 export const messages = courier.messages({
 	en: { title: "Courier", use: "Read and send mail", manage: "Manage the mailbox" },
 	"zh-Hans": { title: "信使", use: "收发信件", manage: "管理信箱" },
@@ -76,7 +78,7 @@ export type Overview = Static<typeof Overview>;
 export type Decision = Static<typeof Decision>;
 export type Send = Static<typeof Send>;
 export type Step = Static<typeof Step>;
-export const Inbox = courier.thing("inbox", {
+const InboxV2 = courier.thing("inbox", {
 	version: 2,
 	seed: { name: "Courier", input: {} },
 	methods: {
@@ -93,3 +95,19 @@ export const Inbox = courier.thing("inbox", {
 		manage: { label: messages.message("manage"), for: "people", atLeast: admin, gives: ["status", "sync", "route", "link"] },
 	},
 });
+
+/**
+ * 第 3 版在第 2 版上加入跨设备任务。服务端注册时须写明 `accepts: { 2: {} }`，仍持有第 2 版的页面和会话才能继续收发信件。
+ * 已发布的版本不能改写，增减方法须再演进一版。
+ */
+export const Inbox = InboxV2.evolve((e) =>
+	e
+		.addMethod("spawn", Spawn, TaskView)
+		.addMethod("followup", Followup, TaskView)
+		.addMethod("stop", StopTask, TaskView)
+		.addMethod("tasks", TaskList, TaskViews)
+		.addMethod("taskAccess", obj({}), TaskAccess)
+		.addMethod("taskPolicy", PeerPolicy, TaskAccess)
+		.changeTick("use", { gives: ["list", "send", "respond", "spawn", "followup", "stop", "tasks"] })
+		.changeTick("manage", { gives: ["status", "sync", "route", "link", "taskAccess", "taskPolicy"] }),
+);

@@ -25,6 +25,165 @@ function record(file: string, method: string, args?: unknown) {
 }
 `;
 
+// 编年史模拟服务端共用的等待天数桩：修订不符时拒绝写入。
+const RETENTION_STUB_HELPER = `import { invalid } from "@earendil-works/pi-roam/v1";
+import type { RetentionSettings } from "./contract.ts";
+
+let retentionSeq = 1;
+let retentionSettings: RetentionSettings = { days: 14, revision: "days-1" };
+const retentionStub = {
+	locate: async (): Promise<{ state: "missing" }> => ({ state: "missing" }),
+	retention: async () => structuredClone(retentionSettings),
+	setRetention: async ({ days, revision }: RetentionSettings) => {
+		if (revision !== retentionSettings.revision) throw invalid("args", "等待天数已在别处更改");
+		retentionSettings = { days, revision: \`days-\${++retentionSeq}\` };
+		return structuredClone(retentionSettings);
+	},
+};
+`;
+
+// 编年史模拟服务端的会话核实桩。状态文件按会话 ID 列出结果，未列出时为 missing。
+// `throw` 表示拒绝调用，`hold` 表示等到文件中改为其他结果后再返回。
+const locateStub = (traceFile, stateFile) => `import { existsSync as hasPlaces, readFileSync as readPlaces } from "node:fs";
+import { setTimeout as placeDelay } from "node:timers/promises";
+import type { SessionLocation } from "./contract.ts";
+
+const placeOf = (session: string): string => {
+	const file = ${JSON.stringify(stateFile)};
+	return (hasPlaces(file) ? JSON.parse(readPlaces(file, "utf8"))[session] : undefined) ?? "missing";
+};
+const locateStub = {
+	locate: async ({ session }: { session: string }): Promise<SessionLocation> => {
+		record(${JSON.stringify(traceFile)}, "locate", { session });
+		const deadline = Date.now() + 30_000;
+		while (placeOf(session) === "hold" && Date.now() < deadline) await placeDelay(20);
+		const state = placeOf(session);
+		record(${JSON.stringify(traceFile)}, "located", { session, state });
+		if (state === "throw") throw new Error("模拟核实失败");
+		return { state: state as SessionLocation["state"] };
+	},
+};
+`;
+
+// 信使设置页模拟服务端共用的任务权限桩：只提供页面所需的权限校验、假响应、快照/失败注入与开关撤销。
+const TASK_STUB_HELPER = `import { type Context, forbidden } from "@earendil-works/pi-roam/v1";
+import { gate } from "./core/policy.ts";
+import type { Overview } from "./contract.ts";
+import type { PeerPolicy, TaskAccess, TaskPeer } from "./task-schema.ts";
+
+type LocalPolicy = { send: boolean; receive: boolean; revision: string };
+type RemotePolicy = { send: boolean; receive: boolean };
+type TaskPatch = {
+	reset?: boolean;
+	supported?: boolean;
+	remote?: Record<string, Partial<RemotePolicy>>;
+	policies?: Record<string, { send: boolean; receive: boolean; revision?: string }>;
+	taskAccessError?: string | null;
+	taskPolicyError?: string | null;
+};
+
+function unusedMethods(check: (ctx: Context, allowAgent?: boolean) => Promise<void>) {
+	const unused = async (_: unknown, ctx: Context): Promise<never> => {
+		await check(ctx, true);
+		throw new Error("not used");
+	};
+	return {
+		send: unused,
+		respond: unused,
+		spawn: unused,
+		followup: unused,
+		stop: unused,
+		tasks: async (_: unknown, ctx: Context) => {
+			await check(ctx, true);
+			return { tasks: [] };
+		},
+	};
+}
+
+function createTaskStub() {
+	let supported = true;
+	let seq = 0;
+	let accessError = "";
+	let policyError = "";
+	const policies = new Map<string, LocalPolicy>();
+	const remote = new Map<string, RemotePolicy>();
+	const nextRev = () => \`rev-\${++seq}\`;
+	const enabledOf = (overview: Overview) =>
+		overview.device !== "" &&
+		overview.transport === "homes" &&
+		supported &&
+		overview.route.topics === true &&
+		overview.route.notify === true;
+
+	const reset = () => {
+		supported = true;
+		seq = 0;
+		accessError = "";
+		policyError = "";
+		policies.clear();
+		remote.clear();
+	};
+
+	const revokeIfDisabled = (overview: Overview) => {
+		if (enabledOf(overview)) return;
+		for (const [peer, cur] of policies) {
+			if (cur.send || cur.receive) policies.set(peer, { send: false, receive: false, revision: nextRev() });
+		}
+	};
+
+	const applyPatch = (patch: TaskPatch) => {
+		if (patch.reset) reset();
+		if (patch.supported !== undefined) supported = patch.supported;
+		if (patch.remote !== undefined) {
+			for (const [peer, value] of Object.entries(patch.remote)) {
+				const prev = remote.get(peer) ?? { send: false, receive: false };
+				remote.set(peer, { send: value.send ?? prev.send, receive: value.receive ?? prev.receive });
+			}
+		}
+		if (patch.policies !== undefined) {
+			for (const [peer, value] of Object.entries(patch.policies)) {
+				policies.set(peer, { send: value.send, receive: value.receive, revision: value.revision ?? nextRev() });
+			}
+		}
+		if (patch.taskAccessError !== undefined) accessError = patch.taskAccessError ?? "";
+		if (patch.taskPolicyError !== undefined) policyError = patch.taskPolicyError ?? "";
+	};
+
+	const access = (overview: Overview): TaskAccess => {
+		if (accessError !== "") throw new Error(accessError);
+		if (overview.device === "") throw forbidden("信箱未就绪");
+		const sup = overview.transport === "homes" && supported;
+		const enabled = enabledOf(overview);
+		const peers: TaskPeer[] = overview.peers.map((peer) => {
+			const local = policies.get(peer) ?? { send: false, receive: false, revision: "" };
+			const rem = remote.get(peer) ?? { send: false, receive: false };
+			return {
+				peer,
+				send: local.send,
+				receive: local.receive,
+				revision: local.revision,
+				canSend: enabled && local.send && rem.receive,
+				canReceive: enabled && local.receive && rem.send,
+			};
+		});
+		return { supported: sup, enabled, peers };
+	};
+
+	const setPolicy = (overview: Overview, args: PeerPolicy): TaskAccess => {
+		if (policyError !== "") throw new Error(policyError);
+		if (overview.device === "") throw forbidden("信箱未就绪");
+		const current = policies.get(args.peer) ?? { send: false, receive: false, revision: "" };
+		const enabling = (args.send && !current.send) || (args.receive && !current.receive);
+		if (enabling && !enabledOf(overview)) throw forbidden("当前不可开启任务授权");
+		if (args.revision !== current.revision) throw forbidden("任务权限设置已变化");
+		policies.set(args.peer, { send: args.send, receive: args.receive, revision: nextRev() });
+		return access(overview);
+	};
+
+	return { reset, applyPatch, revokeIfDisabled, access, setPolicy };
+}
+`;
+
 export async function readTrace(file) {
 	try {
 		const raw = await readFile(file, "utf8");
@@ -50,9 +209,9 @@ export async function waitUntil(check, label, timeoutMs = 15_000) {
 	throw new Error(`等待超时：${label}`);
 }
 
-export function mockHomesChronicleServer(traceFile) {
+export function mockHomesChronicleServer(traceFile, placeFile) {
 	const trace = JSON.stringify(traceFile);
-	return `${TRACE_HELPER}import { defineFacet } from "@earendil-works/pi-roam/v1";
+	return `${TRACE_HELPER}${RETENTION_STUB_HELPER}${locateStub(traceFile, placeFile)}import { defineFacet } from "@earendil-works/pi-roam/v1";
 import { thingServer } from "@earendil-works/pi-roam/v1/server";
 import { Archive, type Overview } from "./contract.ts";
 
@@ -85,7 +244,10 @@ export default defineFacet((host) => {
 		progress: { total: 1, done: 0, failed: 1, running: false },
 	};
 	thingServer(host, Archive, {
+		accepts: { 2: {} },
 		implement: () => ({
+			...retentionStub,
+			...locateStub,
 			status: async () => {
 				record(trace, "status");
 				return structuredClone(state);
@@ -151,9 +313,9 @@ export default defineFacet((host) => {
 
 export function mockHomesCourierServer(traceFile) {
 	const trace = JSON.stringify(traceFile);
-	return `${TRACE_HELPER}import { defineFacet } from "@earendil-works/pi-roam/v1";
+	return `${TRACE_HELPER}${TASK_STUB_HELPER}import { defineFacet } from "@earendil-works/pi-roam/v1";
 import { thingServer } from "@earendil-works/pi-roam/v1/server";
-import { Inbox, type Letter, type Overview } from "./contract.ts";
+import { Inbox, type Letter } from "./contract.ts";
 
 export default defineFacet((host) => {
 	const started = Date.now();
@@ -193,51 +355,67 @@ export default defineFacet((host) => {
 			state: "received",
 		},
 	];
+	const tasks = createTaskStub();
 	thingServer(host, Inbox, {
-		implement: () => ({
-			status: async () => {
-				record(trace, "status");
-				return structuredClone(state);
-			},
-			sync: async () => {
-				record(trace, "sync");
-				const now = Date.now();
-				state = {
-					...state,
-					status: "ready",
-					pending: 0,
-					lastSync: now,
-					devices: [
-						{ device: "desk-main", online: true, lastSeen: now },
-						{ device: "laptop-work-long-device-name-01", online: false, lastSeen: started - 3_600_000 },
-					],
-				};
-				return structuredClone(state);
-			},
-			route: async (args) => {
-				record(trace, "route", args);
-				state = { ...state, route: args };
-				return structuredClone(state);
-			},
-			link: async ({ topic, session }) => {
-				record(trace, "link", { topic, session });
-				state = {
-					...state,
-					topics: state.topics.map((item) => (item.id === topic ? { ...item, session } : item)),
-				};
-				return structuredClone(state);
-			},
-			list: async (args) => {
-				record(trace, "list", args);
-				return { letters: structuredClone(letters) };
-			},
-			send: async () => {
-				throw new Error("not used");
-			},
-			respond: async () => {
-				throw new Error("not used");
-			},
-		}),
+		accepts: { 2: {} },
+		implement: ({ self, caller }) => {
+			const check = gate(caller, self);
+			return {
+				...unusedMethods(check),
+				status: async (_, ctx) => {
+					await check(ctx);
+					record(trace, "status");
+					return structuredClone(state);
+				},
+				sync: async (_, ctx) => {
+					await check(ctx);
+					record(trace, "sync");
+					const now = Date.now();
+					state = {
+						...state,
+						status: "ready",
+						pending: 0,
+						lastSync: now,
+						devices: [
+							{ device: "desk-main", online: true, lastSeen: now },
+							{ device: "laptop-work-long-device-name-01", online: false, lastSeen: started - 3_600_000 },
+						],
+					};
+					return structuredClone(state);
+				},
+				route: async (args, ctx) => {
+					await check(ctx);
+					record(trace, "route", args);
+					state = { ...state, route: args };
+					tasks.revokeIfDisabled(state);
+					return structuredClone(state);
+				},
+				link: async ({ topic, session }, ctx) => {
+					await check(ctx);
+					record(trace, "link", { topic, session });
+					state = {
+						...state,
+						topics: state.topics.map((item) => (item.id === topic ? { ...item, session } : item)),
+					};
+					return structuredClone(state);
+				},
+				list: async (args, ctx) => {
+					await check(ctx, true);
+					record(trace, "list", args);
+					return { letters: structuredClone(letters) };
+				},
+				taskAccess: async (_, ctx) => {
+					await check(ctx);
+					record(trace, "taskAccess");
+					return tasks.access(state);
+				},
+				taskPolicy: async (args, ctx) => {
+					await check(ctx);
+					record(trace, "taskPolicy", args);
+					return tasks.setPolicy(state, args);
+				},
+			};
+		},
 	});
 });
 `;
@@ -246,7 +424,7 @@ export default defineFacet((host) => {
 export function mockFreshChronicleServer(traceFile, overrideFile) {
 	const trace = JSON.stringify(traceFile);
 	const override = JSON.stringify(overrideFile);
-	return `${TRACE_HELPER}import { existsSync, readFileSync } from "node:fs";
+	return `${TRACE_HELPER}${RETENTION_STUB_HELPER}import { existsSync, readFileSync } from "node:fs";
 import { defineFacet } from "@earendil-works/pi-roam/v1";
 import { thingServer } from "@earendil-works/pi-roam/v1/server";
 import { Archive, type Overview } from "./contract.ts";
@@ -278,7 +456,9 @@ export default defineFacet((host) => {
 		else state = { ...blank(), ...JSON.parse(raw) };
 	};
 	thingServer(host, Archive, {
+		accepts: { 2: {} },
 		implement: () => ({
+			...retentionStub,
 			status: async () => {
 				syncOverride();
 				record(trace, "status");
@@ -329,10 +509,10 @@ export default defineFacet((host) => {
 export function mockFreshCourierServer(traceFile, overrideFile) {
 	const trace = JSON.stringify(traceFile);
 	const override = JSON.stringify(overrideFile);
-	return `${TRACE_HELPER}import { existsSync, readFileSync } from "node:fs";
+	return `${TRACE_HELPER}${TASK_STUB_HELPER}import { existsSync, readFileSync } from "node:fs";
 import { defineFacet } from "@earendil-works/pi-roam/v1";
 import { thingServer } from "@earendil-works/pi-roam/v1/server";
-import { Inbox, type Overview } from "./contract.ts";
+import { Inbox } from "./contract.ts";
 
 export default defineFacet((host) => {
 	const started = Date.now();
@@ -355,51 +535,78 @@ export default defineFacet((host) => {
 		topics: [],
 	});
 	let state: Overview = blank();
+	const tasks = createTaskStub();
 	const syncOverride = () => {
 		const raw = existsSync(overrideFile) ? readFileSync(overrideFile, "utf8").trim() : "";
 		if (raw === lastMarker) return;
 		lastMarker = raw;
-		if (raw === "" || raw === "fresh") state = blank();
-		else state = { ...blank(), ...JSON.parse(raw) };
+		if (raw === "" || raw === "fresh") {
+			state = blank();
+			tasks.reset();
+			return;
+		}
+		const { _task, ...overviewPatch } = JSON.parse(raw) as Partial<Overview> & { _task?: TaskPatch };
+		if (Object.keys(overviewPatch).length > 0) {
+			state = { ...blank(), ...overviewPatch };
+			tasks.revokeIfDisabled(state);
+		}
+		if (_task !== undefined) tasks.applyPatch(_task);
 	};
 	thingServer(host, Inbox, {
-		implement: () => ({
-			status: async () => {
-				syncOverride();
-				record(trace, "status");
-				return structuredClone(state);
-			},
-			sync: async () => {
-				syncOverride();
-				record(trace, "sync");
-				return structuredClone(state);
-			},
-			route: async (args) => {
-				syncOverride();
-				record(trace, "route", args);
-				state = { ...state, route: args };
-				return structuredClone(state);
-			},
-			link: async ({ topic, session }) => {
-				syncOverride();
-				record(trace, "link", { topic, session });
-				state = {
-					...state,
-					topics: state.topics.map((item) => (item.id === topic ? { ...item, session } : item)),
-				};
-				return structuredClone(state);
-			},
-			list: async () => {
-				record(trace, "list");
-				return { letters: [] };
-			},
-			send: async () => {
-				throw new Error("not used");
-			},
-			respond: async () => {
-				throw new Error("not used");
-			},
-		}),
+		accepts: { 2: {} },
+		implement: ({ self, caller }) => {
+			const check = gate(caller, self);
+			return {
+				...unusedMethods(check),
+				status: async (_, ctx) => {
+					await check(ctx);
+					syncOverride();
+					record(trace, "status");
+					return structuredClone(state);
+				},
+				sync: async (_, ctx) => {
+					await check(ctx);
+					syncOverride();
+					record(trace, "sync");
+					return structuredClone(state);
+				},
+				route: async (args, ctx) => {
+					await check(ctx);
+					syncOverride();
+					record(trace, "route", args);
+					state = { ...state, route: args };
+					tasks.revokeIfDisabled(state);
+					return structuredClone(state);
+				},
+				link: async ({ topic, session }, ctx) => {
+					await check(ctx);
+					syncOverride();
+					record(trace, "link", { topic, session });
+					state = {
+						...state,
+						topics: state.topics.map((item) => (item.id === topic ? { ...item, session } : item)),
+					};
+					return structuredClone(state);
+				},
+				list: async (_, ctx) => {
+					await check(ctx, true);
+					record(trace, "list");
+					return { letters: [] };
+				},
+				taskAccess: async (_, ctx) => {
+					await check(ctx);
+					syncOverride();
+					record(trace, "taskAccess");
+					return tasks.access(state);
+				},
+				taskPolicy: async (args, ctx) => {
+					await check(ctx);
+					syncOverride();
+					record(trace, "taskPolicy", args);
+					return tasks.setPolicy(state, args);
+				},
+			};
+		},
 	});
 });
 `;
@@ -407,7 +614,7 @@ export default defineFacet((host) => {
 
 export function mockEdgeChronicleServer(modeFile) {
 	const mode = JSON.stringify(modeFile);
-	return `import { existsSync, readFileSync } from "node:fs";
+	return `${RETENTION_STUB_HELPER}import { existsSync, readFileSync } from "node:fs";
 import { defineFacet } from "@earendil-works/pi-roam/v1";
 import { thingServer } from "@earendil-works/pi-roam/v1/server";
 import { Archive, type Overview } from "./contract.ts";
@@ -456,7 +663,9 @@ export default defineFacet((host) => {
 		progress: { total: 0, done: 0, failed: 0, running: false },
 	});
 	thingServer(host, Archive, {
+		accepts: { 2: {} },
 		implement: () => ({
+			...retentionStub,
 			status: async () => {
 				const current = readMode();
 				if (current === "throw") throw new Error("模拟状态读取失败");
@@ -479,10 +688,10 @@ export default defineFacet((host) => {
 
 export function mockEdgeCourierServer(modeFile) {
 	const mode = JSON.stringify(modeFile);
-	return `import { existsSync, readFileSync } from "node:fs";
+	return `${TASK_STUB_HELPER}import { existsSync, readFileSync } from "node:fs";
 import { defineFacet } from "@earendil-works/pi-roam/v1";
 import { thingServer } from "@earendil-works/pi-roam/v1/server";
-import { Inbox, type Overview } from "./contract.ts";
+import { Inbox } from "./contract.ts";
 
 export default defineFacet((host) => {
 	const started = Date.now();
@@ -503,6 +712,7 @@ export default defineFacet((host) => {
 		route: { topics: false, session: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", notify: false },
 		topics: [],
 	};
+	const tasks = createTaskStub();
 	const attention = (): Overview => ({
 		...state,
 		status: "error",
@@ -526,29 +736,52 @@ export default defineFacet((host) => {
 		route: { topics: false, session: "", notify: false },
 		topics: [],
 	});
+	const currentState = (current: string) =>
+		current === "attention" ? attention() : current === "fatal" ? fatal() : { ...state, lastSync: Date.now() };
 	thingServer(host, Inbox, {
-		implement: () => ({
-			status: async () => {
-				const current = readMode();
-				if (current === "throw") throw new Error("模拟信箱状态读取失败");
-				if (current === "attention") return attention();
-				if (current === "fatal") return fatal();
-				return structuredClone({ ...state, lastSync: Date.now() });
-			},
-			sync: async () => structuredClone(state),
-			route: async (args) => {
-				state = { ...state, route: args };
-				return structuredClone(state);
-			},
-			link: async () => structuredClone(state),
-			list: async () => ({ letters: [] }),
-			send: async () => {
-				throw new Error("not used");
-			},
-			respond: async () => {
-				throw new Error("not used");
-			},
-		}),
+		accepts: { 2: {} },
+		implement: ({ self, caller }) => {
+			const check = gate(caller, self);
+			return {
+				...unusedMethods(check),
+				status: async (_, ctx) => {
+					await check(ctx);
+					const current = readMode();
+					if (current === "throw") throw new Error("模拟信箱状态读取失败");
+					return structuredClone(currentState(current));
+				},
+				sync: async (_, ctx) => {
+					await check(ctx);
+					return structuredClone(state);
+				},
+				route: async (args, ctx) => {
+					await check(ctx);
+					state = { ...state, route: args };
+					tasks.revokeIfDisabled(state);
+					return structuredClone(state);
+				},
+				link: async (_, ctx) => {
+					await check(ctx);
+					return structuredClone(state);
+				},
+				list: async (_, ctx) => {
+					await check(ctx, true);
+					return { letters: [] };
+				},
+				taskAccess: async (_, ctx) => {
+					await check(ctx);
+					const current = readMode();
+					if (current === "throw") throw new Error("模拟信箱状态读取失败");
+					return tasks.access(currentState(current));
+				},
+				taskPolicy: async (args, ctx) => {
+					await check(ctx);
+					const current = readMode();
+					if (current === "throw") throw new Error("模拟信箱状态读取失败");
+					return tasks.setPolicy(currentState(current), args);
+				},
+			};
+		},
 	});
 });
 `;
@@ -556,7 +789,7 @@ export default defineFacet((host) => {
 
 export function mockLiveChronicleServer(gateDir) {
 	const dir = JSON.stringify(gateDir);
-	return `import { existsSync, unlinkSync, writeFileSync } from "node:fs";
+	return `${RETENTION_STUB_HELPER}import { existsSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { defineFacet } from "@earendil-works/pi-roam/v1";
@@ -588,7 +821,9 @@ export default defineFacet((host) => {
 		progress: { total: 0, done: 0, failed: 0, running: false },
 	};
 	thingServer(host, Archive, {
+		accepts: { 2: {} },
 		implement: () => ({
+			...retentionStub,
 			status: async () => {
 				statusCalls += 1;
 				const now = Date.now();
@@ -645,10 +880,10 @@ export default defineFacet((host) => {
 `;
 }
 
-export const MOCK_LIVE_COURIER_SERVER = `import { setTimeout as sleep } from "node:timers/promises";
+export const MOCK_LIVE_COURIER_SERVER = `${TASK_STUB_HELPER}import { setTimeout as sleep } from "node:timers/promises";
 import { defineFacet } from "@earendil-works/pi-roam/v1";
 import { thingServer } from "@earendil-works/pi-roam/v1/server";
-import { Inbox, type Letter, type Overview } from "./contract.ts";
+import { Inbox, type Letter } from "./contract.ts";
 
 export default defineFacet((host) => {
 	const started = Date.now();
@@ -674,66 +909,80 @@ export default defineFacet((host) => {
 			},
 		],
 	};
+	const tasks = createTaskStub();
 	thingServer(host, Inbox, {
-		implement: () => ({
-			status: async () => {
-				statusCalls += 1;
-				const now = Date.now();
-				const synced = statusCalls >= 2;
-				state = {
-					...state,
-					pending: synced ? 0 : state.pending,
-					lastSync: now,
-					devices: [
-						{ device: "desk-main", online: true, lastSeen: now },
-						{ device: "laptop-live", online: synced, lastSeen: synced ? now : started - 60_000 },
-					],
-				};
-				const snapshot = structuredClone(state);
-				await sleep(40);
-				return snapshot;
-			},
-			sync: async () => {
-				throw new Error("定期刷新不应调用 sync()");
-			},
-			route: async (args) => {
-				state = { ...state, route: args };
-				return structuredClone(state);
-			},
-			link: async ({ topic, session }) => {
-				state = {
-					...state,
-					topics: state.topics.map((item) => (item.id === topic ? { ...item, session } : item)),
-				};
-				return structuredClone(state);
-			},
-			list: async () => {
-				const letters: Letter[] =
-					statusCalls >= 2
-						? [
-								{
-									id: "laptop-live/live-1",
-									topic: "desk-main/11111111-1111-4111-8111-111111111111",
-									title: "发布检查",
-									from: "laptop-live",
-									to: "desk-main",
-									at: Date.now(),
-									kind: "message",
-									text: "新到达的测试信件",
-									steps: [],
-									state: "received",
-								},
-							]
-						: [];
-				return { letters };
-			},
-			send: async () => {
-				throw new Error("not used");
-			},
-			respond: async () => {
-				throw new Error("not used");
-			},
-		}),
+		accepts: { 2: {} },
+		implement: ({ self, caller }) => {
+			const check = gate(caller, self);
+			return {
+				...unusedMethods(check),
+				status: async (_, ctx) => {
+					await check(ctx);
+					statusCalls += 1;
+					const now = Date.now();
+					const synced = statusCalls >= 2;
+					state = {
+						...state,
+						pending: synced ? 0 : state.pending,
+						lastSync: now,
+						devices: [
+							{ device: "desk-main", online: true, lastSeen: now },
+							{ device: "laptop-live", online: synced, lastSeen: synced ? now : started - 60_000 },
+						],
+					};
+					const snapshot = structuredClone(state);
+					await sleep(40);
+					return snapshot;
+				},
+				sync: async (_, ctx) => {
+					await check(ctx);
+					throw new Error("定期刷新不应调用 sync()");
+				},
+				route: async (args, ctx) => {
+					await check(ctx);
+					state = { ...state, route: args };
+					tasks.revokeIfDisabled(state);
+					return structuredClone(state);
+				},
+				link: async ({ topic, session }, ctx) => {
+					await check(ctx);
+					state = {
+						...state,
+						topics: state.topics.map((item) => (item.id === topic ? { ...item, session } : item)),
+					};
+					return structuredClone(state);
+				},
+				list: async (_, ctx) => {
+					await check(ctx, true);
+					const letters: Letter[] =
+						statusCalls >= 2
+							? [
+									{
+										id: "laptop-live/live-1",
+										topic: "desk-main/11111111-1111-4111-8111-111111111111",
+										title: "发布检查",
+										from: "laptop-live",
+										to: "desk-main",
+										at: Date.now(),
+										kind: "message",
+										text: "新到达的测试信件",
+										steps: [],
+										state: "received",
+									},
+								]
+							: [];
+					return { letters };
+				},
+				taskAccess: async (_, ctx) => {
+					await check(ctx);
+					return tasks.access(state);
+				},
+				taskPolicy: async (args, ctx) => {
+					await check(ctx);
+					return tasks.setPolicy(state, args);
+				},
+			};
+		},
 	});
 });
 `;
@@ -819,7 +1068,7 @@ export async function settingsHelper(page) {
 		);
 	const isDisabled = async (selector) =>
 		b.evaluate(
-			`(() => { const el = document.querySelector(${JSON.stringify(selector)}); return Boolean(el && (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true')); })()`,
+			`(() => { const el = document.querySelector(${JSON.stringify(selector)}); return Boolean(el && (el.hasAttribute('disabled') || el.hasAttribute('data-disabled') || el.getAttribute('aria-disabled') === 'true')); })()`,
 		);
 	const rowValue = async (selector) =>
 		b.evaluate(`document.querySelector(${JSON.stringify(selector)})?.lastElementChild?.innerText?.trim() ?? ''`);
@@ -886,7 +1135,7 @@ export async function settingsHelper(page) {
 		const at = JSON.stringify(selector);
 		const wanted = JSON.stringify(value);
 		await b.wait(
-			`(() => { const input = document.querySelector(${at}); if (!input || input.value !== ${wanted}) return false; const text = input.labels?.[0]?.innerText ?? ""; return !text.includes("/w/…/UUID") && /在本机找不到此会话|was not found on this Pi|会话：|Session:|此链接指向工作区|points to a workspace|link is to a workspace|已绑定到主题|Already bound to topic/i.test(text); })()`,
+			`(() => { const input = document.querySelector(${at}); if (!input || input.value !== ${wanted}) return false; const text = input.labels?.[0]?.innerText ?? ""; return !text.includes("/w/…/UUID") && /在本机找不到此会话|was not found on this Pi|会话：|Session:|此链接指向工作区|points to a workspace|link is to a workspace|此会话在本机|is on this Pi and archived|暂时无法核实|Can't verify|已绑定到主题|Already bound to topic/i.test(text); })()`,
 		);
 	};
 	let initialLocale;

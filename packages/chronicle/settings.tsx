@@ -1,4 +1,4 @@
-import { type Context, formatNumber, formatTime, type Static, type WorkspaceId } from "@earendil-works/pi-roam/v1";
+import { type Context, formatNumber, formatTime, type Static, type WorkspaceId, withAbortSignal } from "@earendil-works/pi-roam/v1";
 import { SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import {
 	ActionRow,
@@ -26,7 +26,19 @@ import {
 import { type ComponentProps, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { sessionOf } from "../core/session.ts";
 import { Fold, InlineConfirm, SyncLine } from "../core/settings-ui.tsx";
-import type { Archive, Defaults, DevicePresence, Grant, Overview, Progress, Results, Transport } from "./contract.ts";
+import {
+	type Archive,
+	type Defaults,
+	type DevicePresence,
+	type Grant,
+	type Overview,
+	type Progress,
+	RETENTION_DAYS,
+	type Results,
+	type RetentionSettings,
+	type SessionLocation,
+	type Transport,
+} from "./contract.ts";
 import { chronicle } from "./plugin.ts";
 import styles from "./web.module.css";
 
@@ -159,7 +171,9 @@ export const words = chronicle.messages(
 			session: "Session ID",
 			sessionWhat: "A session UUID, or a link containing /w/…/UUID",
 			sessionNamed: (name: string) => `Session: ${name}`,
+			sessionArchived: "This session is on this Pi and archived.",
 			sessionUnknown: "This session was not found on this Pi. Check the ID.",
+			sessionUnverified: "Can't verify whether this session is on this Pi right now.",
 			save: "Give access",
 			exclude: "Exclude session",
 			invalid: "Enter a session UUID or a session link.",
@@ -172,13 +186,34 @@ export const words = chronicle.messages(
 				"This session's main agent will be able to search every archived message of all sessions and devices. What it finds is sent to the model it uses. Allow this only for a session you trust.",
 			confirm: "Allow",
 			forgetHeading: "Permanent exclusion",
-			forgetNote: "Applies to the session entered above, including sessions not listed.",
+			forgetNote:
+				"Applies to the session entered above. Only sessions verified to be on this Pi, including those archived in Pi, can be excluded permanently.",
+			forgetElsewhere:
+				"The original session isn't on this Pi. To delete an existing archive, open it in Chronicle on the device it came from.",
+			forgetOther: "This ID belongs to a workspace, not a session, so it can't be excluded permanently.",
+			forgetUnverified:
+				"Can't verify whether this session is on this Pi right now, so it can't be excluded permanently. Try again later. If a backup is being restored, wait until it finishes.",
+			locate: "Check again",
+			forgetSource: (device: string, session: string) => `Source: this device (${device}) · Session ${session}`,
 			forget: "Never archive this session",
 			forgetTitle: (name: string) => `Never archive “${name}”?`,
 			forgetText:
-				"This cannot be undone. This device permanently stops archiving the session, removes its messages from the search index, and tells synced devices to clear them. Existing copies and Git history cannot be erased.",
+				"This cannot be undone. This device permanently stops archiving the session, removes its messages from the search index, and tells synced devices to clear them. The original session in Pi is not deleted. Existing copies and Git history cannot be erased.",
 			forgetAct: "Never archive",
 			forgotten: "The session is permanently excluded.",
+			retentionHeading: "Permanent archiving",
+			retentionDays: "Days without new messages",
+			retentionValue: (days: number) => `${formatNumber(days)} ${days === 1 ? "day" : "days"}`,
+			retentionWhat: (days: number) =>
+				`Currently ${formatNumber(days)}. Sessions Chronicle records from this device become permanent after this many days without new messages, and then stay even if the original is deleted. Sessions archived in Pi don't become permanent automatically; you can keep them from the reading page.`,
+			retentionSave: "Save days",
+			retentionInvalid: (min: number, max: number) => `Enter a whole number from ${formatNumber(min)} to ${formatNumber(max)}.`,
+			retentionTitle: (days: number) => `Shorten the wait to ${formatNumber(days)} ${days === 1 ? "day" : "days"}?`,
+			retentionSoon:
+				"Sessions from this device that have already been idle that long may become permanent right away. Increasing the days later won't undo that.",
+			retentionBackup:
+				"Archived content may be written to GitHub as readable text if backups are set up. Git history cannot be erased.",
+			retentionAct: "Shorten",
 			searchNote: "Finds messages containing every word. Your searches are not sent to any agent.",
 			query: "Keywords",
 			queryHint: "Separate words with spaces",
@@ -314,7 +349,9 @@ export const words = chronicle.messages(
 			session: "会话 ID",
 			sessionWhat: "会话 UUID，或包含 /w/…/UUID 的链接",
 			sessionNamed: (name: string) => `会话：${name}`,
+			sessionArchived: "此会话在本机，已在 Pi 中归档。",
 			sessionUnknown: "在本机找不到此会话，请核对 ID。",
+			sessionUnverified: "暂时无法核实此会话是否在本机。",
 			save: "授权",
 			exclude: "排除此会话",
 			invalid: "请输入会话 UUID 或会话链接。",
@@ -326,13 +363,29 @@ export const words = chronicle.messages(
 			confirmRead: "该会话的主代理将可以检索所有设备、所有会话的归档消息，查到的内容会发送给它使用的模型。请仅授权给信任的会话。",
 			confirm: "允许",
 			forgetHeading: "永久禁录",
-			forgetNote: "对上方填写的会话生效，未列出的会话也可以禁录。",
+			forgetNote: "对上方填写的会话生效。只能禁录经核实在本机的会话，包括已在 Pi 中归档的会话。",
+			forgetElsewhere: "本机没有此会话的原会话。如需删除已有档案，请在来源设备的“编年史”中打开后删除。",
+			forgetOther: "此 ID 属于工作区，不是会话，不能永久禁录。",
+			forgetUnverified: "暂时无法核实此会话是否在本机，不能永久禁录。请稍后重新核对，如正在还原备份，请等还原结束。",
+			locate: "重新核对",
+			forgetSource: (device: string, session: string) => `来源：本机（${device}） · 会话 ${session}`,
 			forget: "永久禁录此会话",
 			forgetTitle: (name: string) => `永久禁录“${name}”？`,
 			forgetText:
-				"此操作无法撤销。本机将永久停止归档此会话，从检索中移除它的消息，并通知其他设备清除。已有副本和 Git 历史无法抹除。",
+				"此操作无法撤销。本机将永久停止归档此会话，从检索中移除它的消息，并通知其他设备清除。不删除 Pi 中的原会话。已有副本和 Git 历史无法抹除。",
 			forgetAct: "永久禁录",
 			forgotten: "已永久禁录该会话。",
+			retentionHeading: "永久收录",
+			retentionDays: "无新消息天数",
+			retentionValue: (days: number) => `${formatNumber(days)} 天`,
+			retentionWhat: (days: number) =>
+				`当前为 ${formatNumber(days)} 天。编年史收录的本机会话连续这些天没有新消息后永久收录，此后删除原会话仍保留档案。在 Pi 中归档的会话不会自动永久收录，可在阅读页手动收录。`,
+			retentionSave: "保存天数",
+			retentionInvalid: (min: number, max: number) => `请输入 ${formatNumber(min)} 至 ${formatNumber(max)} 的整数。`,
+			retentionTitle: (days: number) => `缩短为 ${formatNumber(days)} 天？`,
+			retentionSoon: "本机来源的会话如已达到这个天数没有新消息，可能立即永久收录。之后调长天数不会撤销。",
+			retentionBackup: "如已配置备份，档案内容可能以可读文字写入 GitHub，Git 历史无法抹除。",
+			retentionAct: "缩短",
 			searchNote: "查找包含全部关键词的消息。你的搜索不会发送给任何代理。",
 			query: "关键词",
 			queryHint: "多个词用空格分隔",
@@ -364,14 +417,14 @@ type Access = Omit<Grant, "session">;
 type Tone = "good" | "busy" | "muted" | "warning" | "error";
 type FoldId = "search" | "sessions" | "sync" | "advanced";
 /** 发起操作的位置，用于决定结果显示在哪里。除列出的名称外，均为已列出会话的 ID。 */
-const PLACES = ["enable", "scan", "sync", "advanced", "rescan", "add"] as const;
+const PLACES = ["enable", "scan", "sync", "advanced", "retention", "rescan", "add"] as const;
 type Place = (typeof PLACES)[number] | (string & {});
 const isSession = (at: Place) => !PLACES.some((place) => place === at);
 /** 所在的折叠区。首屏上的操作没有折叠区。 */
 const foldOf = (at: Place): FoldId | undefined => {
 	if (at === "enable" || at === "scan") return undefined;
 	if (at === "sync") return "sync";
-	return at === "advanced" || at === "rescan" ? "advanced" : "sessions";
+	return at === "advanced" || at === "retention" || at === "rescan" ? "advanced" : "sessions";
 };
 /**
  * 一次操作的结果，同一时间只显示一条。`changed` 为写入前发现设置已改变，`expired` 为等待确认时发现，
@@ -393,6 +446,8 @@ type Edit = {
 	/** 写入成功后与新状态同时生效。发起操作的组件此时可能已收起。 */
 	readonly done?: () => void;
 	readonly told?: "forgotten";
+	/** 操作没有完成时调用，包括写入前读取状态失败。 */
+	readonly failed?: () => void;
 };
 /** 唯一的写入途径。同一时间只进行一次写入，结果由设置页保存，不随发起操作的组件消失。 */
 type Write = (edit: Edit) => void;
@@ -414,6 +469,8 @@ const AROUND_RADIUS = 3;
 /** 与 contract.ts 中 Query 的长度上限一致。 */
 const QUERY_MAX = 256;
 const DEVICE_MAX = 40;
+/** 核实会话的最长等待时间，长于服务端的时限。 */
+const LOCATE_MS = 8000;
 
 type LagInfo =
 	| { readonly kind: "none" }
@@ -461,11 +518,13 @@ const keepsLimits = (before: readonly Grant[], after: readonly Grant[]) => {
 /**
  * 等待确认的操作。`scope` 改变说明确认内容已过时，撤销后在 `at` 提示。确认全局权限时还须传入 `grants`，
  * 并逐次与上一次显示的设置比较，确认期间新增的排除被移除时也会失效。
+ * `valid` 返回 false 时同样失效，之后恢复有效也须重新确认。
  * 须放在设置改变后仍保留的组件中，否则提示会随组件消失。
  */
-function useAsk<T>(at: Place, scope: string, notify: Notify, grants?: readonly Grant[]) {
+function useAsk<T>(at: Place, scope: string, notify: Notify, grants?: readonly Grant[], valid: (value: T) => boolean = () => true) {
 	const [asked, setAsked] = useState<{ readonly scope: string; readonly value: T; readonly grants: typeof grants }>();
-	const expired = asked !== undefined && (asked.scope !== scope || !keepsLimits(asked.grants ?? [], grants ?? []));
+	const expired =
+		asked !== undefined && (asked.scope !== scope || !valid(asked.value) || !keepsLimits(asked.grants ?? [], grants ?? []));
 	if (asked !== undefined && !expired && asked.grants !== grants) setAsked({ ...asked, grants });
 	useEffect(() => {
 		if (!expired) return;
@@ -565,7 +624,7 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 	useEffect(() => {
 		void refresh();
 	}, [refresh]);
-	const write: Write = async ({ at, still, act, close, done, told }) => {
+	const write: Write = async ({ at, still, act, close, done, told, failed }) => {
 		if (busy.current) return;
 		busy.current = true;
 		// 计入进行中的读取，写入期间不发起定期刷新。推进序号，丢弃写入前发出的读取。
@@ -601,6 +660,7 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 		if (!alive.current) return;
 		setSaving(undefined);
 		if (result.kind !== "failed") return;
+		failed?.();
 		if (!locked.current) setNotice({ at, kind: "failed", error: result.error });
 		// 请求可能已经生效但没有收到回应，重新读取实际设置。
 		if (sent) void refresh();
@@ -1113,6 +1173,15 @@ function Advanced({ manage, readOnly, write, saving, notice, notify, overview }:
 				/>
 			)}
 			{notice?.at === "advanced" ? <NoticeLine notice={notice} /> : null}
+			<Retention
+				manage={manage}
+				notice={notice}
+				notify={notify}
+				overview={overview}
+				readOnly={readOnly}
+				saving={saving}
+				write={write}
+			/>
 			{settled || defaults.archive ? (
 				<>
 					<RowHeading>{t("scanHeading")}</RowHeading>
@@ -1131,6 +1200,128 @@ function Advanced({ manage, readOnly, write, saving, notice, notify, overview }:
 					{notice?.at === "rescan" ? <NoticeLine notice={notice} /> : null}
 				</>
 			) : null}
+		</>
+	);
+}
+
+/** 永久收录前的等待天数，只影响本机来源的会话。缩短会使部分会话提前永久收录，须确认。 */
+function Retention({ manage, readOnly, write, saving, notice, notify, overview }: DetailsProps) {
+	const { t } = useMessages(words);
+	const pending = saving !== undefined;
+	const { device, transport } = overview;
+	const { overlap } = useAction(manage);
+	const [settings, setSettings] = useState<RetentionSettings>();
+	const [failure, setFailure] = useState<string>();
+	const [draft, setDraft] = useState<string>();
+	const [invalid, setInvalid] = useState(false);
+	// 只采用最近一次读取的结果，写入后丢弃之前发出的读取。
+	const version = useRef(0);
+	const load = useCallback(async () => {
+		version.current += 1;
+		const token = version.current;
+		const read = await overlap((ctx) => manage.retention({}, ctx));
+		if (version.current !== token) return;
+		setFailure(read.kind === "failed" ? read.error : undefined);
+		if (read.kind === "done") setSettings(read.value);
+	}, [manage, overlap]);
+	// 状态每次刷新时一并重新读取天数。
+	useEffect(() => {
+		void load();
+		return () => {
+			version.current += 1;
+		};
+	}, [load, overview]);
+	const ask = useAsk<number>("retention", JSON.stringify([settings, device, transport, readOnly]), notify);
+	const set = (days: number) => {
+		if (settings === undefined) return;
+		const { revision } = settings;
+		write({
+			at: "retention",
+			still: (latest) => latest.device === device && latest.transport === transport,
+			act: async (ctx, latest) => {
+				try {
+					const next = await manage.setRetention({ days, revision }, ctx);
+					version.current += 1;
+					setSettings(next);
+					setDraft((now) => (now === draft ? undefined : now));
+				} catch (error) {
+					// 天数可能已在别处更改，或请求已生效但没有收到回应。
+					void load();
+					throw error;
+				}
+				return latest ?? overview;
+			},
+			close: ask.close,
+		});
+	};
+	const edit = (value: string) => {
+		ask.close();
+		if (notice?.at === "retention") notify("retention", undefined);
+		setInvalid(false);
+		setDraft(value);
+	};
+	const text = (draft ?? "").trim();
+	const changed = settings !== undefined && draft !== undefined && text !== String(settings.days);
+	const save = () => {
+		if (pending || !changed) return;
+		const days = /^\d+$/.test(text) ? Number(text) : 0;
+		if (days < RETENTION_DAYS.min || days > RETENTION_DAYS.max) return setInvalid(true);
+		if (days < settings.days) return ask.open(days);
+		set(days);
+	};
+	return (
+		<>
+			<RowHeading>{t("retentionHeading")}</RowHeading>
+			{settings === undefined ? (
+				failure === undefined ? (
+					<RowNote>{t("loading")}</RowNote>
+				) : null
+			) : (
+				<RowList>
+					{readOnly ? (
+						<ValueRow
+							data={{ "data-chronicle-retention-days": String(settings.days) }}
+							label={t("retentionDays")}
+							description={t("retentionWhat", settings.days)}
+							value={t("retentionValue", settings.days)}
+						/>
+					) : (
+						<InputRow
+							data={{ "data-chronicle-retention-days": String(settings.days) }}
+							label={t("retentionDays")}
+							description={t("retentionWhat", settings.days)}
+							value={draft ?? String(settings.days)}
+							onChange={edit}
+							onSubmit={save}
+						/>
+					)}
+					{changed && !readOnly ? (
+						<ActionRow
+							Icon={CheckIcon}
+							data={{ "data-chronicle-retention-save": "" }}
+							disabled={pending}
+							label={t("retentionSave")}
+							onChoose={save}
+						/>
+					) : null}
+				</RowList>
+			)}
+			<ErrorLine text={failure} />
+			<ErrorLine text={invalid ? t("retentionInvalid", RETENTION_DAYS.min, RETENTION_DAYS.max) : undefined} />
+			{ask.value === undefined ? null : (
+				<Ask
+					key={ask.value}
+					data={{ "data-chronicle-retention-confirm": "" }}
+					title={t("retentionTitle", ask.value)}
+					text={<Lines texts={[t("retentionSoon"), t("retentionBackup")]} />}
+					confirmLabel={t("retentionAct")}
+					cancelLabel={t("cancel")}
+					disabled={pending}
+					onConfirm={() => ask.value !== undefined && set(ask.value)}
+					onCancel={ask.close}
+				/>
+			)}
+			{notice?.at === "retention" ? <NoticeLine notice={notice} /> : null}
 		</>
 	);
 }
@@ -1175,11 +1366,15 @@ function Grants({ overview, ...shared }: GrantsProps) {
 	const nameOf = useSessionNames(grants.map((grant) => grant.session));
 	const [picked, setPicked] = useState<string>();
 	const current = picked === undefined ? undefined : grantOf(overview, picked);
+	// 只核实已展开的会话，不逐条查询整个列表。
+	const place = usePlace(shared.manage, readOnly ? undefined : current?.session, overview);
 	// 放在列表中：会话在别处移出列表后，编辑区消失，提示仍须显示。
 	const ask = useAsk<GrantAsk>(
 		picked ?? "",
 		JSON.stringify([current, defaults.archive, defaults.read, device, transport, readOnly]),
 		notify,
+		undefined,
+		({ kind }) => kind !== "forget" || isHere(place.state),
 	);
 	const pick = (session: string | undefined) => {
 		ask.close();
@@ -1213,7 +1408,14 @@ function Grants({ overview, ...shared }: GrantsProps) {
 									onChange={(next) => pick(next ? grant.session : undefined)}
 								>
 									{open ? (
-										<GrantEditor {...shared} ask={ask} grant={grant} name={nameOf(grant.session)} overview={overview} />
+										<GrantEditor
+											{...shared}
+											ask={ask}
+											grant={grant}
+											name={nameOf(grant.session)}
+											overview={overview}
+											place={place}
+										/>
 									) : null}
 								</Fold>
 							)}
@@ -1230,17 +1432,22 @@ function Grants({ overview, ...shared }: GrantsProps) {
 	);
 }
 
-type GrantEditorProps = GrantsProps & { readonly ask: Ask<GrantAsk>; readonly grant: Grant; readonly name: string };
+type GrantEditorProps = GrantsProps & {
+	readonly ask: Ask<GrantAsk>;
+	readonly grant: Grant;
+	readonly name: string;
+	readonly place: LocalPlace;
+};
 type GrantAsk = { readonly kind: "access"; readonly next: Access } | { readonly kind: "inherit" } | { readonly kind: "forget" };
 
-function GrantEditor({ manage, write, saving, notice, onForgot, ask, overview, grant, name }: GrantEditorProps) {
+function GrantEditor({ manage, write, saving, notice, onForgot, ask, overview, grant, name, place }: GrantEditorProps) {
 	const { t } = useMessages(words);
 	const pending = saving !== undefined;
 	const { defaults, device, transport } = overview;
 	const { session } = grant;
 	const asked = ask.value;
 	const inherited: Access = { archive: defaults.archive ? "all" : "off", read: defaults.read };
-	const run = (act: Edit["act"], done?: () => void) =>
+	const run = (act: Edit["act"], more?: Pick<Edit, "done" | "failed">) =>
 		write({
 			at: session,
 			still: (latest) =>
@@ -1250,12 +1457,13 @@ function GrantEditor({ manage, write, saving, notice, onForgot, ask, overview, g
 				latest.defaults.read === defaults.read &&
 				sameAccess(grantOf(latest, session), grant),
 			act,
-			done,
 			close: ask.close,
+			...more,
 		});
 	const give = (next: Access) => run((ctx) => manage.grant({ session, ...next }, ctx));
 	const inherit = () => run((ctx) => manage.inherit({ session }, ctx));
-	const forget = () => run((ctx) => manage.forget({ session }, ctx), onForgot);
+	// 失败说明核实结果可能已过时，重新核实。
+	const forget = () => run((ctx) => manage.forget({ session }, ctx), { done: onForgot, failed: place.recheck });
 	return (
 		<>
 			<RowNote>
@@ -1307,17 +1515,24 @@ function GrantEditor({ manage, write, saving, notice, onForgot, ask, overview, g
 			</div>
 			{notice?.at === session ? <NoticeLine notice={notice} /> : null}
 			<RowHeading>{t("forgetHeading")}</RowHeading>
-			<RowList>
-				<ActionRow
-					danger
-					Icon={DeleteIcon}
-					data={{ "data-chronicle-forget": "" }}
-					disabled={pending}
-					label={t("forget")}
-					onChoose={() => ask.open({ kind: "forget" })}
-				/>
-			</RowList>
-			{asked?.kind === "forget" ? <ForgetConfirm disabled={pending} name={name} onCancel={ask.close} onConfirm={forget} /> : null}
+			{/* 列表中的 ID 可能由用户填写，不能核实在本机的会话无法确认来源，不提供禁录。 */}
+			{isBlocked(place.state) ? (
+				<PlaceNote disabled={pending} place={place} state={place.state} />
+			) : (
+				<RowList>
+					<ActionRow
+						danger
+						Icon={DeleteIcon}
+						data={{ "data-chronicle-forget": "" }}
+						disabled={pending || place.state === undefined}
+						label={t("forget")}
+						onChoose={() => ask.open({ kind: "forget" })}
+					/>
+				</RowList>
+			)}
+			{asked?.kind === "forget" ? (
+				<ForgetConfirm device={device} disabled={pending} name={name} session={session} onCancel={ask.close} onConfirm={forget} />
+			) : null}
 		</>
 	);
 }
@@ -1335,17 +1550,23 @@ function AddGrant({ manage, readOnly, write, saving, notice, notify, onForgot, o
 	const { input, access, customized } = draft;
 	const { device, transport } = overview;
 	const session = sessionOf(input);
-	const names = useTargetNames({ workspaces: session === undefined ? [] : [session as WorkspaceId] });
-	const target = session === undefined ? undefined : names.workspaces.get(session as WorkspaceId);
-	const isWorkspace = target !== undefined && target.kind !== SessionWorkspace.name;
+	// 永久禁录不可撤销，只用于经核实在本机的会话，以免误把其他设备的会话 ID 当作本机会话。
+	const place = usePlace(manage, session, overview);
+	const here = isHere(place.state);
+	const isWorkspace = place.state === "other";
 	const listed = session === undefined ? undefined : grantOf(overview, session);
-	const ask = useAsk<"access" | "forget">("add", JSON.stringify([listed, device, transport, readOnly]), notify);
-	const asked = isWorkspace ? undefined : ask.value;
-	const name = target?.name || session || "";
+	const ask = useAsk<"access" | "forget">(
+		"add",
+		JSON.stringify([listed, device, transport, readOnly]),
+		notify,
+		undefined,
+		(value) => (value === "forget" ? here : !isWorkspace),
+	);
+	const asked = ask.value;
+	const name = place.name || session || "";
 	const describe = () => {
-		if (session === undefined || names.loading) return t("sessionWhat");
-		if (target === undefined) return t("sessionUnknown");
-		return isWorkspace ? t("notSession") : t("sessionNamed", target.name || target.workspace);
+		if (session === undefined || place.state === undefined) return t("sessionWhat");
+		return place.state === "active" ? t("sessionNamed", name) : t(PLACE_NOTES[place.state]);
 	};
 	const edit = (next: Partial<Draft>) => {
 		ask.close();
@@ -1365,6 +1586,8 @@ function AddGrant({ manage, readOnly, write, saving, notice, notify, onForgot, o
 				if (told === "forgotten") onForgot();
 			},
 			told,
+			// 禁录失败说明核实结果可能已过时，重新核实。
+			failed: told === "forgotten" ? place.recheck : undefined,
 		});
 	};
 	const give = () => run((session, ctx) => manage.grant({ session, ...access }, ctx));
@@ -1443,20 +1666,47 @@ function AddGrant({ manage, readOnly, write, saving, notice, notify, onForgot, o
 			<ErrorLine text={problem} />
 			{problem === undefined && notice?.at === "add" ? <NoticeLine notice={notice} /> : null}
 			<RowHeading>{t("forgetHeading")}</RowHeading>
-			<RowNote>{t("forgetNote")}</RowNote>
+			{isBlocked(place.state) ? (
+				<PlaceNote disabled={pending} place={place} state={place.state} />
+			) : (
+				<RowNote>{t("forgetNote")}</RowNote>
+			)}
 			<RowList>
 				<ActionRow
 					danger
 					Icon={DeleteIcon}
 					data={{ "data-chronicle-add-forget": "" }}
-					disabled={empty || pending}
+					disabled={!here || pending}
 					label={t("forget")}
-					onChoose={() => {
-						if (check()) ask.open("forget");
-					}}
+					onChoose={() => ask.open("forget")}
 				/>
 			</RowList>
-			{asked === "forget" ? <ForgetConfirm disabled={pending} name={name} onCancel={ask.close} onConfirm={forget} /> : null}
+			{asked === "forget" && session !== undefined ? (
+				<ForgetConfirm device={device} disabled={pending} name={name} session={session} onCancel={ask.close} onConfirm={forget} />
+			) : null}
+		</>
+	);
+}
+
+type PlaceNoteProps = { readonly place: LocalPlace; readonly state: Blocked; readonly disabled: boolean };
+
+/** 说明会话为何不能永久禁录。暂时无法核实时可以重新核对。 */
+function PlaceNote({ place, state, disabled }: PlaceNoteProps) {
+	const { t } = useMessages(words);
+	return (
+		<>
+			<RowNote data={{ "data-chronicle-located": state }}>{t(BLOCKED_NOTES[state])}</RowNote>
+			{state === "unknown" ? (
+				<RowList>
+					<ActionRow
+						Icon={RefreshIcon}
+						data={{ "data-chronicle-locate": "" }}
+						disabled={disabled}
+						label={t("locate")}
+						onChoose={place.recheck}
+					/>
+				</RowList>
+			) : null}
 		</>
 	);
 }
@@ -1541,14 +1791,21 @@ function AccessConfirm({ name, disabled, onConfirm, onCancel, ...access }: Confi
 	);
 }
 
-function ForgetConfirm({ name, disabled, onConfirm, onCancel }: ConfirmProps) {
+function ForgetConfirm({
+	name,
+	device,
+	session,
+	disabled,
+	onConfirm,
+	onCancel,
+}: ConfirmProps & { readonly device: string; readonly session: string }) {
 	const { t } = useMessages(words);
 	return (
 		<Ask
 			data={{ "data-chronicle-forget-confirm": "" }}
 			danger
 			title={t("forgetTitle", name)}
-			text={t("forgetText")}
+			text={<Lines texts={[t("forgetSource", device, session), t("forgetText")]} />}
 			confirmLabel={t("forgetAct")}
 			cancelLabel={t("cancel")}
 			disabled={disabled}
@@ -1704,12 +1961,55 @@ function MessageItem({ message, session, current = false, children }: MessageIte
 	);
 }
 
-/** 按 ID 取会话名。其他设备的会话在本机没有名称，显示 ID 的开头。 */
-function useSessionNames(sessions: readonly string[]): (session: string) => string {
+/** 按 ID 取会话名。已归档和其他设备的会话查不到名称，显示 ID 的开头。 */
+function useSessionNames(sessions: readonly string[]) {
 	const { t } = useMessages(words);
 	const names = useTargetNames({ workspaces: [...new Set(sessions)] as WorkspaceId[] });
-	return (session) => names.workspaces.get(session as WorkspaceId)?.name || t("unnamed", session.slice(0, 8));
+	return (session: string) => names.workspaces.get(session as WorkspaceId)?.name || t("unnamed", session.slice(0, 8));
 }
+
+type Located = SessionLocation["state"];
+type Blocked = Exclude<Located, "active" | "archived">;
+const PLACE_NOTES = {
+	archived: "sessionArchived",
+	other: "notSession",
+	missing: "sessionUnknown",
+	unknown: "sessionUnverified",
+} as const;
+const BLOCKED_NOTES = { other: "forgetOther", missing: "forgetElsewhere", unknown: "forgetUnverified" } as const;
+const isHere = (state: Located | undefined) => state === "active" || state === "archived";
+const isBlocked = (state: Located | undefined): state is Blocked => state !== undefined && !isHere(state);
+
+/**
+ * 核实一个会话是否在本机，得到结果前 `state` 为 `undefined`。名称列表不含已归档的会话，查不到时再向服务端核实一次。
+ * 结果只决定是否显示操作，禁录时服务端独立核实。更换会话、设备或传输方式后不沿用，核实失败或超时为 `unknown`。
+ */
+function usePlace(manage: Manage, session: string | undefined, { device, transport }: Overview) {
+	const { overlap } = useAction(manage);
+	const names = useTargetNames({ workspaces: session === undefined ? [] : [session as WorkspaceId] });
+	const target = session === undefined ? undefined : names.workspaces.get(session as WorkspaceId);
+	const [round, setRound] = useState(0);
+	const [found, setFound] = useState<{ readonly key: string; readonly state: Located }>();
+	const asking = target === undefined && !names.loading ? session : undefined;
+	const key = JSON.stringify([asking, device, transport, round]);
+	useEffect(() => {
+		if (asking === undefined) return;
+		let current = true;
+		const signal = AbortSignal.timeout(LOCATE_MS);
+		void overlap((ctx) => manage.locate({ session: asking }, withAbortSignal(signal, ctx))).then((answer) => {
+			if (current) setFound({ key, state: answer.kind === "done" ? answer.value.state : "unknown" });
+		});
+		return () => {
+			current = false;
+			setFound(undefined);
+		};
+	}, [asking, key, manage, overlap]);
+	const recheck = () => setRound((count) => count + 1);
+	const known = target && (target.kind === SessionWorkspace.name ? "active" : "other");
+	const state: Located | undefined = known ?? (asking !== undefined && found?.key === key ? found.state : undefined);
+	return { state, name: target?.name, recheck };
+}
+type LocalPlace = ReturnType<typeof usePlace>;
 
 function keyOf({ device, session, conversation, entry }: Message): string {
 	return JSON.stringify([device, session, conversation, entry]);

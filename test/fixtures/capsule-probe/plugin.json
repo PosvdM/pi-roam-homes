@@ -1,0 +1,8 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "acme.capsule-probe",
+	"version": "1.0.0",
+	"title": "Capsule probe",
+	"description": "测试用：在会话进程中登记执行单元，并模拟向所有会话装入直接工具的第三方插件。",
+	"requires": ["pi.harness", "pi.sessions"]
+}

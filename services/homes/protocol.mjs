@@ -1,5 +1,7 @@
 import { checkDevice } from "../../packages/core/device.ts";
 import { archiveTime } from "../../packages/core/homes.ts";
+import { isPermanent } from "../../packages/core/retention-wire.ts";
+import { parseTask } from "./task-protocol.mjs";
 
 export const maxBody = 512 * 1024;
 const keyPattern = /^[A-Za-z0-9_-]{1,64}$/;
@@ -160,7 +162,14 @@ export function parseCheckpoint(header) {
 export function parseSubmission(channel, input) {
 	const { key, data } = fields(input, ["key", "data"]);
 	need(typeof key === "string" && keyPattern.test(key), "幂等键格式错误");
-	return { key, data: channel === "chronicle" ? parseArchive(data) : parseMail(data) };
+	if (channel === "chronicle") return { key, data: parseArchive(data) };
+	if (channel === "courier") return { key, data: parseMail(data) };
+	if (channel === "tasks") return { key, data: parseTask(data, { Refusal, need, fields, text, time, idPattern }) };
+	if (channel === "retention") {
+		need(isPermanent(key, data), "永久收录内容或幂等键格式错误");
+		return { key, data: { kind: "permanent", session: data.session } };
+	}
+	throw new Refusal(400, "频道不受支持");
 }
 
 /** @param {string} topic */

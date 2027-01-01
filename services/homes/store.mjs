@@ -4,10 +4,14 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { checkDevice } from "../../packages/core/device.ts";
 import { originOf, Refusal } from "./protocol.mjs";
+import { readRetentionSnapshot, retentionVersion } from "./retention-backup.mjs";
+import { readCutover, requireArchived } from "./retention-store.mjs";
+import { ensureTaskIndexes, validateTaskUpdate } from "./task-store.mjs";
 
 /** @typedef {import("../../packages/core/homes.ts").Channel} Channel */
 /** @typedef {{seq:number,anchor:string}} Checkpoint */
 
+/** 新建的库使用此版本。只有离线管理命令 activate.mjs 会升级到 retentionVersion，服务不会自行升级。 */
 const version = 2;
 const file = (dir) => join(dir, "homes-server.sqlite");
 const pageItems = 200;
@@ -39,6 +43,8 @@ export class Store {
 	#db;
 	// 上次退出前可能没来得及清理，启动后先执行一次。
 	#scrub = true;
+	/** 库已启用永久收录。未启用时，服务不提供 retention 频道。 */
+	retention = false;
 	/** @param {string} dir */
 	constructor(dir) {
 		mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -50,7 +56,14 @@ export class Store {
 			db.exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON;");
 			transaction(db, "BEGIN IMMEDIATE", () => {
 				const found = db.prepare("PRAGMA user_version").get().user_version;
-				if (found === version) return;
+				if (found === version || found === retentionVersion) {
+					if (found === retentionVersion) {
+						readCutover(db);
+						this.retention = true;
+					}
+					ensureTaskIndexes(db);
+					return;
+				}
 				if (found !== 0) throw new Error("数据库版本不受支持");
 				// kind 为 page 且 data 为 NULL 的行是已清除的归档，只保留幂等键和位置标识。
 				// anchor 是每个位置的随机标识。恢复旧库后，即使 seq 重新追平，标识也不同，客户端可据此发现历史已改变。
@@ -63,6 +76,7 @@ export class Store {
    CREATE INDEX steps ON updates(letter) WHERE letter IS NOT NULL;
    CREATE TABLE forgotten (device TEXT,session TEXT,PRIMARY KEY(device,session)) STRICT;
    PRAGMA user_version=${version};`);
+				ensureTaskIndexes(db);
 			});
 		} catch (error) {
 			db.close();
@@ -87,6 +101,10 @@ export class Store {
 	/** @param {string} device */
 	active(device) {
 		return !!this.#db.prepare("SELECT 1 FROM devices WHERE name=? AND token IS NOT NULL").get(device);
+	}
+	/** @param {string} device */
+	known(device) {
+		return !!this.#db.prepare("SELECT 1 FROM devices WHERE name=?").get(device);
 	}
 	/** 登录凭据只在此处换成哈希，其他位置用哈希指代这次授权。 @param {unknown} token */
 	login(token) {
@@ -129,7 +147,8 @@ export class Store {
 			const device = this.identify(grant);
 			this.#verify(checkpoint);
 			const id = `${device}/${key}`;
-			if (data.kind === "page" && this.#forgotten(device, data.session)) throw new Refusal(409, "会话已永久禁录", "forgotten");
+			if ((data.kind === "page" || data.kind === "permanent") && this.#forgotten(device, data.session))
+				throw new Refusal(409, "会话已永久禁录", "forgotten");
 			const prior = this.#db
 				.prepare("SELECT seq,anchor,data FROM updates WHERE channel=? AND device=? AND key=?")
 				.get(channel, device, key);
@@ -138,8 +157,19 @@ export class Store {
 				return { receipt: { id, seq: prior.seq, anchor: prior.anchor } };
 			}
 			if (channel === "courier") this.#mail(device, data);
+			else if (channel === "tasks")
+				validateTaskUpdate({
+					db: this.#db,
+					active: (name) => this.active(name),
+					known: (name) => this.known(name),
+					device,
+					data,
+				});
+			else if (channel === "retention") requireArchived(this.#db, device, data.session);
 			else if (data.kind === "forget") this.#forget(device, data.session);
 			const anchor = randomBytes(16).toString("hex");
+			const refLetter = channel === "tasks" ? (data.task ?? null) : (data.letter ?? null);
+			const refAction = channel === "tasks" ? (data.request ?? data.after ?? null) : (data.action ?? null);
 			const { lastInsertRowid } = this.#db
 				.prepare(
 					"INSERT INTO updates(anchor,channel,device,key,kind,data,session,recipient,topic,letter,action) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -154,10 +184,10 @@ export class Store {
 					data.session ?? null,
 					data.to ?? null,
 					data.topic ?? null,
-					data.letter ?? null,
-					data.action ?? null,
+					refLetter,
+					refAction,
 				);
-			const audience = channel === "chronicle" ? /** @type {const} */ ("all") : [device, data.to];
+			const audience = channel === "chronicle" || channel === "retention" ? /** @type {const} */ ("all") : [device, data.to];
 			return { receipt: { id, seq: Number(lastInsertRowid), anchor }, audience };
 		});
 		if (data.kind === "forget" && result.audience) {
@@ -184,7 +214,7 @@ export class Store {
 		if (
 			data.topic &&
 			originOf(data.topic) !== device &&
-			!this.#db.prepare("SELECT 1 FROM updates WHERE topic=? AND recipient=?").get(data.topic, device)
+			!this.#db.prepare("SELECT 1 FROM updates WHERE channel='courier' AND topic=? AND recipient=?").get(data.topic, device)
 		)
 			throw new Refusal(403, "设备未加入该主题");
 	}
@@ -202,7 +232,7 @@ export class Store {
 		if (action !== "received" && !this.active(to)) throw new Refusal(403, "对方设备已撤销");
 		const done = new Map(
 			this.#db
-				.prepare("SELECT action,device,key FROM updates WHERE letter=?")
+				.prepare("SELECT action,device,key FROM updates WHERE channel='courier' AND letter=?")
 				.all(letter)
 				.map((step) => [step.action, `${step.device}/${step.key}`]),
 		);
@@ -234,7 +264,7 @@ export class Store {
 			const rows = this.#db
 				.prepare(
 					`SELECT seq,device,key,data FROM updates WHERE channel=? AND seq>? AND data IS NOT NULL
-     AND (channel='chronicle' OR device=? OR recipient=?) ORDER BY seq`,
+     AND (channel IN ('chronicle','retention') OR device=? OR recipient=?) ORDER BY seq`,
 				)
 				.iterate(channel, after, device, device);
 			const items = [];
@@ -272,13 +302,20 @@ export function readSnapshot(dir) {
 	const db = new DatabaseSync(file(dir), { readOnly: true, timeout: 3000 });
 	try {
 		return transaction(db, "BEGIN", () => {
-			if (db.prepare("PRAGMA user_version").get().user_version !== version) throw new Error("数据库版本不受支持");
+			const found = db.prepare("PRAGMA user_version").get().user_version;
+			if (found === retentionVersion) return readRetentionSnapshot(db);
+			if (found !== version) throw new Error("数据库版本不受支持");
 			const read = (channel) =>
 				db
 					.prepare("SELECT seq,device,key,data FROM updates WHERE channel=? AND data IS NOT NULL ORDER BY seq")
 					.all(channel)
 					.map(stored);
-			return { chronicle: read("chronicle"), courier: read("courier") };
+			const tasks = read("tasks");
+			return {
+				chronicle: read("chronicle"),
+				courier: read("courier"),
+				...(tasks.length ? { tasks } : {}),
+			};
 		});
 	} finally {
 		db.close();

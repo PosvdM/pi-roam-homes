@@ -7,17 +7,24 @@ import { configureHub, hubInfo, resumeHub } from "./hub.ts";
 declare const SERVICE: Service;
 async function main() {
 	const [cmd, root, ...args] = process.argv.slice(2);
-	const usage =
-		"用法：node setup.mjs homes <Roam 数据目录> <https://服务地址> <设备名> <令牌文件>，或 resume <数据目录>，或 init <Roam 数据目录> <设备名> <owner/repo 或 file:绝对路径> [密钥文件]，或 auth <数据目录> gh|token，或 info <数据目录>，或 trust <数据目录> <设备名> <公钥>，或 revoke <数据目录> <设备名>";
+	/** 插件在普通通道之外另有一个独立通道，各自暂停和恢复。 */
+	const extra = SERVICE === "courier" ? "tasks" : "retention";
+	const resumeUsage = `resume <数据目录> [${extra}]`;
+	const usage = `用法：node setup.mjs homes <Roam 数据目录> <https://服务地址> <设备名> <令牌文件>，或 ${resumeUsage}，或 init <Roam 数据目录> <设备名> <owner/repo 或 file:绝对路径> [密钥文件]，或 auth <数据目录> gh|token，或 info <数据目录>，或 trust <数据目录> <设备名> <公钥>，或 revoke <数据目录> <设备名>`;
 	if (!root) throw new Error(usage);
 	const dir = directory(SERVICE, root);
 	if (cmd === "homes" && args.length === 3) {
 		const [url, device, source] = args;
 		configureHub(dir, { url, device, token: readFileSync(resolve(source), "utf8").trim() });
-	} else if (cmd === "resume" && args.length === 0) {
-		await resumeHub(SERVICE, dir);
+	} else if (cmd === "resume" && (args.length === 0 || (args.length === 1 && args[0] === extra))) {
+		const channel = args.length ? extra : SERVICE;
+		await resumeHub(channel, dir);
 		console.log(
-			"已核对 Homes 服务的历史记录，与本机一致，已解除暂停。如已停止实例，请重新启动；运行中的插件会在一分钟内恢复收发。",
+			channel === "tasks"
+				? "已核对 Homes 服务的跨设备任务历史记录，与本机一致，已解除任务通道暂停。如已停止实例，请重新启动；运行中的插件会在一分钟内恢复收发。"
+				: channel === "retention"
+					? "已核对 Homes 服务的永久收录历史记录，与本机一致，已解除永久收录通道暂停。如已停止实例，请重新启动；运行中的插件会在一分钟内恢复收发。"
+					: "已核对 Homes 服务的历史记录，与本机一致，已解除暂停。如已停止实例，请重新启动；运行中的插件会在一分钟内恢复收发。",
 		);
 		return;
 	} else if (cmd === "init" && (args.length === 2 || args.length === 3)) {

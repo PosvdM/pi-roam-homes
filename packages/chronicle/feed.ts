@@ -50,6 +50,30 @@ export const Feed = chronicle.remote("feed", {
 	methods: { cursor: method(obj({ conversation }), cursor), append: method(Batch, cursor) },
 });
 
+const surveyFrom = obj({ after: counter, since: counter });
+/**
+ * 上报活动时间，不含正文，只在本机使用。与 Feed 分开，因此 Feed 的版本不变：工作进程或服务端有一方没有此契约时，采集照常进行。
+ * `from` 返回 null 表示不需要读取，或没有归档权限。
+ */
+export const ActivityFeed = chronicle.remote("activity", {
+	version: 1,
+	params: {},
+	hostAddress: () => Server(),
+	admission: obj({ session: SessionId }),
+	methods: {
+		from: method(obj({}), union([surveyFrom, nul()])),
+		report: method(
+			obj({
+				after: counter,
+				since: counter,
+				through: counter,
+				activity: union([obj({ first: counter, last: counter, gap: counter }), nul()]),
+			}),
+			bool(),
+		),
+	},
+});
+
 // 所有者授权时由服务端联系对应工作进程，仅读取编号，不向对话发送提示。
 export const Scan = chronicle.remote("scan", {
 	version: 2,

@@ -1,7 +1,11 @@
-import { defineFacet, Translations } from "@earendil-works/pi-roam/v1";
+import { agentTool, defineFacet, Translations } from "@earendil-works/pi-roam/v1";
 import { InboxIcon, thingPage } from "@earendil-works/pi-roam/v1/web";
+import { entryRenderer, toolCard } from "@earendil-works/pi-roam/v1/web/transcript";
+import { cardTools, cardWords, courierTool, DeliveryBody, WorkBody } from "./cards.tsx";
+import { Delivery } from "./cards-contract.ts";
 import { Inbox, messages } from "./contract.ts";
 import { InboxSettings, words } from "./settings.tsx";
+import { WorkEntry } from "./work-contract.ts";
 
 export default defineFacet((_host, self) => {
 	thingPage(self, Inbox, {
@@ -13,5 +17,8 @@ export default defineFacet((_host, self) => {
 		face: { share: false, manage: [] },
 		settings: { component: InboxSettings },
 	});
-	self.contribute(Translations, [...messages.translations, ...words.translations]);
+	entryRenderer(self, Delivery, DeliveryBody);
+	entryRenderer(self, WorkEntry, WorkBody);
+	for (const action of cardTools) toolCard(self, agentTool(Inbox.name, action), courierTool(action));
+	self.contribute(Translations, [...messages.translations, ...words.translations, ...cardWords.translations]);
 });

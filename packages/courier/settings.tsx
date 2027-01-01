@@ -21,15 +21,16 @@ import {
 } from "@earendil-works/pi-roam/v1/web";
 import { type ComponentProps, useCallback, useEffect, useRef, useState } from "react";
 import { sessionOf } from "../core/session.ts";
-import { Fold, InlineConfirm, SyncLine } from "../core/settings-ui.tsx";
+import { Fold, SyncLine } from "../core/settings-ui.tsx";
 import type { DevicePresence, Inbox, Letter, Overview, Route, Step, Topic, Transport } from "./contract.ts";
 import { courier } from "./plugin.ts";
+import { Ask, TaskSettings, taskWords } from "./task-settings.tsx";
 import styles from "./web.module.css";
 
 const WHEN: Intl.DateTimeFormatOptions = { dateStyle: "medium", timeStyle: "short" };
 
 /** 设置界面的文案。命名空间与 contract.ts 的 messages 分开，避免重复注册。 */
-export const words = courier.messages(
+const settingsWords = courier.messages(
 	{
 		en: {
 			ownerOnly: "Only the owner can manage the mailbox.",
@@ -146,6 +147,8 @@ export const words = courier.messages(
 				"Each task uses its own session and reads only its own mail. When off, one fixed session handles mail without a topic.",
 			notifyLabel: "New-mail alerts",
 			notifyTopicsWhat: "Wakes the task's session to check mail. Can run its model and use quota.",
+			notifyTasksStop:
+				"Turning it off stops cross-device tasks and withdraws their permissions. Each device has to be allowed again afterwards.",
 			notifyFixedWhat: "Wakes the authorized session to check mail. Can run its model and use quota.",
 			fixedHeading: "Fixed session",
 			fixedNote: "Only this session's main agent can read and send mail. Clear and save to stop.",
@@ -181,6 +184,8 @@ export const words = courier.messages(
 			topicsOffTitle: "Turn off per-task sessions?",
 			topicsOffBody:
 				"Task sessions can no longer read or send mail, and new-mail alerts turn off. Mail and assigned sessions are kept. A fixed session has to be authorized separately.",
+			topicsOffTasks:
+				"Cross-device tasks stop, and permission to send and receive them is withdrawn on this device. To use them again, allow each device under Advanced.",
 			topicsOffAct: "Turn off",
 			notifyOnTitle: "Turn on new-mail alerts?",
 			notifyOnWarning: "New mail and handoff updates wake the session, which can run its model and use quota.",
@@ -324,6 +329,7 @@ export const words = courier.messages(
 			topicsWhat: "每个任务使用各自的会话，只能读写本任务的信件。关闭时由一个固定会话收发无主题的信件。",
 			notifyLabel: "新来信提醒",
 			notifyTopicsWhat: "唤醒任务对应的会话查信，可能调用模型并消耗额度。",
+			notifyTasksStop: "关闭后跨设备任务会停止，授权会撤销。重新开启后须再次授权各设备。",
 			notifyFixedWhat: "唤醒授权会话查信，可能调用模型并消耗额度。",
 			fixedHeading: "固定会话",
 			fixedNote: "仅此会话的主代理可以收发信件。清空并保存即停用。",
@@ -354,6 +360,7 @@ export const words = courier.messages(
 			topicsOnReplace: "当前的固定会话将失去权限，无主题的信件不会转给任务会话。如需恢复，请关闭按任务分信并重新授权该会话。",
 			topicsOffTitle: "关闭按任务分信？",
 			topicsOffBody: "任务会话将不能收发信件，新来信提醒也会关闭。信件和已指定的会话会保留。如需使用固定会话，须另行授权。",
+			topicsOffTasks: "跨设备任务会停止，本机的派发和接收授权会撤销。如需恢复，须在“高级设置”中重新授权各设备。",
 			topicsOffAct: "关闭",
 			notifyOnTitle: "开启新来信提醒？",
 			notifyOnWarning: "新来信和交接进展会唤醒对应会话，可能调用模型并消耗额度。",
@@ -390,6 +397,8 @@ export const words = courier.messages(
 	},
 	"settings",
 );
+/** web.tsx 只注册这一份译文，因此并入任务设置的文案。 */
+export const words = { translations: [...settingsWords.translations, ...taskWords.translations] };
 
 const TRANSPORT_LABELS: Record<Transport, "transportHomes" | "transportGithub" | "transportFolder"> = {
 	homes: "transportHomes",
@@ -479,7 +488,7 @@ type Manage = NonNullable<Props["held"]["can"]["manage"]>;
 type Use = Props["held"]["can"]["use"];
 
 export function InboxSettings({ held, readOnly }: Props) {
-	const { t } = useMessages(words);
+	const { t } = useMessages(settingsWords);
 	const { manage, use } = held.can;
 	if (manage === undefined) return <RowNote>{t("ownerOnly")}</RowNote>;
 	return <Manager manage={manage} use={use} readOnly={readOnly} />;
@@ -530,7 +539,7 @@ type Writer = { readonly write: Write; readonly pending: boolean };
 type ManagerProps = { readonly manage: Manage; readonly use: Use; readonly readOnly: boolean };
 
 function Manager({ manage, use, readOnly }: ManagerProps) {
-	const { t } = useMessages(words);
+	const { t } = useMessages(settingsWords);
 	const [overview, setOverview] = useState<Overview>();
 	const [letters, setLetters] = useState<readonly Letter[]>();
 	const [now, setNow] = useState(() => Date.now());
@@ -737,7 +746,7 @@ type Headline = Pick<ComponentProps<typeof SyncLine>, "status" | "when" | "tone"
 
 /** 顶部状态行的内容。`status: "error"` 也可能来自提醒失败或内容被拒，因此不写成断网，原因由 `problem` 说明。 */
 function useHeadline(overview: Overview | undefined, now: number, failed: boolean): Headline {
-	const { t } = useMessages(words);
+	const { t } = useMessages(settingsWords);
 	if (failed) return { tone: "error", status: t("readFailed"), when: "" };
 	if (overview === undefined) return { tone: "muted", status: t("loading"), when: "" };
 	if (overview.status === "disabled") return { tone: "muted", status: t("disabled"), when: "" };
@@ -762,21 +771,6 @@ function useHeadline(overview: Overview | undefined, now: number, failed: boolea
 		: { tone: "muted", status: t("homesUnknown"), when };
 }
 
-type AskProps = ComponentProps<typeof InlineConfirm> & { readonly data: Readonly<Record<`data-${string}`, string>> };
-
-/** 行内确认。`data` 标明确认的是哪项操作。窄屏上可能出现在可见区域之外，因此出现时滚动到可见处。 */
-function Ask({ data, ...props }: AskProps) {
-	const box = useRef<HTMLDivElement>(null);
-	useEffect(() => {
-		box.current?.scrollIntoView({ block: "nearest" });
-	}, []);
-	return (
-		<div data-courier-confirm="" ref={box} {...data}>
-			<InlineConfirm {...props} />
-		</div>
-	);
-}
-
 type StartProps = {
 	readonly manage: Manage;
 	readonly writer: Writer;
@@ -788,7 +782,7 @@ type StartProps = {
 };
 
 function Start({ manage, writer, asking, onAsk, still, onFailed }: StartProps) {
-	const { t } = useMessages(words);
+	const { t } = useMessages(settingsWords);
 	const close = () => onAsk(false);
 	const enable = async () => {
 		onFailed(undefined);
@@ -845,7 +839,7 @@ type SyncProps = {
 };
 
 function Sync({ overview, manage, readOnly, refresh, writing, now, live }: SyncProps) {
-	const { t } = useMessages(words);
+	const { t } = useMessages(settingsWords);
 	const syncing = useAction(manage);
 	const [open, setOpen] = useState(false);
 	const { devices, peers, pending, transport } = overview;
@@ -913,7 +907,7 @@ function Sync({ overview, manage, readOnly, refresh, writing, now, live }: SyncP
 type DevicesProps = { readonly devices: readonly DevicePresence[]; readonly ownDevice: string; readonly live: boolean };
 
 function Devices({ devices, ownDevice, live }: DevicesProps) {
-	const { t } = useMessages(words);
+	const { t } = useMessages(settingsWords);
 	if (devices.length === 0) return <RowNote data={{ "data-courier-devices": "empty" }}>{t("noDevices")}</RowNote>;
 	return (
 		<>
@@ -951,7 +945,7 @@ type AccessAsk = {
 };
 
 function Access({ manage, readOnly, overview, writer }: AccessProps) {
-	const { t } = useMessages(words);
+	const { t } = useMessages(settingsWords);
 	const { route } = overview;
 	const { pending } = writer;
 	const [open, setOpen] = useState(false);
@@ -960,6 +954,7 @@ function Access({ manage, readOnly, overview, writer }: AccessProps) {
 	const [asked, setAsked] = useState<AccessAsk>();
 	const [failure, setFailure] = useState<string>();
 	const topicsMode = route.topics === true;
+	const homes = overview.transport === "homes";
 	const basis = routeBasis(overview);
 	const input = draft ?? route.session;
 	const session = sessionOf(input);
@@ -1071,7 +1066,12 @@ function Access({ manage, readOnly, overview, writer }: AccessProps) {
 					danger
 					data={{ "data-courier-topics-confirm": "off" }}
 					title={t("topicsOffTitle")}
-					text={t("topicsOffBody")}
+					text={
+						<>
+							<span className={styles.point}>{t("topicsOffBody")}</span>
+							{homes ? <span className={styles.point}>{t("topicsOffTasks")}</span> : null}
+						</>
+					}
 					confirmLabel={t("topicsOffAct")}
 					onConfirm={() => confirm({ topics: false, session: "", notify: false })}
 				/>
@@ -1154,7 +1154,16 @@ function Access({ manage, readOnly, overview, writer }: AccessProps) {
 					checked={route.notify}
 					disabled={pending || !authorized}
 					label={t("notifyLabel")}
-					description={t(topicsMode ? "notifyTopicsWhat" : "notifyFixedWhat")}
+					description={
+						topicsMode && homes ? (
+							<>
+								<span className={styles.point}>{t("notifyTopicsWhat")}</span>
+								<span className={styles.point}>{t("notifyTasksStop")}</span>
+							</>
+						) : (
+							t(topicsMode ? "notifyTopicsWhat" : "notifyFixedWhat")
+						)
+					}
 					onChange={readOnly ? undefined : toggleNotify}
 				/>
 			</RowList>
@@ -1174,6 +1183,7 @@ function Access({ manage, readOnly, overview, writer }: AccessProps) {
 				/>
 			) : null}
 			<ErrorLine text={failure} />
+			<TaskSettings manage={manage} overview={overview} readOnly={readOnly} shown={open} />
 		</Fold>
 	);
 }
@@ -1200,7 +1210,7 @@ type TopicsProps = {
 };
 
 function Topics({ overview, manage, readOnly, writer }: TopicsProps) {
-	const { t } = useMessages(words);
+	const { t } = useMessages(settingsWords);
 	const { topics } = overview;
 	const active = overview.route.topics === true;
 	const [open, setOpen] = useState(false);
@@ -1266,7 +1276,7 @@ type TopicItemProps = {
 
 /** 一个主题及其详情。草稿保存在这里，收起详情后仍保留。 */
 function TopicItem({ topic, overview, meta, editable, readOnly, shown, manage, writer }: TopicItemProps) {
-	const { t } = useMessages(words);
+	const { t } = useMessages(settingsWords);
 	const { topics } = overview;
 	const { pending } = writer;
 	const [open, setOpen] = useState(false);
@@ -1405,7 +1415,7 @@ type LettersProps = {
 };
 
 function Letters({ letters, topics, error }: LettersProps) {
-	const { t } = useMessages(words);
+	const { t } = useMessages(settingsWords);
 	const [open, setOpen] = useState(false);
 	const byTopic = new Map(topics.map((topic) => [topic.id, topic]));
 	const grouped = new Map<string, Letter[]>();
@@ -1480,7 +1490,7 @@ function Letters({ letters, topics, error }: LettersProps) {
 
 /** 按 ID 取会话名。在本机找不到名称时显示 ID 的开头。 */
 function useSessionNames(sessions: readonly string[]): (session: string) => string {
-	const { t } = useMessages(words);
+	const { t } = useMessages(settingsWords);
 	const unique = [...new Set(sessions.filter((session) => session !== ""))] as WorkspaceId[];
 	const names = useTargetNames({ workspaces: unique });
 	return (session) => names.workspaces.get(session as WorkspaceId)?.name || t("unnamedSession", session.slice(0, 8));
@@ -1488,7 +1498,7 @@ function useSessionNames(sessions: readonly string[]): (session: string) => stri
 
 /** 信件来自其他设备，按纯文本显示，不解析 Markdown、链接或 HTML。 */
 function LetterItem({ letter }: { readonly letter: Letter }) {
-	const { t } = useMessages(words);
+	const { t } = useMessages(settingsWords);
 	return (
 		<Collapsible.Root className={styles.item} data-courier-letter={letter.id} render={<li />}>
 			<Collapsible.Trigger className={styles.trigger}>
@@ -1529,7 +1539,7 @@ function LetterItem({ letter }: { readonly letter: Letter }) {
 }
 
 function Body({ text, checklist }: Pick<Step, "text" | "checklist">) {
-	const { t } = useMessages(words);
+	const { t } = useMessages(settingsWords);
 	return (
 		<>
 			{text === "" ? null : (

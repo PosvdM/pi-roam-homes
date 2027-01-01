@@ -43,7 +43,13 @@ export const Overview = obj({
 });
 export type Grant = Static<typeof Grant>;
 export type Overview = Static<typeof Overview>;
-export const Archive = chronicle.thing("archive", {
+/** 永久收录等待天数的取值范围和默认值。 */
+export const RETENTION_DAYS = { min: 1, max: 3650, default: 14 } as const;
+const revision = str({ max: 200 });
+/** 本机来源的会话连续多少天没有新消息后永久收录。`revision` 标识读取时的设置，写入时用于发现冲突。 */
+export const RetentionSettings = obj({ days: int({ min: RETENTION_DAYS.min, max: RETENTION_DAYS.max }), revision });
+export type RetentionSettings = Static<typeof RetentionSettings>;
+const ArchiveV2 = chronicle.thing("archive", {
 	version: 2,
 	seed: { name: "Chronicle", input: {} },
 	methods: {
@@ -67,3 +73,22 @@ export const Archive = chronicle.thing("archive", {
 		},
 	},
 });
+
+/** 仅核对 Pi 本机工作区，不查档案。无法核实时返回 unknown，不能据此判断会话已删除。 */
+const SessionLocation = obj({ state: oneOf("active", "archived", "other", "missing", "unknown") });
+export type SessionLocation = Static<typeof SessionLocation>;
+
+/**
+ * 第 3 版在第 2 版上加入永久收录等待天数和本机会话核对。服务端注册时须写明 `accepts: { 2: {} }`，仍持有第 2 版的页面和会话才能继续使用。
+ * 已发布的版本不能改写，增减方法须再演进一版。
+ */
+export const Archive = ArchiveV2.evolve((e) =>
+	e
+		.addMethod("retention", obj({}), RetentionSettings)
+		// `revision` 与当前设置不符时拒绝写入。
+		.addMethod("setRetention", RetentionSettings, RetentionSettings)
+		.addMethod("locate", obj({ session }), SessionLocation)
+		.changeTick("manage", {
+			gives: ["status", "grant", "defaults", "inherit", "rescan", "forget", "sync", "retention", "setRetention", "locate"],
+		}),
+);

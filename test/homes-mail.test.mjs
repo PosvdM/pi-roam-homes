@@ -186,6 +186,52 @@ test("Homes 默认关闭；同名任务分开收发，自动回执只发一次�
 	assert.deepEqual([read(b, r1).length, read(b, target).length], [0, 2]);
 });
 
+test("会话卡片：关闭提醒时仍列出新进展，旧信不补发，只有当前绑定的会话可读", async (t) => {
+	const {
+		nodes: [a, b],
+		sync,
+		ready,
+	} = homes(t, "desk", "laptop");
+	await ready();
+	const [s1, r1, r2] = [randomUUID(), randomUUID(), randomUUID()];
+	a.box.configure({ ...topical, notify: false });
+	b.box.configure({ ...topical, notify: false });
+	const old = a.box.send({ ...message, key: "old", to: "laptop" }, s1);
+	await sync(a, b);
+	b.box.autoLink(old.topic, r1);
+	// 升级前积累的信件只记为基线，此后到达的才显示。
+	b.box.baseline();
+	assert.deepEqual(b.box.arrivals(), []);
+	const fresh = ["z", "a"].map((key) => a.box.send({ ...message, key, to: "laptop" }, s1).id);
+	await sync(a, b);
+	b.box.baseline();
+	assert.deepEqual(b.box.notices(), []);
+	const [arrival] = b.box.arrivals();
+	assert.deepEqual([arrival.session, arrival.letters], [r1, fresh]);
+	arrival.done();
+	await b.restart();
+	assert.deepEqual(b.box.arrivals(), []);
+
+	const see = (session, id = fresh[0]) => b.box.card(id, session)?.text;
+	assert.deepEqual([see(r1), see(r2), see("不是会话"), see(r1, "desk/none")], [message.text, undefined, undefined, undefined]);
+	b.box.link({ topic: old.topic, session: r2 });
+	assert.deepEqual([see(r1), see(r2)], [undefined, message.text]);
+	assert.deepEqual(b.box.arrivals(), []);
+	// 主题信不向固定会话显示，固定会话更换后原会话也不能再读普通信。
+	b.box.configure({ session: r1, notify: false });
+	assert.deepEqual([see(r1), see(r2)], [undefined, undefined]);
+	a.box.configure({ session: s1, notify: false });
+	const plain = a.box.send({ ...message, key: "plain", to: "laptop" }, s1).id;
+	await sync(a, b);
+	assert.deepEqual(
+		b.box.arrivals().map(({ session, letters }) => [session, letters]),
+		[[r1, [plain]]],
+	);
+	assert.equal(see(r1, plain), message.text);
+	b.box.configure({ session: r2, notify: false });
+	assert.deepEqual([see(r1, plain), see(r2, plain), b.box.arrivals()], [undefined, message.text, []]);
+});
+
 test("Homes 交接步骤经服务端确认才生效，步骤引用原信和前一步", async (t) => {
 	const {
 		nodes: [a, b],

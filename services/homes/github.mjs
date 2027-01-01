@@ -2,6 +2,8 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, isAbsolute, join } from "node:path";
+import { BackupConflictError, BackupError, BackupSafetyError } from "./backup-errors.mjs";
+import { historyHash } from "./backup-lineage.mjs";
 import { assertSafeRepoPath, getBackupLineage, isManagedBackupFile, parseBackupMeta, parseBackupState } from "./markdown.mjs";
 
 const REPO_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/(?!\.{1,2}$)[A-Za-z0-9._-]{1,100}$/;
@@ -27,30 +29,7 @@ const HTTP_REASONS = {
 	429: "请求过于频繁",
 };
 
-export class BackupError extends Error {
-	constructor(message, code = "BACKUP_ERROR") {
-		super(message);
-		this.name = "BackupError";
-		this.code = code;
-	}
-}
-
-export class BackupConflictError extends BackupError {
-	constructor(message, conflicts, rootReadmeConflict) {
-		super(message, rootReadmeConflict ? "ROOT_README_CONFLICT" : "FILE_CONFLICT");
-		this.name = "BackupConflictError";
-		this.conflicts = conflicts;
-		this.rootReadmeConflict = rootReadmeConflict;
-	}
-}
-
-export class BackupSafetyError extends BackupError {
-	constructor(message, code = "SAFETY_GUARD", details = undefined) {
-		super(message, code);
-		this.name = "BackupSafetyError";
-		this.details = details;
-	}
-}
+export { BackupConflictError, BackupError, BackupSafetyError };
 
 export function validateRepo(repo) {
 	if (typeof repo !== "string" || !REPO_PATTERN.test(repo)) {
@@ -320,11 +299,79 @@ async function readBlobText(api, base, sha, signal) {
 	return undefined;
 }
 
+const sameTip = (first, second) => first?.e === second?.e && first?.u === second?.u;
+
+/** 切换后的历史是完整的，可以按序号逐条核对，不需要为禁录放宽。 */
+function verifyRetentionProgression(localLineage, remoteState) {
+	const { state: local, events, cutoverTip } = localLineage;
+	const details = { localMaxSeq: local.maxSeq, remoteMaxSeq: remoteState.maxSeq };
+	if (local.v !== 2) {
+		throw new BackupSafetyError(
+			"远端已改为只备份永久收录的对话，但当前数据库尚未切换，可能是旧库副本，已拒绝覆盖。",
+			"RETENTION_REQUIRED",
+			details,
+		);
+	}
+	const { cutover } = local;
+	if (remoteState.v === 2) {
+		const other = remoteState.cutover;
+		if (other.id !== cutover.id || other.seq !== cutover.seq || other.freeze !== cutover.freeze) {
+			throw new BackupSafetyError("当前数据库与远端备份的切换记录不同，来源不一致，已拒绝覆盖。", "SOURCE_MISMATCH", details);
+		}
+		if (local.maxSeq < remoteState.maxSeq) {
+			throw new BackupSafetyError(
+				`当前快照最大序号（${local.maxSeq}）低于远端已备份序号（${remoteState.maxSeq}），疑似恢复过旧库，已拒绝覆盖和删除。`,
+				"STALE_SNAPSHOT",
+				details,
+			);
+		}
+	} else if (remoteState.maxSeq !== cutover.freeze || !sameTip(remoteState.tip, cutoverTip)) {
+		throw new BackupSafetyError(
+			`远端备份（序号 ${remoteState.maxSeq}）与切换时记录的最后一次备份（序号 ${cutover.freeze}）不符，已拒绝覆盖。请核对目标仓库，以及切换后是否仍运行过旧版备份。`,
+			"CUTOVER_MISMATCH",
+			details,
+		);
+	}
+	const known = events.filter(({ seq }) => seq <= remoteState.maxSeq);
+	const entities = new Set(known.map(({ e }) => e));
+	const continuous =
+		sameTip(known.at(-1), remoteState.tip) &&
+		remoteState.anchors.every((anchor) => entities.has(anchor)) &&
+		(remoteState.v === 1 || historyHash(known) === remoteState.history);
+	if (!continuous) {
+		throw new BackupSafetyError("当前数据库与远端备份的历史不连续，已拒绝覆盖和删除。", "SOURCE_MISMATCH", details);
+	}
+	if (remoteState.tasks === true && local.tasks !== true) {
+		throw new BackupSafetyError("远端备份含有跨设备任务，但当前快照没有，已拒绝覆盖和删除。", "SOURCE_MISMATCH", details);
+	}
+	if (local.maxSeq === remoteState.maxSeq && local.content !== remoteState.content) {
+		throw new BackupSafetyError(
+			`当前快照与远端备份序号相同（${local.maxSeq}）但内容不一致，已拒绝覆盖。`,
+			"DIVERGENT_SNAPSHOT",
+			details,
+		);
+	}
+}
+
+/** 远端之后只增加了未导出的对话，导出内容没有变化。此时不必为更新序号单独提交。 */
+function onlyActiveSince({ state: local, events }, remoteState) {
+	return (
+		local.v === 2 &&
+		remoteState?.v === 2 &&
+		local.content === remoteState.content &&
+		events.every(({ seq, kind }) => seq <= remoteState.maxSeq || kind === "active")
+	);
+}
+
 function verifyRemoteProgression(localLineage, remoteState) {
 	if (!localLineage?.state) {
 		throw new BackupSafetyError("当前备份缺少快照状态标记，已中止提交以免误覆盖远端备份", "INVALID_LOCAL_STATE");
 	}
 	const local = localLineage.state;
+	if (local.v === 2 || remoteState.v === 2) {
+		verifyRetentionProgression(localLineage, remoteState);
+		return;
+	}
 	if (local.maxSeq < remoteState.maxSeq) {
 		throw new BackupSafetyError(
 			`当前快照最大序号（${local.maxSeq}）低于远端已备份序号（${remoteState.maxSeq}），疑似空库、旧库恢复或并发滞后，已拒绝覆盖和删除。`,
@@ -332,13 +379,29 @@ function verifyRemoteProgression(localLineage, remoteState) {
 			{ localMaxSeq: local.maxSeq, remoteMaxSeq: remoteState.maxSeq },
 		);
 	}
+	if (remoteState.tasks === true && local.tasks !== true) {
+		throw new BackupSafetyError(
+			"远端备份已包含跨设备任务记录，但当前快照缺少 tasks 通道数据，疑似上游快照读取版本过旧或来源不一致，已拒绝覆盖和删除。",
+			"SOURCE_MISMATCH",
+			{ localMaxSeq: local.maxSeq, remoteMaxSeq: remoteState.maxSeq },
+		);
+	}
 	if (local.maxSeq === remoteState.maxSeq) {
 		if (local.content !== remoteState.content) {
-			throw new BackupSafetyError(
-				`当前快照与远端备份序号相同（${local.maxSeq}）但内容不一致，疑似不同来源或历史分叉，已拒绝静默覆盖。`,
-				"DIVERGENT_SNAPSHOT",
-				{ localMaxSeq: local.maxSeq, remoteMaxSeq: remoteState.maxSeq },
-			);
+			// 兼容从不读取 tasks 的旧版升级：仅当剥离 tasks 后与远端序号、内容摘要、锚点和前沿完全一致时才允许补全任务记录。
+			const legacy = remoteState.tasks !== true && local.tasks === true ? localLineage.getLegacyLineage?.() : undefined;
+			const legacyMatches =
+				legacy?.state?.maxSeq === remoteState.maxSeq &&
+				legacy.state.content === remoteState.content &&
+				remoteState.anchors.every((anchor) => legacy.entities.has(anchor)) &&
+				(!remoteState.tip || legacy.forgottenEntities.has(remoteState.tip.e) || legacy.updateHashes.has(remoteState.tip.u));
+			if (!legacyMatches) {
+				throw new BackupSafetyError(
+					`当前快照与远端备份序号相同（${local.maxSeq}）但内容不一致，疑似不同来源或历史分叉，已拒绝静默覆盖。`,
+					"DIVERGENT_SNAPSHOT",
+					{ localMaxSeq: local.maxSeq, remoteMaxSeq: remoteState.maxSeq },
+				);
+			}
 		}
 		for (const anchor of remoteState.anchors) {
 			if (!localLineage.entities.has(anchor)) {
@@ -519,6 +582,13 @@ export async function pushBackup({
 	}
 
 	const localLineage = getBackupLineage(files);
+	const retained = localLineage?.state.v === 2;
+	if (retained && !localLineage.events) {
+		throw new BackupSafetyError(
+			"备份文件集合缺少历史记录，已中止。请在同一进程中把 renderBackup 的返回值原样传给 pushBackup。",
+			"INVALID_LOCAL_STATE",
+		);
+	}
 	const normalized = new Map();
 	const lowerSeen = new Set();
 	for (const [filePath, content] of files.entries()) {
@@ -592,6 +662,7 @@ export async function pushBackup({
 	// 优先校验根 README.md：核对托管归属与快照状态（最大 seq 与来源锚点），阻止旧快照、空库或异源覆盖删除。
 	const remoteRoot = remoteEntries.get("README.md");
 	const localRoot = normalized.get("README.md");
+	let remoteProgress;
 	if (remoteRoot && remoteRoot.type === "blob") {
 		const localRootSha = localRoot !== undefined ? gitBlobSha1(localRoot) : undefined;
 		if (remoteRoot.sha !== localRootSha) {
@@ -603,6 +674,9 @@ export async function pushBackup({
 				}
 				if (remoteState.kind === "valid") {
 					verifyRemoteProgression(localLineage, remoteState.state);
+					remoteProgress = remoteState.state;
+				} else if (retained) {
+					throw new BackupSafetyError("远端根 README.md 没有备份状态标记，无法核对切换前的历史，已拒绝覆盖。", "CUTOVER_MISMATCH");
 				} else if (
 					(localLineage?.state?.maxSeq ?? 0) === 0 &&
 					[...remoteEntries.entries()].some(([p, e]) => e.type === "blob" && /^\d{4}\//.test(p))
@@ -615,6 +689,21 @@ export async function pushBackup({
 		}
 	}
 
+	// 仓库没有根索引时，只允许从未备份过的库写入，并且仓库中不能有其他来源的备份。
+	if (retained && !remoteRoot) {
+		let occupied = localLineage.state.cutover.freeze > 0;
+		for (const [remotePath, entry] of remoteEntries) {
+			if (occupied) break;
+			if (entry.type === "blob" && /^\d{4}\//.test(remotePath)) occupied = (await inspectRemoteFile(remotePath, entry)).managed;
+		}
+		if (occupied) {
+			throw new BackupSafetyError(
+				"远端缺少根 README.md，无法核对切换前的历史，已拒绝写入。请核对目标仓库，并从 Git 历史恢复该文件。",
+				"CUTOVER_MISMATCH",
+			);
+		}
+	}
+
 	function canReplaceOrDeleteManaged(meta) {
 		if (!meta || !localLineage) return false;
 		if (meta.kind === "session") {
@@ -622,6 +711,9 @@ export async function pushBackup({
 		}
 		if (meta.kind === "topic") {
 			return localLineage.activeTopicEntities.has(meta.entity);
+		}
+		if (meta.kind === "task") {
+			return Boolean(localLineage.activeTaskEntities?.has(meta.entity));
 		}
 		return false;
 	}
@@ -730,7 +822,9 @@ export async function pushBackup({
 	}
 	toDelete.sort();
 
-	if (toUpload.length === 0 && toDelete.length === 0) {
+	const stateOnly = toUpload.length === 1 && toUpload[0].filePath === "README.md";
+	const unpublished = stateOnly && toDelete.length === 0 && onlyActiveSince(localLineage, remoteProgress);
+	if (unpublished || (toUpload.length === 0 && toDelete.length === 0)) {
 		return {
 			committed: false,
 			repo,
