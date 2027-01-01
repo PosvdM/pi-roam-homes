@@ -1,6 +1,7 @@
-/* 相邻的折叠行共用一条分隔线。宿主只合并紧邻的列表，折叠区的内容容器会把它们隔开。 */
+/* 相邻的折叠行、折叠行与展开内容的首行共用一条分隔线。宿主只合并紧邻的列表，折叠区的内容容器会把它们隔开。 */
 .groups > :is(div[hidden], section, div:has(> section, > ul:last-child, > div > ul:last-child:not(.messages))) + ul,
 .groups > div:has(> div > .messages:last-child > li:last-child > ul:last-child:not(.messages)) + ul,
+.groups > div > div > ul:first-child,
 .grants > div + div > ul:first-child {
 	border-block-start: 0;
 }
