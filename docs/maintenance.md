@@ -44,7 +44,7 @@ Homes 服务端实现、HTTP/WS 协议、水位校验与备份格式见 [Homes �
   - `428 checkpoint_required` 视为临时代理错误，优先于业务响应语义：保留待发送队列并退避重试，既不触发持久暂停也不解除暂停。反向代理返回的 `400`/`403`/`409`/`413`（无 `X-Homes-Protocol: 1`、HTML 错误页、错误码不匹配或未一致回传水位头）以及所有 `413` 响应一律保护队列并退避重试，不丢弃待发送记录。`401` 保留队列并报错；`429`、断线或 `5xx` 保留队列并按指数退避（上限 60 秒）重试。错误和日志禁止包含令牌或其他秘密。
 - `afterPull` 在拉取完成后运行，负责生成设备回执（如信使的 `received`）。离线时 `devices()` 保留上次设备列表但全部显示为离线。`close()` 释放网络连接与数据库资源。
 
-两插件的设置契约 `Overview` 包含可选字段 `transport?: "homes" | "github" | "folder"` 和 `devices?: { device: string; online: boolean; lastSeen: number }[]`。处于 Homes 模式时，服务端返回 `transport: "homes"` 及来自 `hub.devices()` 的设备在线状态，设置页借助 `packages/core/settings-ui.tsx` 的公共组件展示状态行、“同步方式”“离线队列”“上次同步”延迟提示与“设备状态”；其中设备名单取自最近一次与服务端的通信，编年史在同步出错、延迟、状态读取失败或本机未在线时不再据此显示在线或离线。旧模式不要求显式填充这两个字段。
+两插件的设置契约 `Overview` 包含可选字段 `transport?: "homes" | "github" | "folder"` 和 `devices?: { device: string; online: boolean; lastSeen: number }[]`。处于 Homes 模式时，服务端返回 `transport: "homes"` 及来自 `hub.devices()` 的设备在线状态，设置页借助 `packages/core/settings-ui.tsx` 的公共组件展示状态行、“同步方式”“离线队列”“上次同步”延迟提示与“设备状态”；其中设备名单取自最近一次与服务端的通信，两插件在同步出错、延迟、状态读取失败或本机未在线时均不再据此显示在线或离线。旧模式不要求显式填充这两个字段。
 
 ## 旧模式存储与同步
 
