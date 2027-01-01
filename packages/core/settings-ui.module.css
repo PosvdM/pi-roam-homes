@@ -1,0 +1,54 @@
+.status {
+	display: flex;
+	align-items: center;
+	gap: var(--semantic-dimension-space-gap-small);
+}
+
+.dot {
+	flex: none;
+	inline-size: var(--semantic-dimension-size-xx-small);
+	block-size: var(--semantic-dimension-size-xx-small);
+	border-radius: 50%;
+	background: var(--semantic-color-icon-secondary);
+}
+
+[data-homes-status="good"] .dot {
+	background: var(--semantic-color-icon-positive);
+}
+
+[data-homes-status="busy"] .dot {
+	background: var(--semantic-color-icon-information);
+}
+
+[data-homes-status="warning"] .dot {
+	background: var(--semantic-color-text-warning);
+}
+
+[data-homes-status="error"] .dot {
+	background: var(--semantic-color-icon-negative);
+}
+
+.refresh {
+	flex: none;
+	min-inline-size: var(--semantic-dimension-size-large);
+	min-block-size: var(--semantic-dimension-size-large);
+}
+
+@media (pointer: coarse) {
+	.refresh {
+		min-inline-size: var(--semantic-dimension-size-x-large);
+		min-block-size: var(--semantic-dimension-size-x-large);
+	}
+}
+
+.wrap,
+.title {
+	display: block;
+	min-inline-size: 0;
+	white-space: normal;
+	overflow-wrap: anywhere;
+}
+
+.title {
+	color: var(--semantic-color-text-primary);
+}

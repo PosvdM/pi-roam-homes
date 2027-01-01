@@ -1,0 +1,155 @@
+import { IconButton, Stack } from "@earendil-works/elanor-react";
+import {
+	ActionRow,
+	ChoiceRow,
+	ExpandLessIcon,
+	ExpandMoreIcon,
+	RefreshIcon,
+	RowList,
+	RowNote,
+	WarningIcon,
+} from "@earendil-works/pi-roam/v1/web";
+import { type ReactNode, useCallback, useEffect, useId, useState } from "react";
+import styles from "./settings-ui.module.css";
+
+type SyncLineProps = {
+	readonly device: string;
+	readonly status: string;
+	readonly when: string;
+	readonly tone: "good" | "busy" | "muted" | "warning" | "error";
+	readonly refreshLabel: string;
+	readonly onRefresh: () => void;
+	readonly disabled: boolean;
+};
+
+export function SyncLine({ device, status, when, tone, refreshLabel, onRefresh, disabled }: SyncLineProps) {
+	return (
+		<RowNote
+			data={{ "data-homes-status": tone }}
+			end={
+				<IconButton
+					aria-label={refreshLabel}
+					className={styles.refresh}
+					data-homes-refresh=""
+					density="default"
+					disabled={disabled}
+					focusableWhenDisabled
+					hierarchy="tertiary"
+					onClick={onRefresh}
+				>
+					<RefreshIcon />
+				</IconButton>
+			}
+		>
+			<span className={styles.status}>
+				<span aria-hidden="true" className={styles.dot} />
+				<span className={styles.wrap}>{[device, status, when].filter(Boolean).join(" · ")}</span>
+			</span>
+		</RowNote>
+	);
+}
+
+type FoldProps = {
+	readonly id: string;
+	readonly title: string;
+	readonly summary?: string;
+	readonly open: boolean;
+	readonly onChange: (open: boolean) => void;
+	readonly children: ReactNode;
+};
+
+export function Fold({ id, title, summary, open, onChange, children }: FoldProps) {
+	const panel = useId();
+	// 首次展开时才加载内容。收起后保留已挂载的表单，以免丢失草稿。
+	const [visited, setVisited] = useState(open);
+	useEffect(() => {
+		if (open) setVisited(true);
+	}, [open]);
+	// Pi Roam 1.12 未导出 FoldRow，ChoiceRow 只接收 data-*。为原生整行按钮补上折叠语义。
+	const describeButton = useCallback(
+		(label: HTMLSpanElement | null) => {
+			const button = label?.closest("button");
+			button?.setAttribute("aria-expanded", String(open));
+			button?.setAttribute("aria-controls", panel);
+		},
+		[open, panel],
+	);
+	return (
+		<>
+			<RowList>
+				<ChoiceRow
+					Icon={undefined}
+					data={{ "data-homes-fold": id }}
+					name={
+						<span className={styles.wrap} ref={describeButton}>
+							{title}
+						</span>
+					}
+					description={summary ? <span className={styles.wrap}>{summary}</span> : undefined}
+					end={open ? <ExpandLessIcon /> : <ExpandMoreIcon />}
+					onChoose={() => onChange(!open)}
+				/>
+			</RowList>
+			<div hidden={!open} id={panel}>
+				{open || visited ? (
+					<Stack align="stretch" gap="small">
+						{children}
+					</Stack>
+				) : null}
+			</div>
+		</>
+	);
+}
+
+type InlineConfirmProps = {
+	readonly title: string;
+	readonly text: ReactNode;
+	readonly confirmLabel: string;
+	readonly cancelLabel: string;
+	readonly danger?: boolean;
+	readonly disabled?: boolean;
+	readonly onConfirm: () => void;
+	readonly onCancel: () => void;
+};
+
+export function InlineConfirm({
+	title,
+	text,
+	confirmLabel,
+	cancelLabel,
+	danger,
+	disabled,
+	onConfirm,
+	onCancel,
+}: InlineConfirmProps) {
+	const heading = useId();
+	const details = useId();
+	return (
+		<section aria-labelledby={heading} aria-describedby={details} data-homes-confirm="">
+			<RowNote Icon={danger ? WarningIcon : undefined}>
+				<strong className={styles.title} id={heading}>
+					{title}
+				</strong>
+				<span className={styles.wrap} id={details}>
+					{text}
+				</span>
+			</RowNote>
+			<RowList>
+				<ActionRow
+					data={{ "data-homes-cancel": "" }}
+					disabled={disabled}
+					label={<span className={styles.wrap}>{cancelLabel}</span>}
+					onChoose={onCancel}
+					plain
+				/>
+				<ActionRow
+					data={{ "data-homes-accept": "" }}
+					danger={danger}
+					disabled={disabled}
+					label={<span className={styles.wrap}>{confirmLabel}</span>}
+					onChoose={onConfirm}
+				/>
+			</RowList>
+		</section>
+	);
+}
