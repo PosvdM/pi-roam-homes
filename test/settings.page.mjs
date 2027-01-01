@@ -82,6 +82,28 @@ after(async () => {
 	if (root) await rm(root, { recursive: true, force: true, maxRetries: 5 });
 });
 
+async function assertConfirmOrder(b, selector, first) {
+	const buttons = JSON.stringify(`${selector} button`);
+	const rows = await b.evaluate(`Array.from(document.querySelectorAll(${buttons}), button => ({
+		action: button.hasAttribute('data-homes-accept') ? 'accept' : 'cancel',
+		top: button.getBoundingClientRect().top,
+		tabIndex: button.tabIndex,
+		type: button.type,
+		focused: button === document.activeElement,
+	}))`);
+	assert.deepEqual(
+		rows.map((row) => row.action),
+		first === "accept" ? ["accept", "cancel"] : ["cancel", "accept"],
+		`${selector} DOM 顺序`,
+	);
+	assert.ok(rows[0].top < rows[1].top, `${selector} 按钮上下位置应与 DOM 顺序一致`);
+	assert.ok(!rows.some((row) => row.focused), `${selector} 行内确认不应抢焦点`);
+	assert.ok(
+		rows.every((row) => row.tabIndex === 0 && row.type === "button"),
+		`${selector} 应使用自然焦点顺序的普通按钮`,
+	);
+}
+
 test("手机设置页同时列出编年史和信使，未初始化、旧模式与首次启用表现符合预期", async (t) => {
 	const page = await openPage(
 		{
@@ -164,7 +186,7 @@ test("手机设置页同时列出编年史和信使，未初始化、旧模式�
 
 		// 首次启用：先展开说明并取消，再确认开启全部基础能力。
 		await b.click("[data-homes-enable]");
-		await waitConfirm();
+		await assertConfirmOrder(b, await waitConfirm(), "accept");
 		await cancelConfirm();
 		await b.wait(`document.querySelector('[data-homes-enable]')?.checkVisibility()`);
 		await b.click("[data-homes-enable]");
@@ -182,7 +204,7 @@ test("手机设置页同时列出编年史和信使，未初始化、旧模式�
 			await checked("[data-courier-notify]");
 			// 关闭按任务分信时一并关闭新来信提醒。
 			await b.click("[data-courier-topics]");
-			await waitConfirm('[data-courier-topics-confirm="off"]');
+			await assertConfirmOrder(b, await waitConfirm('[data-courier-topics-confirm="off"]'), "cancel");
 			await acceptConfirm('[data-courier-topics-confirm="off"]');
 			await unchecked("[data-courier-topics]");
 			await unchecked("[data-courier-notify]");
@@ -346,6 +368,9 @@ test("手机与桌面设置页在 Homes 模式下折叠隐私内容、支持多�
 	await b.wait(`document.querySelector('[data-chronicle-archive="new"]')?.innerText?.includes('without session titles')`);
 	await setLocale("zh-Hans");
 	await b.wait(`document.querySelector('[data-chronicle-archive="new"]')?.innerText?.includes('不附带会话标题')`);
+	await b.click("[data-chronicle-forget]");
+	await assertConfirmOrder(b, await waitConfirm("[data-chronicle-forget-confirm]"), "cancel");
+	await cancelConfirm("[data-chronicle-forget-confirm]");
 	await closeFold(`session-${newGrantSession}`);
 	await setLocale(null);
 
@@ -511,7 +536,7 @@ test("手机与桌面设置页在 Homes 模式下折叠隐私内容、支持多�
 	await b.wait("document.querySelector('[data-courier-topic-session]')?.checkVisibility()");
 	await typeSession("[data-courier-topic-session]", nextSession);
 	await b.click("[data-courier-topic-save]");
-	await waitConfirm("[data-courier-topic-confirm]");
+	await assertConfirmOrder(b, await waitConfirm("[data-courier-topic-confirm]"), "cancel");
 	const rebindConfirmText = await b.evaluate("document.querySelector('[data-courier-topic-confirm]')?.innerText ?? ''");
 	assert.match(rebindConfirmText, /旧信不会唤醒|existing mail will not wake/i);
 	// 修改目标会话后旧确认失效。

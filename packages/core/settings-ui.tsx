@@ -106,6 +106,7 @@ type InlineConfirmProps = {
 	readonly text: ReactNode;
 	readonly confirmLabel: string;
 	readonly cancelLabel: string;
+	readonly confirmFirst?: boolean;
 	readonly danger?: boolean;
 	readonly disabled?: boolean;
 	readonly onConfirm: () => void;
@@ -117,6 +118,7 @@ export function InlineConfirm({
 	text,
 	confirmLabel,
 	cancelLabel,
+	confirmFirst = false,
 	danger,
 	disabled,
 	onConfirm,
@@ -124,6 +126,26 @@ export function InlineConfirm({
 }: InlineConfirmProps) {
 	const heading = useId();
 	const details = useId();
+	const cancel = (
+		<ActionRow
+			key="cancel"
+			data={{ "data-homes-cancel": "" }}
+			disabled={disabled}
+			label={<span className={styles.wrap}>{cancelLabel}</span>}
+			onChoose={onCancel}
+			plain
+		/>
+	);
+	const accept = (
+		<ActionRow
+			key="accept"
+			data={{ "data-homes-accept": "" }}
+			danger={danger}
+			disabled={disabled}
+			label={<span className={styles.wrap}>{confirmLabel}</span>}
+			onChoose={onConfirm}
+		/>
+	);
 	return (
 		<section aria-labelledby={heading} aria-describedby={details} data-homes-confirm="">
 			<RowNote Icon={danger ? WarningIcon : undefined}>
@@ -134,22 +156,7 @@ export function InlineConfirm({
 					{text}
 				</span>
 			</RowNote>
-			<RowList>
-				<ActionRow
-					data={{ "data-homes-cancel": "" }}
-					disabled={disabled}
-					label={<span className={styles.wrap}>{cancelLabel}</span>}
-					onChoose={onCancel}
-					plain
-				/>
-				<ActionRow
-					data={{ "data-homes-accept": "" }}
-					danger={danger}
-					disabled={disabled}
-					label={<span className={styles.wrap}>{confirmLabel}</span>}
-					onChoose={onConfirm}
-				/>
-			</RowList>
+			<RowList>{confirmFirst ? [accept, cancel] : [cancel, accept]}</RowList>
 		</section>
 	);
 }
