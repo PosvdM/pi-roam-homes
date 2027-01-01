@@ -49,9 +49,9 @@ export const words = chronicle.messages(
 			syncing: "Syncing",
 			error: "Needs attention",
 			homesOnline: "Homes online",
-			homesOffline: "Homes offline",
-			homesUnknown: "Homes service",
-			homesAttention: "Homes online, needs attention",
+			homesUnknown: "Homes · Live status unknown",
+			homesAttention: "Homes · Needs attention",
+			homesDelayed: "Homes · Sync delayed",
 			setup: "Follow configuration.md in the plugin folder to set up syncing, then restart Pi Roam.",
 			transportLabel: "Sync mode",
 			transportHomes: "Homes service",
@@ -93,17 +93,18 @@ export const words = chronicle.messages(
 			foldSync: "Sync and devices",
 			foldAdvanced: "Advanced settings",
 			sessionsCount: (count: number) => `${formatNumber(count)} with own settings`,
-			accessSummary: (archive: boolean, read: boolean) => `Archiving ${archive ? "on" : "off"} · Search ${read ? "on" : "off"}`,
+			accessSummary: (archive: boolean, read: boolean) =>
+				`Automatic archiving: ${archive ? "on" : "off"} · Main agent search: ${read ? "on" : "off"}`,
 			enable: "Enable Chronicle",
 			enableTitle: "Enable Chronicle on this device?",
 			enableAct: "Enable",
 			enableFirst: "Exclude sensitive sessions first",
 			enableArchive:
-				"Archiving starts the workers of eligible sessions to archive all their history, then keeps archiving new messages. Nothing is sent to a model.",
+				"Automatically archives existing conversations on this device and keeps archiving new messages. Archiving history doesn't prompt any model.",
 			enableRead:
-				"The main agents of eligible sessions can search the archives of all devices. What they find is sent to the model each session uses.",
+				"Main agents can search the synced archives of all devices. Results are sent to the model the current session uses.",
 			scope:
-				"Applies to main sessions on this device that only you use, including future ones. Sessions shared with others, sessions with active invites, and archived or permanently excluded sessions are left out. Sessions with their own settings keep them.",
+				"Applies only to private main sessions on this device, including new ones. Sessions that are shared, have active invites, are archived, or are permanently excluded are left out. Individual session settings take priority.",
 			enableLater: "You can turn either one off later in Advanced settings.",
 			storedHomes:
 				"Content is stored as readable plaintext on this device and the Homes service, and in backups if they are set up. Filters can miss sensitive content. Existing copies and Git history cannot be erased.",
@@ -209,9 +210,9 @@ export const words = chronicle.messages(
 			syncing: "正在同步",
 			error: "出现问题",
 			homesOnline: "Homes 在线",
-			homesOffline: "Homes 离线",
-			homesUnknown: "Homes 服务",
-			homesAttention: "Homes 在线，有问题待处理",
+			homesUnknown: "Homes · 在线状态未知",
+			homesAttention: "Homes · 需要处理",
+			homesDelayed: "Homes · 同步延迟",
 			setup: "请按插件目录中的 configuration.md 完成初始化，然后重启 Pi Roam。",
 			transportLabel: "同步方式",
 			transportHomes: "Homes 服务",
@@ -252,15 +253,14 @@ export const words = chronicle.messages(
 			foldSync: "同步与设备",
 			foldAdvanced: "高级设置",
 			sessionsCount: (count: number) => `${formatNumber(count)} 个单独设置`,
-			accessSummary: (archive: boolean, read: boolean) => `归档${archive ? "开" : "关"} · 检索${read ? "开" : "关"}`,
+			accessSummary: (archive: boolean, read: boolean) => `自动归档：${archive ? "开" : "关"} · 主代理检索：${read ? "开" : "关"}`,
 			enable: "启用编年史",
 			enableTitle: "在本机启用编年史？",
 			enableAct: "启用",
 			enableFirst: "先排除敏感会话",
-			enableArchive: "自动归档会启动符合条件的会话进程，补录全部历史，并持续收录新消息。不会向模型提问。",
-			enableRead: "符合条件的会话的主代理可以检索所有设备的档案，查到的内容会发送给各会话使用的模型。",
-			scope:
-				"适用于本机上只有你使用的主会话，包括今后新建的会话。已共享给他人、有有效邀请、已归档和永久禁录的会话除外。单独设置过的会话按各自的设置。",
+			enableArchive: "自动补录本机已有对话，持续收录新消息。补录不会向模型提问。",
+			enableRead: "主代理可以检索各设备已同步的档案。检索结果会发送给当前会话使用的模型。",
+			scope: "仅适用于本机私人主会话，包括新会话。共享、有有效邀请、已归档或永久禁录的会话除外。单独设置优先。",
 			enableLater: "启用后可在“高级设置”中分别关闭。",
 			storedHomes:
 				"内容以可读明文保存在本机和 Homes 服务，配置了备份时也会写入备份。过滤可能遗漏敏感信息，已有副本和 Git 历史无法抹除。",
@@ -404,7 +404,12 @@ function lagOf(lastSync: number, now: number): LagInfo {
 const isUnused = ({ defaults, grants }: Overview) =>
 	!defaults.archive && !defaults.read && grants.every(({ archive, read }) => archive === "off" && !read);
 const isUnfinished = ({ total, done, failed }: Progress) => failed > 0 || (total > 0 && done < total);
-const selfOf = ({ devices, device }: Overview) => devices?.find((item) => item.device === device);
+/**
+ * 设备名单是否可以当作实时状态。名单取自最近一次与服务端的通信，出错或延迟后可能已过时。
+ * 本机未显示在线时也无法判断，因为实时连接在首次同步完成后才建立。
+ */
+const isLive = ({ devices, device, lastSync, status }: Overview, now: number) =>
+	status !== "error" && lagOf(lastSync, now).kind === "fresh" && devices?.find((item) => item.device === device)?.online === true;
 const grantOf = ({ grants }: Overview, session: string) => grants.find((grant) => grant.session === session);
 const sameAccess = (one: Access | undefined, other: Access | undefined) =>
 	one?.archive === other?.archive && one?.read === other?.read;
@@ -590,7 +595,9 @@ function Manager({ manage, query, readOnly }: ManagerProps) {
 						open={open.sync === true}
 						onChange={toggle("sync")}
 					>
-						{open.sync ? <SyncDetails {...shared} now={now} overview={overview} /> : null}
+						{open.sync ? (
+							<SyncDetails {...shared} live={failure === undefined && isLive(overview, now)} now={now} overview={overview} />
+						) : null}
 					</Fold>
 					<Fold
 						id="advanced"
@@ -660,14 +667,10 @@ function StatusLine({ overview, now, failed, disabled, onRefresh }: StatusLinePr
 		if (overview.status === "syncing") return { status: t("syncing"), tone: "busy", when };
 		const failing = overview.status === "error";
 		if (overview.transport !== "homes") return { status: t(overview.status), tone: failing ? "error" : "good", when };
-		const self = selfOf(overview);
-		const delayed = lagOf(overview.lastSync, now).kind === "delayed";
-		if (self?.online) {
-			if (failing) return { status: t("homesAttention"), tone: "warning", when };
-			return { status: t("homesOnline"), tone: delayed ? "warning" : "good", when };
-		}
-		const status = t(self === undefined ? "homesUnknown" : "homesOffline");
-		return { status, tone: failing ? "error" : delayed ? "warning" : "muted", when };
+		if (failing) return { status: t("homesAttention"), tone: "warning", when };
+		if (lagOf(overview.lastSync, now).kind === "delayed") return { status: t("homesDelayed"), tone: "warning", when };
+		if (isLive(overview, now)) return { status: t("homesOnline"), tone: "good", when };
+		return { status: t("homesUnknown"), tone: "muted", when };
 	};
 	const { status, tone, when = "" } = stateOf();
 	return (
@@ -795,7 +798,9 @@ function Enable({ manage, change, overview, onExclude }: EnableProps) {
 
 type DetailsProps = SharedProps & { readonly overview: Overview };
 
-function SyncDetails({ manage, readOnly, wrote, overview, now }: DetailsProps & { readonly now: number }) {
+type SyncDetailsProps = DetailsProps & { readonly now: number; readonly live: boolean };
+
+function SyncDetails({ manage, readOnly, wrote, overview, now, live }: SyncDetailsProps) {
 	const { t } = useMessages(words);
 	const action = useAction(manage);
 	const lagText = useLagText();
@@ -846,18 +851,14 @@ function SyncDetails({ manage, readOnly, wrote, overview, now }: DetailsProps & 
 			<ErrorLine text={action.error} />
 			{isHomes && !readOnly ? <RowNote>{t("syncNote")}</RowNote> : null}
 			{isHomes ? <RowNote>{t("backupNote")}</RowNote> : null}
-			{isHomes || overview.devices !== undefined ? <Devices overview={overview} /> : null}
+			{isHomes || overview.devices !== undefined ? <Devices live={live} overview={overview} /> : null}
 		</>
 	);
 }
 
-function Devices({ overview }: { readonly overview: Overview }) {
+function Devices({ overview, live }: { readonly overview: Overview; readonly live: boolean }) {
 	const { t } = useMessages(words);
 	const { devices = [], device: own } = overview;
-	// 本机离线时，服务端保存的其他设备状态已无法确认。
-	const connected = selfOf(overview)?.online === true;
-	const stateOf = (item: DevicePresence) =>
-		item.online ? t("online") : t(connected || item.device === own ? "offline" : "unknown");
 	const seenOf = (item: DevicePresence) => (item.lastSeen === 0 ? t("neverSeen") : t("lastSeenAt", item.lastSeen));
 	return (
 		<>
@@ -866,9 +867,7 @@ function Devices({ overview }: { readonly overview: Overview }) {
 				<RowNote data={{ "data-chronicle-devices": "empty" }}>{t("noDevices")}</RowNote>
 			) : (
 				<>
-					{connected ? (
-						<RowNote>{t("devicesSummary", devices.filter((item) => item.online).length, devices.length)}</RowNote>
-					) : null}
+					{live ? <RowNote>{t("devicesSummary", devices.filter((item) => item.online).length, devices.length)}</RowNote> : null}
 					<RowList data={{ "data-chronicle-devices": "" }}>
 						{devices.map((item) => (
 							<ValueRow
@@ -876,7 +875,7 @@ function Devices({ overview }: { readonly overview: Overview }) {
 								data={{ "data-chronicle-device-item": item.device, "data-online": String(item.online) }}
 								label={<span className={styles.wrap}>{item.device}</span>}
 								description={item.device === own ? t("joined", t("selfTag"), seenOf(item)) : seenOf(item)}
-								value={stateOf(item)}
+								value={t(live ? (item.online ? "online" : "offline") : "unknown")}
 							/>
 						))}
 					</RowList>
