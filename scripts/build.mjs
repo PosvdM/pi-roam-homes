@@ -24,8 +24,10 @@ for (const service of ["chronicle", "courier"]) {
 	// 两篇文档互相链接，须放在同一目录。
 	for (const doc of ["configuration.md", "homes.md"]) await copyFile(join(root, "docs", doc), join(out, doc));
 	const common = join(root, "packages", "core");
-	for (const file of await readdir(common))
-		if (file.endsWith(".ts") && file !== "cli.ts") await copyFile(join(common, file), join(out, "core", file));
+	for (const file of await readdir(common)) {
+		if (!/\.(?:ts|tsx|css)$/.test(file) || file === "cli.ts") continue;
+		await copyFile(join(common, file), join(out, "core", file));
+	}
 	await build({
 		entryPoints: [join(common, "cli.ts")],
 		outfile: join(out, "setup.mjs"),
@@ -36,11 +38,11 @@ for (const service of ["chronicle", "courier"]) {
 		target: "node26",
 	});
 	await copyFile(join(root, "LICENSE"), join(out, "LICENSE"));
-	await writeFile(
-		join(out, "tsconfig.json"),
-		JSON.stringify({ extends: "@earendil-works/pi-roam/tsconfig.plugin.json", include: ["*.ts", "*.tsx", "core/*.ts"] }, null, 2) +
-			"\n",
-	);
+	const tsconfig = {
+		extends: "@earendil-works/pi-roam/tsconfig.plugin.json",
+		include: ["*.ts", "*.tsx", "core/*.ts", "core/*.tsx"],
+	};
+	await writeFile(join(out, "tsconfig.json"), `${JSON.stringify(tsconfig, null, 2)}\n`);
 	const { version, description } = JSON.parse(await readFile(join(out, "plugin.json"), "utf8"));
 	const pkg = {
 		name: `pi-roam-${service}`,
