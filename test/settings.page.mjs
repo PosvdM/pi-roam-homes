@@ -532,6 +532,7 @@ test("手机与桌面设置页在 Homes 模式下折叠隐私内容、支持多�
 
 	// 英文界面与桌面视口检查。
 	await setLocale("en");
+	await b.wait("document.querySelector('[data-homes-status]')?.innerText?.includes('Homes online')");
 	assert.doesNotMatch(
 		await b.evaluate("document.querySelector('[data-courier-status]')?.innerText ?? ''"),
 		/[\u4e00-\u9fff]/,
@@ -837,6 +838,61 @@ test("编年史首次启用陈旧确认在另一页变更后应在首页提示�
 		errors,
 		/已在别处更改|changed elsewhere/i,
 		"编年史首次启用陈旧确认后应在首页 [data-error-line] 提示设置已在别处更改",
+	);
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
+});
+
+test("编年史首次启用确认等待期间若另一页移除已排除会话，确认不得写入 defaults 并须提示重新确认", async (t) => {
+	const excludedSession = "77777777-7777-4777-8777-777777777777";
+	await writeFile(
+		modeFiles.freshChronicle,
+		JSON.stringify({ grants: [{ session: excludedSession, archive: "off", read: false }] }),
+	);
+	const page = await openPage(
+		{
+			plugins: services.map(({ name }) => join(root, `homes-fresh-${name}`)),
+			leaveOut: process.platform === "win32" ? ["ssh"] : [],
+			as: owner,
+			viewport: PHONE,
+			ownServer: "验证编年史已有排除会话时首次启用确认期间排除被他页移除的防护",
+		},
+		ctx,
+	);
+	t.after(() => page.close(ctx));
+	const { browser: b, server } = page;
+	const { entries, list, waitStatus, waitConfirm, acceptConfirm } = await settingsHelper(page);
+	const [chronicleEntry] = entries;
+
+	await list();
+	await b.click(chronicleEntry.row);
+	await waitStatus("chronicle", "ready");
+	await b.wait("document.querySelector('[data-homes-enable]')?.checkVisibility()");
+	await b.click("[data-homes-enable]");
+	await waitConfirm();
+
+	// 另一页先移除了原先排除的敏感会话，此时继续点击旧确认不得直接开启全局归档。
+	await writeFile(modeFiles.freshChronicle, "fresh");
+	await clearTrace(traces.freshChronicle);
+	await acceptConfirm();
+	const staleTrace = await readTrace(traces.freshChronicle);
+	assert.ok(
+		staleTrace.some((e) => e.method === "status"),
+		"写入前应先复核最新 status",
+	);
+	assert.equal(
+		staleTrace.filter((e) => e.method === "defaults").length,
+		0,
+		"另一页移除已排除会话后，旧的首次启用确认不得调用 defaults",
+	);
+	await b.wait("document.querySelector('[data-homes-enable]')?.checkVisibility()");
+	const errors = await b.evaluate(
+		`Array.from(document.querySelectorAll('[data-error-line]')).filter((el) => el.checkVisibility()).map((el) => el.innerText).join('\\n')`,
+	);
+	assert.match(
+		errors,
+		/已在别处更改|排除|重新确认|changed elsewhere|excluded|confirm again/i,
+		"另一页移除已排除会话后应在首页 [data-error-line] 提示重新确认",
 	);
 	assert.deepEqual(b.errors, []);
 	assert.deepEqual(server.errors, []);

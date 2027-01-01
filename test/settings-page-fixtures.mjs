@@ -889,20 +889,39 @@ export async function settingsHelper(page) {
 			`(() => { const input = document.querySelector(${at}); if (!input || input.value !== ${wanted}) return false; const text = input.labels?.[0]?.innerText ?? ""; return !text.includes("/w/…/UUID") && /在本机找不到此会话|was not found on this Pi|会话：|Session:|此链接指向工作区|points to a workspace|link is to a workspace|已绑定到主题|Already bound to topic/i.test(text); })()`,
 		);
 	};
-	let defaultLang;
+	let initialLocale;
 	const setLocale = async (pick) => {
-		defaultLang ??= await b.evaluate("document.documentElement.lang");
 		const client = await server.client(page.as, ctx);
+		let target = pick;
+		let wantedLang = pick;
 		try {
 			await client.root(async (host) => {
 				const choice = await host.get(LocaleChoice, {});
-				await choice.choose(pick, host);
+				if (initialLocale === undefined) {
+					initialLocale = {
+						pick: await until(choice.pick, () => true, host),
+						lang: await b.evaluate("document.documentElement.lang"),
+					};
+				}
+				if (pick === null) {
+					target = initialLocale.pick;
+					wantedLang = initialLocale.lang;
+				}
+				await choice.choose(target, host);
 			}, ctx);
 		} finally {
 			await client.close(ctx);
 		}
-		const wanted = pick ?? defaultLang;
-		if (wanted) await b.wait(`document.documentElement.lang === ${JSON.stringify(wanted)}`);
+		if (wantedLang) {
+			await b.wait(`document.documentElement.lang === ${JSON.stringify(wantedLang)}`);
+			// 等关键状态行译文重绘完成，避免 documentElement.lang 已切换但 React 尚未更新文案。
+			const translated = wantedLang.startsWith("zh")
+				? "/在线|延迟|需要处理|状态未知|就绪|未初始化|正在同步|刚刚|分钟前|小时前|天前|从未同步/.test(text)"
+				: "/online|delayed|attention|unknown|Ready|Not set up|Syncing|Synced|Never/i.test(text) && !/[\\u4e00-\\u9fff]/.test(text)";
+			await b.wait(
+				`(() => { const el = document.querySelector('[data-homes-status]'); if (!el) return true; const text = el.innerText; return ${translated}; })()`,
+			);
+		}
 	};
 	return {
 		pi,
