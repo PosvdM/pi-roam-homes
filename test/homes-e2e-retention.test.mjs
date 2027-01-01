@@ -246,7 +246,21 @@ test("Homes v3 仅备份永久对话，原会话删除与档案移除按来源�
 	assert.deepEqual(await local.curate("keep", manual, current), { status: "kept" });
 	await confirmed(remote, manual);
 	assert.match(backup(homes), /航图初稿/);
-	const kept = await revision(local, manual, "permanent");
+	// 远端可见时，本机可能还没收到确认或清除待办。两次变化都会使详情版本失效。
+	const source = new DatabaseSync(join(a.dir, "homes.sqlite"), { readOnly: true });
+	try {
+		const action = source.prepare("SELECT action FROM retention WHERE session=?");
+		await eventually(() => action.get(manual.session)?.action === "none");
+	} finally {
+		source.close();
+	}
+	const { retention } = await eventually(
+		() => local.detail(manual),
+		(page) => page.retention?.phase === "permanent" && page.retention.sync === "confirmed",
+	);
+	assert.equal(retention.local, true);
+	assert.ok(retention.revision);
+	const kept = retention.revision;
 	assert.deepEqual(await local.curate("remove", manual, kept), { status: "removed" });
 	await removed(homes, manual, local, remote);
 	await drop.ask("删除后的航图");
