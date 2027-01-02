@@ -95,6 +95,8 @@ test("所有者在来源设备上永久收录和删除，取消不写入，同 I
 	const { b, store } = p;
 	await p.list();
 	await p.setLocale("zh-Hans");
+	assert.equal(await p.count("[data-chronicle-row-status]"), 0, "列表默认关闭收录状态显示");
+	await p.setShowStatus(true);
 	await p.has(p.rowOf(OWN_DEVICE, SHARED_ID), "尚未永久收录");
 	assert.match(await p.textOf(p.rowOf(PEER_DEVICE, SHARED_ID)), /· 永久收录/);
 	assert.equal(await p.count(OPS), 0, "列表只显示状态");
@@ -150,6 +152,7 @@ test("其他设备、旧传输、未核实和缺少状态的会话按已知信�
 	const p = await open(t, { as: owner, viewport: DESKTOP });
 	await p.list();
 	await p.setLocale("zh-Hans");
+	await p.setShowStatus(true);
 	await p.has(p.rowOf(PEER_DEVICE, LEGACY_ID), "永久状态未确认");
 	await p.has(p.rowOf(OWN_DEVICE, UNKNOWN_ID), "永久状态未确认");
 
@@ -349,6 +352,7 @@ test("档案变化后旧确认失效或被拒绝，刷新后须重新确认，�
 	}
 	await p.setLocale("en");
 	await p.back();
+	await p.setShowStatus(true);
 	await p.has(p.rowOf(OWN_DEVICE, REMOVING_ID), "Waiting to be removed");
 	await p.read(OWN_DEVICE, REMOVING_ID);
 	await p.has(

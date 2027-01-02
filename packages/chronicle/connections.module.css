@@ -1,0 +1,15 @@
+/* 单分支提示与标题同宽，窄屏放不下时操作换到下一行。 */
+.mode {
+	display: flex;
+	flex: none;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: space-between;
+	box-sizing: border-box;
+	inline-size: 100%;
+	max-inline-size: var(--semantic-dimension-size-max-width-content-medium);
+	margin-inline: auto;
+	gap: var(--semantic-dimension-space-gap-x-small) var(--semantic-dimension-space-gap-small);
+	color: var(--semantic-color-text-secondary);
+	font: var(--semantic-typography-ui-secondary);
+}

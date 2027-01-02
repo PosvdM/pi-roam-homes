@@ -19,6 +19,15 @@ const address = { device, session, conversation, entry: int({ min: 1, max: Numbe
 export const Around = obj({ ...address, radius: opt(int({ min: 0, max: 6 })) });
 const Result = obj({ ...address, at: epoch, role: oneOf("user", "assistant"), text: str() });
 export const Results = obj({ messages: arr(Result) });
+export const Path = obj({ ...address, limit: opt(int({ min: 1, max: 30 })) });
+export const PathResults = obj({
+	messages: arr(Result),
+	/** 还有更早的消息时，用此位置继续读取。 */
+	earlier: opt(obj({ conversation, entry: address.entry })),
+	/** 分支来源是否能追溯到会话开头。为 false 时，此分支可能还有未列出的内容。 */
+	complete: bool(),
+});
+export type PathResults = Static<typeof PathResults>;
 export const Grant = obj({ session, archive: oneOf("off", "new", "all"), read: bool() });
 export const Defaults = obj({ archive: bool(), read: bool() });
 export type Defaults = Static<typeof Defaults>;
@@ -78,11 +87,8 @@ const ArchiveV2 = chronicle.thing("archive", {
 const SessionLocation = obj({ state: oneOf("active", "archived", "other", "missing", "unknown") });
 export type SessionLocation = Static<typeof SessionLocation>;
 
-/**
- * 第 3 版在第 2 版上加入永久收录等待天数和本机会话核对。服务端注册时须写明 `accepts: { 2: {} }`，仍持有第 2 版的页面和会话才能继续使用。
- * 已发布的版本不能改写，增减方法须再演进一版。
- */
-export const Archive = ArchiveV2.evolve((e) =>
+/** 第 3 版在第 2 版上加入永久收录等待天数和本机会话核对。 */
+const ArchiveV3 = ArchiveV2.evolve((e) =>
 	e
 		.addMethod("retention", obj({}), RetentionSettings)
 		// `revision` 与当前设置不符时拒绝写入。
@@ -91,4 +97,12 @@ export const Archive = ArchiveV2.evolve((e) =>
 		.changeTick("manage", {
 			gives: ["status", "grant", "defaults", "inherit", "rescan", "forget", "sync", "retention", "setRetention", "locate"],
 		}),
+);
+
+/**
+ * 第 4 版加入按分支路径读取原文，沿用检索授权。服务端注册时须写明 `accepts: { 2: {}, 3: {} }`，仍持有旧版的页面和会话才能继续使用。
+ * 已发布的版本不能改写，增减方法须再演进一版。
+ */
+export const Archive = ArchiveV3.evolve((e) =>
+	e.addMethod("path", Path, PathResults).changeTick("query", { gives: ["search", "read", "path"] }),
 );

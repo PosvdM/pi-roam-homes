@@ -181,6 +181,14 @@ export default defineFacet((host) => {
 					writeFileSync(at("returned"), "");
 					return page;
 				},
+				branch: async (_, ctx) => {
+					await check(ctx);
+					return { ready: true, messages: [], hasBefore: false, hasAfter: false, path: [], complete: false };
+				},
+				connections: async (_, ctx) => {
+					await check(ctx);
+					return { links: [] };
+				},
 				keep: async (args, ctx) => {
 					await check(ctx);
 					record("keep", args);
@@ -221,7 +229,7 @@ export default defineFacet((host) => {
 	});
 	const daysOf = ({ days, daysRev }: State) => ({ days, revision: "days-" + daysRev });
 	thingServer(host, Archive, {
-		accepts: { 2: {} },
+		accepts: { 2: {}, 3: {} },
 		implement: ({ caller, self }) => {
 			const check = gate(caller, self);
 			const status = async (_: unknown, ctx: Parameters<typeof check>[0]) => {
@@ -242,6 +250,7 @@ export default defineFacet((host) => {
 				},
 				search: async () => ({ messages: [] }),
 				read: async () => ({ messages: [] }),
+				path: async () => ({ messages: [], complete: false }),
 				retention: async (_, ctx) => {
 					await check(ctx);
 					return daysOf(load());

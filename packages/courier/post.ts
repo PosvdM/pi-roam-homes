@@ -1,10 +1,16 @@
 import type { DatabaseSync } from "node:sqlite";
 import { invalid } from "@earendil-works/pi-roam/v1";
+import type { HandoffPermit, SessionPoint } from "../core/homes.ts";
 import { sensitive } from "../core/policy.ts";
 import type { Letter, Overview, Send, Step } from "./contract.ts";
 import type { Row } from "./topics.ts";
 
+export type Offer = { permit: HandoffPermit; point: SessionPoint };
 export type Item = {
+	/** 授权和边界只供本机核验，不作为信件正文或卡片返回。 */
+	offer?: Offer & { seq: number };
+	/** 本机可见的接管序号，包括同一主题中的手动交接。 */
+	taken?: number;
 	/** 供查看的信件。Homes 模式下，本机提交的交接步骤经服务端确认后才会改变这里的状态。 */
 	letter: Letter;
 	/** 包含本机待确认步骤的信件，用来判断下一步能否提交，避免重复或矛盾的操作。 */
@@ -34,8 +40,8 @@ export interface Post {
 	/** 本机用此幂等键发出的信件 ID。 */
 	idOf(key: string, topic?: string): string;
 	/** commit 与信件入队在同一个事务中执行。 */
-	send(letter: Omit<Send, "title">, topic?: Row, commit?: () => void): void;
-	respond(id: string, step: Step): void;
+	send(letter: Omit<Send, "title">, topic?: Row, commit?: () => void, offer?: Offer): void;
+	respond(id: string, step: Step, point?: SessionPoint, commit?: () => void): void;
 }
 
 export const keyPattern = /^[\w-]{1,64}$/;

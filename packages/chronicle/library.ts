@@ -2,17 +2,29 @@ import { forbidden, invalid, type Static } from "@earendil-works/pi-roam/v1";
 import type { Hub } from "../core/homes.ts";
 import { Journal, type Setup } from "../core/journal.ts";
 import { sensitive } from "../core/policy.ts";
-import type { Around, Defaults, Grant, Overview, Progress, Query } from "./contract.ts";
+import { visibleLinks } from "./connections.ts";
+import type { Around, Defaults, Grant, Overview, Path, PathResults, Progress, Query } from "./contract.ts";
 import { type Batch, oneLine } from "./feed.ts";
 import { type IndexedRow, type Row, SearchIndex } from "./index.ts";
-import type { MessagesPage, MessagesQuery, SessionsPage, SessionsQuery } from "./page-kind.ts";
+import { parentOf } from "./lineage.ts";
+import type {
+	BranchPage,
+	BranchQuery,
+	ConnectionsQuery,
+	MessagesPage,
+	MessagesQuery,
+	SessionsPage,
+	SessionsQuery,
+} from "./page-kind.ts";
 import { Retention, type Survey } from "./retention-store.ts";
 import { hubStore, isSession, journalStore, type Page, type Store, valid } from "./store.ts";
 
 const maxTitle = 200;
 
-const rowsOf = (device: string, { session, conversation, title, messages }: Page): IndexedRow[] =>
-	messages.map(({ entry, role, at, text }) => ({
+const rowsOf = (device: string, page: Page): IndexedRow[] => {
+	const { session, conversation, title, messages } = page;
+	const parent = parentOf(page);
+	return messages.map(({ entry, role, at, text }) => ({
 		device,
 		session,
 		conversation,
@@ -21,7 +33,9 @@ const rowsOf = (device: string, { session, conversation, title, messages }: Page
 		at,
 		text,
 		...(title ? { title } : {}),
+		...(parent ? { parent } : {}),
 	}));
+};
 
 export class Library {
 	/** 仅 GitHub 私库和本地文件夹模式使用。 */
@@ -350,7 +364,10 @@ export class Library {
 			db.prepare("INSERT OR REPLACE INTO cursors VALUES(?,?,?)").run(session, conversation, through);
 		};
 		const title = this.homes ? this.#title(session, name, batch, own ? undefined : owner) : undefined;
-		if (messages.length) this.#store.page({ kind: "page", session, conversation, ...(title && { title }), messages }, save);
+		// 分支来源只有编号，父对话仍按各自的授权收录。服务端不支持时由 Hub 去掉。
+		const parent = batch.parent ? { parent: batch.parent } : {};
+		const page = { kind: "page", session, conversation, ...parent, ...(title && { title }), messages } as const;
+		if (messages.length) this.#store.page(page, save);
 		else this.#store.atomic(() => save());
 		return through;
 	}
@@ -372,6 +389,11 @@ export class Library {
 			Buffer.byteLength(JSON.stringify(rows)) > 384 * 1024 ? rows.filter((row) => row.entry === options.entry) : rows;
 		return { messages };
 	}
+	/** 按分支路径读取截止编号及之前的原文，新的优先。授权与检索相同。 */
+	path(options: Static<typeof Path>, agent?: string, personal = false): PathResults {
+		this.#check(agent, personal);
+		return this.#index.path(options);
+	}
 	/** 仅限实例所有者只读浏览，独立于会话代理的检索授权。 */
 	sessions(options: SessionsQuery): SessionsPage {
 		return { ready: true, ...this.#index.sessions(options) };
@@ -380,6 +402,18 @@ export class Library {
 	messages(options: MessagesQuery): MessagesPage {
 		if (options.direction === "around" && options.cursor === undefined) throw invalid("args", "定位消息时必须提供游标");
 		return { ready: true, ...this.#index.messages(options) };
+	}
+	/** 仅限实例所有者只读浏览，独立于会话代理的检索授权。 */
+	branch({ conversation, ...options }: BranchQuery): BranchPage {
+		if (options.direction === "around" && options.cursor === undefined) throw invalid("args", "定位消息时必须提供游标");
+		const { device, session } = options;
+		const { segments, complete } = this.#index.lineage(device, session, { conversation, entry: Number.MAX_SAFE_INTEGER });
+		const path = segments.map(({ conversation, through }) => ({ conversation, through }));
+		return { ready: true, ...this.#index.messages({ ...options, segments }), path, complete };
+	}
+	/** 仅限实例所有者只读浏览。双方档案都在本机可见的接续关系。 */
+	connections(query: ConnectionsQuery) {
+		return { links: visibleLinks(this.#store.continuations(), query, (point) => this.#index.reaches(point)) };
 	}
 	async close() {
 		await this.#store.close();

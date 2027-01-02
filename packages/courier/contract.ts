@@ -97,10 +97,10 @@ const InboxV2 = courier.thing("inbox", {
 });
 
 /**
- * 第 3 版在第 2 版上加入跨设备任务。服务端注册时须写明 `accepts: { 2: {} }`，仍持有第 2 版的页面和会话才能继续收发信件。
+ * 第 3 版在第 2 版上加入跨设备任务。
  * 已发布的版本不能改写，增减方法须再演进一版。
  */
-export const Inbox = InboxV2.evolve((e) =>
+const InboxV3 = InboxV2.evolve((e) =>
 	e
 		.addMethod("spawn", Spawn, TaskView)
 		.addMethod("followup", Followup, TaskView)
@@ -110,4 +110,37 @@ export const Inbox = InboxV2.evolve((e) =>
 		.addMethod("taskPolicy", PeerPolicy, TaskAccess)
 		.changeTick("use", { gives: ["list", "send", "respond", "spawn", "followup", "stop", "tasks"] })
 		.changeTick("manage", { gives: ["status", "sync", "route", "link", "taskAccess", "taskPolicy"] }),
+);
+
+export const Handoff = obj({
+	key: str({ min: 1, max: 64 }),
+	to: device,
+	title: opt(title),
+	text: note,
+	checklist: Checklist,
+});
+export type Handoff = Static<typeof Handoff>;
+export const HandoffQuery = obj({ id });
+export const boundary = {
+	conversation: str({ pattern: "^[1-9][0-9]*$", max: 20 }),
+	entry: int({ min: 1, max: Number.MAX_SAFE_INTEGER }),
+};
+export const HandoffStatus = obj({
+	letter: Letter,
+	automatic: bool(),
+	next: oneOf("ready", "release", "take", "continue", "wait", "manual", "closed"),
+	source: opt(obj({ device, session, ...boundary })),
+});
+export type HandoffStatus = Static<typeof HandoffStatus>;
+
+export const Inbox = InboxV3.evolve((e) =>
+	e
+		.addMethod("handoff", Handoff, Letter)
+		.addMethod("handoffStatus", HandoffQuery, HandoffStatus)
+		.addMethod("handoffAccess", obj({}), TaskAccess)
+		.addMethod("handoffPolicy", PeerPolicy, TaskAccess)
+		.changeTick("use", { gives: ["list", "send", "respond", "spawn", "followup", "stop", "tasks", "handoff", "handoffStatus"] })
+		.changeTick("manage", {
+			gives: ["status", "sync", "route", "link", "taskAccess", "taskPolicy", "handoffAccess", "handoffPolicy"],
+		}),
 );

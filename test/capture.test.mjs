@@ -404,6 +404,11 @@ describe("分支", () => {
 		assert.deepEqual(archive.texts(root), ["共同 1", "共同 2"]);
 		assert.deepEqual(archive.texts(middle), ["中间"]);
 		assert.deepEqual(archive.texts(branch), ["当前"]);
+		// 每个对话的批次都带自己的分叉点，根对话没有。
+		const parents = new Map(archive.batches.map(({ conversation, parent }) => [conversation, parent]));
+		assert.deepEqual(parents.get(conversationKey(branch)), { conversation: conversationKey(middle), entry: middleAt });
+		assert.deepEqual(parents.get(conversationKey(middle)), { conversation: conversationKey(root), entry: at });
+		assert.equal(parents.get(conversationKey(root)), undefined);
 	});
 
 	it("主对话切换时中断旧扫描并采集新主对话", async () => {

@@ -3,7 +3,9 @@ import { randomUUID } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { isDeepStrictEqual } from "node:util";
+import { checkValue } from "@earendil-works/pi-roam/v1";
 import { Mailbox } from "../packages/courier/mailbox.ts";
+import { PeerPolicy, TaskAccess } from "../packages/courier/task-schema.ts";
 
 const topical = { session: "", notify: true, topics: true };
 const checklist = { authorization: "演示", progress: "完成", revision: "v1", changes: "无", files: "齐全" };
@@ -12,7 +14,7 @@ const message = { kind: "message", text: "演示正文" };
 /** 内存中的 Homes 服务端与客户端，只模拟信使依赖的约定。真实的 Hub 和服务由端到端测试覆盖。 */
 function homes(t, ...names) {
 	const log = [];
-	const state = { online: true, refuse: () => 0 };
+	const state = { generation: "a".repeat(65), online: true, supported: false, single: true, refuse: () => 0 };
 	const nodes = names.map((device) => {
 		const db = new DatabaseSync(":memory:");
 		const saved = new Map();
@@ -21,6 +23,9 @@ function homes(t, ...names) {
 		let depth = 0;
 		const hub = {
 			channel: "courier",
+			supportsContinuity: () => state.supported,
+			handoffRevision: () => state.generation,
+			live: () => state.online,
 			db,
 			device,
 			devices: () => [device, ...names.filter((n) => n !== device)].map((n) => ({ device: n, online: state.online, lastSeen: 1 })),
@@ -60,8 +65,8 @@ function homes(t, ...names) {
 				const item = { ...structuredClone(input), id, device, seq: 0 };
 				try {
 					hub.atomic(() => {
-						consume(structuredClone(item));
 						commit?.();
+						consume(structuredClone(item));
 					});
 				} catch (error) {
 					hub.onRejected?.(structuredClone(item), 0);
@@ -73,6 +78,11 @@ function homes(t, ...names) {
 			async sync() {
 				if (!state.online) return;
 				for (const item of [...saved.values()].filter((x) => !x.seq)) {
+					if (!hub.beforePush(structuredClone(item))) {
+						saved.delete(item.id);
+						hub.onRejected(structuredClone(item), 0);
+						continue;
+					}
 					const status = state.refuse(item);
 					if (status) {
 						saved.delete(item.id);
@@ -91,9 +101,9 @@ function homes(t, ...names) {
 		t.after(() => db.close());
 		const node = {
 			hub,
-			box: new Mailbox(hub),
+			box: new Mailbox(hub, [], () => state.single),
 			async restart() {
-				node.box = new Mailbox(hub);
+				node.box = new Mailbox(hub, [], () => state.single);
 				await node.box.journal.start(0);
 			},
 			receive(item) {
@@ -232,6 +242,100 @@ test("会话卡片：关闭提醒时仍列出新进展，旧信不补发，只�
 	assert.deepEqual([see(r1, plain), see(r2, plain), b.box.arrivals()], [undefined, message.text, []]);
 });
 
+for (const version of ["0.2.2", "0.3.0"])
+	test(`从 ${version} 更换过会话的固定信箱升级：不补已答复的主卡，保留未提醒的来信和放行`, async (t) => {
+		const {
+			nodes: [a, b],
+			ready,
+			sync,
+		} = homes(t, "desk", "laptop");
+		await ready();
+		const old = randomUUID();
+		const session = randomUUID();
+		b.box.configure({ session: old, notify: true });
+		const replies = ["one", "two", "three"].map((key) => a.box.send({ ...message, to: "laptop", key }));
+		const handoff = a.box.send({ ...offer, kind: "handoff" });
+		await sync(a, b);
+		b.box.notice().done();
+		for (const { id } of replies) b.box.respond(decision(id, "reply"), old);
+		b.box.respond(decision(handoff.id, "ready"), old);
+		await sync(b, a);
+		// 两个版本换绑时，最后一步来自本机的信都不会在新会话留下记录。0.2.2 没有主卡基线。
+		if (version === "0.3.0") b.hub.db.exec("INSERT INTO card_baseline VALUES (1)");
+		b.hub.db.prepare("UPDATE delivery SET session=?").run(session);
+		a.box.respond(decision(handoff.id, "release"));
+		const fresh = a.box.send({ ...message, to: "laptop", key: "fresh" });
+		const pending = a.box.send({ ...offer, kind: "handoff", key: "pending" });
+		await sync(a, b, b);
+		// 本机已回应，服务端尚未确认。旧版也以本机队列中的最后一步判断是否提醒。
+		b.box.respond(decision(pending.id, "ready"), session);
+		await b.restart();
+		b.box.baseline();
+		const [notice] = b.box.arrivals();
+		assert.equal(notice.session, session);
+		assert.deepEqual([...notice.cards], [fresh.id]);
+		assert.deepEqual(b.box.notice().changes, [`${handoff.id}:release`, `${fresh.id}:arrived`]);
+		notice.done();
+		assert.deepEqual(b.box.arrivals(), []);
+	});
+
+for (const version of ["0.2.2", "0.3.0"])
+	test(`从 ${version} 升级：取消的旧主题不新建会话，已绑定主题不补卡，新主题仍自动投递`, async (t) => {
+		const {
+			nodes: [a, b],
+			ready,
+			sync,
+		} = homes(t, "desk", "laptop");
+		await ready();
+		a.box.configure(topical);
+		const old = a.box.send({ ...offer, kind: "handoff" }, randomUUID());
+		const bound = a.box.send({ ...offer, kind: "handoff" }, randomUUID());
+		await sync(a, b);
+		for (const { id } of [old, bound]) a.box.respond(decision(id, "cancel"));
+		await sync(a, b);
+		// 两个版本开启分信时，两个范围都只记录了 cancel，未记录 arrived。0.2.2 没有主卡基线。
+		const db = b.hub.db;
+		if (version === "0.3.0") db.exec("INSERT INTO card_baseline VALUES (1)");
+		db.exec("INSERT INTO topic_mode VALUES (1,1); INSERT INTO delivery VALUES (1,'',1)");
+		const mark = db.prepare("INSERT INTO noticed VALUES (?,?)");
+		for (const { id, topic } of [old, bound]) for (const scope of ["topics", topic]) mark.run(scope, `${id}:cancel`);
+		b.box.autoLink(bound.topic, randomUUID());
+		const fresh = a.box.send({ ...message, to: "laptop", key: "fresh" }, randomUUID());
+		await sync(a, b);
+		await b.restart();
+		b.box.baseline();
+		assert.deepEqual(b.box.arrivals(), []);
+		assert.deepEqual(
+			b.box.autoTopics().map((t) => t.id),
+			[fresh.topic],
+		);
+		b.box.autoLink(fresh.topic, randomUUID());
+		assert.deepEqual(b.box.notices()[0].changes, [`${fresh.id}:arrived`]);
+	});
+
+test("全新安装与升级后只建一次主卡基线，重启仍投递已答复但尚未显示的原信", async (t) => {
+	for (const upgrade of [false, true]) {
+		const {
+			nodes: [a, b],
+			ready,
+			sync,
+		} = homes(t, "desk", "laptop");
+		await ready();
+		const session = randomUUID();
+		b.box.configure({ session, notify: true });
+		if (upgrade) b.hub.db.exec("INSERT INTO card_baseline VALUES (1)");
+		b.box.baseline();
+		const { id } = a.box.send({ ...message, to: "laptop", key: "soon" });
+		await sync(a, b);
+		b.box.respond(decision(id, "reply"), session);
+		await sync(b);
+		await b.restart();
+		b.box.baseline();
+		assert.deepEqual([...b.box.arrivals()[0].cards], [id]);
+		assert.deepEqual(b.box.notices(), []);
+	}
+});
+
 test("Homes 交接步骤经服务端确认才生效，步骤引用原信和前一步", async (t) => {
 	const {
 		nodes: [a, b],
@@ -368,4 +472,415 @@ test("Homes 忽略格式异常或与本机无关的记录，入队失败不留�
 	const fixed = "a".repeat(64);
 	b.box.configure({ session, notify: false });
 	assert.notEqual(b.box.send({ ...message, key: fixed, to: "desk" }, session).id, `laptop/${fixed}`);
+});
+
+const offer = { key: "auto", to: "laptop", text: "请核对进度", checklist };
+const point = (session, entry = 42) => ({ session, conversation: "1", entry });
+const decision = (id, action) => ({ id, action, text: "核对完成", checklist });
+function policy(node, send, receive) {
+	const [{ peer, revision }] = node.box.handoffAccess().peers;
+	return node.box.handoffPolicy({ peer, revision, send, receive }).peers[0];
+}
+async function pair(t) {
+	const env = homes(t, "desk", "laptop");
+	await env.ready();
+	env.state.supported = true;
+	const [a, b] = env.nodes;
+	for (const node of env.nodes) node.box.configure(topical);
+	assert.equal(policy(a, true, true).canSend, false);
+	assert.equal(policy(b, true, true).canReceive, false);
+	await env.sync(a, b, a);
+	assert.equal(a.box.handoffAccess().peers[0].canSend, true);
+	assert.equal(b.box.handoffAccess().peers[0].canReceive, true);
+	return { ...env, a, b, s: randomUUID(), r: randomUUID() };
+}
+async function offered(t) {
+	const env = await pair(t);
+	const { a, b, s, r, sync } = env;
+	const { id, topic } = a.box.handoff(offer, s, point(s));
+	assert.equal(a.box.handoff(offer, s, point(s, 50)).id, id);
+	assert.equal(a.box.offered(id), true);
+	assert.equal(a.box.automatic(id, s), false);
+	await sync(a, b);
+	assert.equal(b.box.autoLink(topic, r), true);
+	return { ...env, id, topic };
+}
+async function released(t) {
+	const env = await offered(t);
+	const { a, b, s, r, id, sync } = env;
+	const next = (node, session) => node.box.handoffStatus(id, session).next;
+	assert.equal(next(b, r), "ready");
+	assert.deepEqual(b.box.handoffStatus(id, r).source, { device: "desk", ...point(s) });
+	assert.throws(() => b.box.handoffStatus(id, randomUUID()), /找不到/);
+	assert.throws(() => b.box.respond(decision(id, "ready")), /授权/);
+	b.box.respond(decision(id, "ready"), r);
+	assert.equal(next(b, r), "wait");
+	assert.equal(next(a, s), "wait");
+	await sync(b, a);
+	assert.equal(next(a, s), "release");
+	assert.throws(() => a.box.respond(decision(id, "release"), s, { ...point(s), conversation: "2" }), /原对话/);
+	a.box.respond(decision(id, "release"), s, point(s, 60));
+	assert.equal(next(a, s), "wait");
+	assert.equal(next(b, r), "wait");
+	await sync(a, b);
+	assert.equal(next(b, r), "take");
+	return env;
+}
+test("自动交接须经双向确认，接手后才可继续或转出；卡片和普通信不携带边界", async (t) => {
+	const { a, b, s, r, id, sync, log } = await released(t);
+	assert.throws(() => b.box.respond(decision(id, "take"), r), /主会话/);
+	assert.equal(b.box.respond(decision(id, "take"), r, point(r, 72)).state, "released");
+	assert.equal(b.box.handoffStatus(id, r).next, "wait");
+	const result = b.box.waitForTake(id, async () => b.box.finishTake(id, r));
+	await sync(b, a);
+	assert.deepEqual(b.box.pendingContinuation(r), []);
+	assert.equal((await result).state, "taken");
+	assert.deepEqual(b.box.pendingContinuation(r), []);
+	assert.equal(a.box.handoffStatus(id, s).next, "closed");
+	assert.equal(b.box.handoffStatus(id, r).next, "continue");
+	assert.equal(b.box.respond(decision(id, "take"), r, point(r, 73)).state, "taken");
+	assert.deepEqual(
+		log.filter((x) => x.data.point).map((x) => x.data.point),
+		[point(s), point(r, 72)],
+	);
+	assert.deepEqual(log.find((x) => x.id === id).data.permit, { consent: log[0].id, grant: log[1].id });
+	assert.doesNotMatch(JSON.stringify(b.box.card(id, r)), /permit|point|conversation/);
+	assert.throws(() => a.box.handoff({ ...offer, key: "twice" }, s, point(s)), /已交接/);
+	const again = b.box.handoff({ ...offer, to: "desk" }, r, point(r, 90));
+	assert.equal(b.box.handoffStatus(id, r).next, "closed");
+	await sync(b, a);
+	assert.equal(a.box.handoffStatus(again.id, s).next, "ready");
+});
+
+test("交接授权与旧信分开，须有新服务、单人实例、按任务分信和提醒，不能靠同步恢复本机授权", async (t) => {
+	const {
+		nodes: [a, b],
+		state,
+		ready,
+		sync,
+		log,
+	} = homes(t, "desk", "laptop");
+	await ready();
+	assert.throws(() => policy(a, true, false), /单人/);
+	a.box.configure(topical);
+	assert.throws(() => policy(a, true, false), /Homes/);
+	state.supported = true;
+	state.single = false;
+	assert.throws(() => policy(a, true, false), /单人/);
+	state.single = true;
+	b.box.configure(topical);
+	const s = randomUUID();
+	const send = () => a.box.handoff(offer, s, point(s));
+	policy(a, true, false);
+	policy(b, true, false);
+	await sync(a, b, a);
+	assert.throws(send, /授权/);
+	assert.throws(() => a.box.handoffPolicy({ peer: "laptop", revision: "", send: true, receive: true }), /刷新/);
+	policy(b, false, true);
+	await sync(b, a);
+	const { id } = a.box.send({ ...offer, kind: "handoff" }, s);
+	assert.equal(a.box.handoffStatus(id, s).next, "manual");
+	assert.throws(send, /幂等/);
+	assert.equal(a.box.offered(id), false);
+	assert.equal(a.box.handoffAccess().peers[0].canSend, true);
+	a.receive({ ...log[0], id: "desk/reset", seq: 1000, data: { ...log[0].data, send: false } });
+	a.receive(log[0]);
+	assert.equal(a.box.handoffAccess().peers[0].canSend, false);
+	a.hub.db.exec("DELETE FROM handoff_policies");
+	await a.restart();
+	assert.equal(a.box.handoffAccess().peers[0].send, false);
+	assert.equal(a.box.handoffAccess().peers[0].canSend, false);
+});
+
+test("断线时不推进；接管确认迟到，重启后也只补一次继续提醒", async (t) => {
+	const { b, r, id, state, sync } = await released(t);
+	b.box.respond(decision(id, "take"), r, point(r));
+	state.online = false;
+	assert.equal(b.box.automatic(id, r), true);
+	assert.equal(b.box.fresh(), false);
+	assert.equal((await b.box.waitForTake(id, async () => b.box.finishTake(id, r))).state, "released");
+	assert.deepEqual(b.box.pendingContinuation(r), []);
+	await b.restart();
+	state.online = true;
+	await sync(b);
+	await b.restart();
+	assert.deepEqual(b.box.pendingContinuation(r), [id]);
+	b.box.continued(id);
+	await b.restart();
+	assert.deepEqual(b.box.pendingContinuation(r), []);
+});
+
+test("发出前撤权阻止原信和排队接管，重新开启不复活；退回照常", async (t) => {
+	const { a, s, sync, log } = await pair(t);
+	const { id } = a.box.handoff(offer, s, point(s));
+	policy(a, false, false);
+	assert.throws(() => a.box.handoff(offer, s, point(s)), /授权/);
+	policy(a, true, true);
+	await a.restart();
+	await sync(a);
+	assert.equal(
+		log.some((x) => x.id === id),
+		false,
+	);
+	assert.deepEqual(read(a), []);
+	const env = await released(t);
+	const { b, r } = env;
+	b.box.respond(decision(env.id, "take"), r, point(r));
+	b.box.configure({ ...topical, notify: false });
+	b.box.configure(topical);
+	assert.equal(b.box.handoffAccess().peers[0].receive, false);
+	policy(b, true, true);
+	await b.restart();
+	await env.sync(b, env.a);
+	assert.equal(b.box.automatic(env.id, r), false);
+	assert.equal(b.box.handoffStatus(env.id, r).source, undefined);
+	assert.throws(() => b.box.respond(decision(env.id, "take"), r, point(r)), /授权/);
+	assert.deepEqual(b.box.pendingContinuation(r), []);
+	b.box.respond(decision(env.id, "return"), r);
+	await env.sync(b, env.a);
+	assert.equal(env.a.box.handoffStatus(env.id, env.s).letter.state, "returned");
+	assert.equal(
+		env.log.some((x) => x.data.action === "take"),
+		false,
+	);
+});
+
+test("换绑不转移交接权，换回也不恢复；允许拒绝", async (t) => {
+	const { a, b, s, r, id, topic, sync } = await offered(t);
+	assert.throws(() => a.box.handoff({ ...offer, key: "again" }, s, point(s)), /已有交接/);
+	const other = randomUUID();
+	for (const session of [other, r]) {
+		b.box.link({ topic, session });
+		await b.restart();
+		await sync(b);
+		assert.equal(b.box.automatic(id, session), false);
+		assert.throws(() => b.box.respond(decision(id, "ready"), session), /授权/);
+	}
+	b.box.respond(decision(id, "decline"), r);
+	await sync(b, a);
+	assert.equal(a.box.handoffStatus(id, s).letter.state, "declined");
+});
+
+test("对方撤权并重开不能推进既有交接，发件方可取消", async (t) => {
+	const { a, b, s, r, id, sync } = await offered(t);
+	policy(a, false, false);
+	policy(a, true, true);
+	await sync(a, b);
+	assert.equal(b.box.handoffAccess().peers[0].canReceive, true);
+	assert.equal(b.box.automatic(id, r), false);
+	assert.throws(() => b.box.respond(decision(id, "ready"), r), /授权/);
+	a.box.respond(decision(id, "cancel"), s);
+	await sync(a, b);
+	assert.equal(b.box.handoffStatus(id, r).letter.state, "cancelled");
+});
+
+test("混合主题：自动与手动不能同时放行，未放行时撤权解除占用", async (t) => {
+	const { a, b, s, r, sync } = await offered(t);
+	const manual = a.box.send({ ...offer, key: "manual", kind: "handoff" }, s);
+	await sync(a, b);
+	b.box.respond(decision(manual.id, "ready"), r);
+	await sync(b, a);
+	assert.throws(() => a.box.respond(decision(manual.id, "release"), s), /放行/);
+	policy(a, false, false);
+	await sync(a, b);
+	a.box.respond(decision(manual.id, "release"), s);
+	await sync(a, b);
+	policy(a, true, true);
+	await sync(a, b);
+	assert.throws(() => a.box.handoff({ ...offer, key: "second" }, s, point(s)), /已放行/);
+	b.box.respond(decision(manual.id, "return"), r);
+	await sync(b, a);
+	const second = a.box.handoff({ ...offer, key: "second" }, s, point(s));
+	await sync(a, b);
+	assert.equal(b.box.handoffStatus(second.id, r).next, "ready");
+});
+test("放行后即使撤权也须等退回才可再交接", async (t) => {
+	const { a, b, s, r, id, sync } = await released(t);
+	policy(b, false, false);
+	policy(b, true, true);
+	await sync(b, a);
+	assert.throws(() => a.box.handoff({ ...offer, key: "next" }, s, point(s)), /已放行/);
+	assert.throws(() => b.box.respond(decision(id, "take"), r, point(r)), /授权/);
+	b.box.respond(decision(id, "return"), r);
+	await sync(b, a);
+	a.box.handoff({ ...offer, key: "next" }, s, point(s));
+});
+
+test("更换登记版本后旧页面不能授权，任一方向都必须由双方重新设置", async (t) => {
+	const { a, b, id, s, r, state, sync, log } = await offered(t);
+	const [{ revision, peer }] = a.box.handoffAccess().peers;
+	const original = state.generation;
+	assert.equal(log[0].data.revision, original);
+	assert.equal(log[1].data.revision, original);
+	assert.ok(revision.length <= 256);
+	assert.equal(checkValue(TaskAccess, a.box.handoffAccess()), undefined);
+	assert.equal(checkValue(PeerPolicy, { revision, peer, send: true, receive: true }), undefined);
+	state.generation = "b".repeat(65);
+	assert.equal(a.box.automatic(id, s), false);
+	assert.equal(b.box.automatic(id, r), false);
+	assert.throws(() => a.box.handoffPolicy({ revision, peer, send: true, receive: false }), /刷新/);
+	assert.throws(() => a.box.handoffPolicy({ revision, peer, send: false, receive: true }), /刷新/);
+	assert.equal(a.box.status().pending, 0);
+	assert.notEqual(a.box.handoffAccess().peers[0].revision, revision);
+	assert.equal(a.box.handoffAccess().peers[0].send, false);
+	assert.equal(b.box.handoffAccess().peers[0].receive, false);
+	policy(a, true, true);
+	await sync(a, b);
+	assert.equal(a.box.handoffAccess().peers[0].canSend, false);
+	assert.equal(a.box.handoffAccess().peers[0].canReceive, false);
+	assert.equal(log.findLast((x) => x.data.kind === "handoffPolicy").data.revision, state.generation);
+	policy(b, false, true);
+	await sync(b, a);
+	assert.equal(a.box.handoffAccess().peers[0].canSend, true);
+	assert.equal(a.box.handoffAccess().peers[0].canReceive, false);
+	assert.equal(a.box.automatic(id, s), false);
+	assert.equal(b.box.automatic(id, r), false);
+	assert.throws(() => a.box.handoffPolicy({ revision, peer, send: false, receive: false }), /刷新/);
+});
+test("登记版本变化拦截重启后待发的部分授权、原信与接管；手动信仍可发", async (t) => {
+	const env = await pair(t);
+	const { a, b, s, state, sync, log } = env;
+	state.online = false;
+	const local = policy(a, true, false);
+	assert.equal(local.send, true);
+	assert.equal(local.receive, false);
+	await a.restart();
+	assert.equal(a.box.handoffAccess().peers[0].revision, local.revision);
+	state.generation = "b".repeat(65);
+	assert.equal(a.box.handoffAccess().peers[0].send, false);
+	state.online = true;
+	await sync(a);
+	assert.equal(a.box.status().pending, 1);
+	await sync(a);
+	assert.equal(log.length, 3);
+	assert.deepEqual([log.at(-1).data.send, log.at(-1).data.receive], [false, false]);
+	assert.equal(a.box.status().pending, 0);
+	policy(a, true, false);
+	policy(b, false, true);
+	await sync(a, b, a);
+	const pending = a.box.handoff(offer, s, point(s));
+	const manual = a.box.send({ ...offer, key: "manual", kind: "handoff" }, s);
+	state.generation = "c".repeat(65);
+	await a.restart();
+	await sync(a, b);
+	assert.equal(
+		log.some((x) => x.id === pending.id),
+		false,
+	);
+	assert.equal(log.find((x) => x.id === manual.id).data.permit, undefined);
+	assert.equal(a.box.handoffStatus(manual.id, s).next, "manual");
+	const flow = await released(t);
+	flow.b.box.respond(decision(flow.id, "take"), flow.r, point(flow.r));
+	flow.state.generation = "b".repeat(65);
+	await flow.b.restart();
+	await flow.sync(flow.b);
+	assert.equal(
+		flow.log.some((x) => x.data.action === "take"),
+		false,
+	);
+	assert.deepEqual(flow.b.box.pendingContinuation(flow.r), []);
+	flow.b.box.respond(decision(flow.id, "return"), flow.r);
+	await flow.sync(flow.b, flow.a);
+	assert.equal(flow.a.box.handoffStatus(flow.id, flow.s).letter.state, "returned");
+});
+test("授权被拒后不恢复旧授权，本地收到服务代发的全关优先于旧事件", async (t) => {
+	const { a, state, sync, log } = await pair(t);
+	const local = policy(a, false, true);
+	assert.equal(local.receive, true);
+	state.refuse = ({ data }) => (data.kind === "handoffPolicy" ? 403 : 0);
+	await sync(a);
+	await a.restart();
+	const view = a.box.handoffAccess().peers[0];
+	assert.equal(view.send, false);
+	assert.equal(view.receive, false);
+	assert.notEqual(view.revision, local.revision);
+	assert.throws(() => a.box.handoffPolicy({ peer: local.peer, revision: local.revision, send: false, receive: true }), /刷新/);
+	state.refuse = () => 0;
+	policy(a, true, true);
+	await sync(a);
+	const latest = log.at(-1);
+	assert.equal(a.box.handoffAccess().peers[0].canSend, true);
+	a.receive({
+		...latest,
+		id: "desk/revoked-1",
+		key: "revoked-1",
+		seq: 100,
+		data: { kind: "handoffPolicy", to: "laptop", at: 1, send: false, receive: false },
+	});
+	a.receive(latest);
+	assert.equal(a.box.handoffAccess().peers[0].send, false);
+});
+test("没有登记版本只能全关，换代前打开的页面仍可关闭同一条本机授权", async (t) => {
+	const { a, state, log, sync } = await pair(t);
+	const [{ peer, revision }] = a.box.handoffAccess().peers;
+	state.generation = undefined;
+	assert.equal(a.box.handoffAccess().peers[0].send, false);
+	assert.throws(() => policy(a, true, false), /登记版本/);
+	assert.throws(() => policy(a, false, true), /登记版本/);
+	a.box.handoffPolicy({ peer, revision, send: false, receive: false });
+	await a.restart();
+	await sync(a);
+	const closed = log.at(-1).data;
+	assert.equal(closed.send, false);
+	assert.equal(closed.receive, false);
+	assert.equal("revision" in closed, false);
+	state.generation = "a".repeat(65);
+	assert.equal(a.box.handoffAccess().peers[0].send, false);
+});
+
+test("只关一个方向时，另一个方向须等原登记版本的策略确认后才可用", async (t) => {
+	const { a, b, state, sync, log } = await pair(t);
+	const partial = policy(a, false, true);
+	assert.equal(partial.send, false);
+	assert.equal(partial.receive, true);
+	assert.equal(partial.canReceive, false);
+	await sync(a, b);
+	assert.equal(log.at(-1).data.revision, state.generation);
+	assert.equal(a.box.handoffAccess().peers[0].canReceive, true);
+	assert.equal(a.box.handoffAccess().peers[0].canSend, false);
+	assert.equal(b.box.handoffAccess().peers[0].canReceive, false);
+	assert.equal(b.box.handoffAccess().peers[0].canSend, true);
+});
+test("未取得登记版本的页面不能在后台刷新后直接开通", async (t) => {
+	const {
+		nodes: [a],
+		state,
+		ready,
+	} = homes(t, "desk", "laptop");
+	await ready();
+	state.supported = true;
+	state.generation = undefined;
+	a.box.configure(topical);
+	const [{ peer, revision }] = a.box.handoffAccess().peers;
+	state.generation = "x".repeat(65);
+	assert.throws(() => a.box.handoffPolicy({ peer, revision, send: true, receive: false }), /刷新/);
+	assert.throws(() => a.box.handoffPolicy({ peer, revision: "", send: true, receive: false }), /刷新/);
+	assert.equal(a.box.status().pending, 0);
+	assert.equal(policy(a, true, false).send, true);
+});
+
+test("非全关策略被拒后补发一次全关；全关被拒不重复，明确的 403 不额外补发", async (t) => {
+	for (const status of [409, 403]) {
+		const { a, state, sync } = await pair(t);
+		const seen = [];
+		state.refuse = ({ data }) => {
+			seen.push([data.send, data.receive]);
+			return status;
+		};
+		policy(a, true, false);
+		await sync(a, a);
+		await a.restart();
+		await sync(a, a);
+		assert.deepEqual(
+			seen,
+			status === 403
+				? [[true, false]]
+				: [
+						[true, false],
+						[false, false],
+					],
+		);
+		assert.equal(a.box.status().pending, 0);
+		assert.equal(a.box.handoffAccess().peers[0].send, false);
+	}
 });

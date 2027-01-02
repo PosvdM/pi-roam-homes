@@ -21,10 +21,12 @@ import {
 } from "@earendil-works/pi-roam/v1/web";
 import { type ComponentProps, useCallback, useEffect, useRef, useState } from "react";
 import { sessionOf } from "../core/session.ts";
-import { Fold, SyncLine } from "../core/settings-ui.tsx";
-import type { DevicePresence, Inbox, Letter, Overview, Route, Step, Topic, Transport } from "./contract.ts";
+import { Fold, SyncLine, useSyncPolling } from "../core/settings-ui.tsx";
+import { homesIndicator, isLive, lagOf, lagText, pollInterval, TRANSPORT_LABELS } from "../core/sync-status.ts";
+import type { DevicePresence, Inbox, Letter, Overview, Route, Step, Topic } from "./contract.ts";
+import { handoffWords } from "./handoff-settings.ts";
 import { courier } from "./plugin.ts";
-import { Ask, TaskSettings, taskWords } from "./task-settings.tsx";
+import { Ask, PeerSettings, taskWords } from "./task-settings.tsx";
 import styles from "./web.module.css";
 
 const WHEN: Intl.DateTimeFormatOptions = { dateStyle: "medium", timeStyle: "short" };
@@ -148,7 +150,7 @@ const settingsWords = courier.messages(
 			notifyLabel: "New-mail alerts",
 			notifyTopicsWhat: "Wakes the task's session to check mail. Can run its model and use quota.",
 			notifyTasksStop:
-				"Turning it off stops cross-device tasks and withdraws their permissions. Each device has to be allowed again afterwards.",
+				"Turning it off stops cross-device tasks and automatic handoffs and withdraws permissions for both. Each device has to be allowed again afterwards.",
 			notifyFixedWhat: "Wakes the authorized session to check mail. Can run its model and use quota.",
 			fixedHeading: "Fixed session",
 			fixedNote: "Only this session's main agent can read and send mail. Clear and save to stop.",
@@ -185,7 +187,7 @@ const settingsWords = courier.messages(
 			topicsOffBody:
 				"Task sessions can no longer read or send mail, and new-mail alerts turn off. Mail and assigned sessions are kept. A fixed session has to be authorized separately.",
 			topicsOffTasks:
-				"Cross-device tasks stop, and permission to send and receive them is withdrawn on this device. To use them again, allow each device under Advanced.",
+				"Cross-device tasks and automatic handoffs stop, and permission to send and receive them is withdrawn on this device. To use them again, allow each device under Advanced.",
 			topicsOffAct: "Turn off",
 			notifyOnTitle: "Turn on new-mail alerts?",
 			notifyOnWarning: "New mail and handoff updates wake the session, which can run its model and use quota.",
@@ -329,7 +331,7 @@ const settingsWords = courier.messages(
 			topicsWhat: "每个任务使用各自的会话，只能读写本任务的信件。关闭时由一个固定会话收发无主题的信件。",
 			notifyLabel: "新来信提醒",
 			notifyTopicsWhat: "唤醒任务对应的会话查信，可能调用模型并消耗额度。",
-			notifyTasksStop: "关闭后跨设备任务会停止，授权会撤销。重新开启后须再次授权各设备。",
+			notifyTasksStop: "关闭后跨设备任务会停止，自动交接也会中断，两者的授权都会撤销。重新开启后须再次授权各设备。",
 			notifyFixedWhat: "唤醒授权会话查信，可能调用模型并消耗额度。",
 			fixedHeading: "固定会话",
 			fixedNote: "仅此会话的主代理可以收发信件。清空并保存即停用。",
@@ -360,7 +362,8 @@ const settingsWords = courier.messages(
 			topicsOnReplace: "当前的固定会话将失去权限，无主题的信件不会转给任务会话。如需恢复，请关闭按任务分信并重新授权该会话。",
 			topicsOffTitle: "关闭按任务分信？",
 			topicsOffBody: "任务会话将不能收发信件，新来信提醒也会关闭。信件和已指定的会话会保留。如需使用固定会话，须另行授权。",
-			topicsOffTasks: "跨设备任务会停止，本机的派发和接收授权会撤销。如需恢复，须在“高级设置”中重新授权各设备。",
+			topicsOffTasks:
+				"跨设备任务会停止，自动交接也会中断，两者在本机的双向授权都会撤销。如需恢复，须在“高级设置”中重新授权各设备。",
 			topicsOffAct: "关闭",
 			notifyOnTitle: "开启新来信提醒？",
 			notifyOnWarning: "新来信和交接进展会唤醒对应会话，可能调用模型并消耗额度。",
@@ -397,14 +400,9 @@ const settingsWords = courier.messages(
 	},
 	"settings",
 );
-/** web.tsx 只注册这一份译文，因此并入任务设置的文案。 */
-export const words = { translations: [...settingsWords.translations, ...taskWords.translations] };
+/** web.tsx 统一注册信箱和两种设备授权的设置文案。 */
+export const words = { translations: [...settingsWords.translations, ...taskWords.translations, ...handoffWords.translations] };
 
-const TRANSPORT_LABELS: Record<Transport, "transportHomes" | "transportGithub" | "transportFolder"> = {
-	homes: "transportHomes",
-	github: "transportGithub",
-	folder: "transportFolder",
-};
 const KIND_KEYS: Record<Letter["kind"], "kindMessage" | "kindHelp" | "kindHandoff"> = {
 	message: "kindMessage",
 	help: "kindHelp",
@@ -460,28 +458,8 @@ const CHECKS = [
 	["files", "checkFiles"],
 ] as const;
 
-const POLL_MS = 3000;
-const HOMES_POLL_MS = 30_000;
-const MINUTE_MS = 60_000;
-const LAG_WARN_MS = 2 * MINUTE_MS;
 const LETTER_LIMIT = 10;
 const PREVIEW_LENGTH = 160;
-
-type LagInfo =
-	| { readonly kind: "none" }
-	| { readonly kind: "fresh"; readonly unit: "underMinute" | "minute"; readonly value: number }
-	| { readonly kind: "delayed"; readonly unit: "minute" | "hour" | "day"; readonly value: number };
-
-function lagOf(lastSync: number, now: number): LagInfo {
-	if (lastSync <= 0) return { kind: "none" };
-	const elapsed = Math.max(0, now - lastSync);
-	if (elapsed < MINUTE_MS) return { kind: "fresh", unit: "underMinute", value: 0 };
-	const minutes = Math.floor(elapsed / MINUTE_MS);
-	if (elapsed < LAG_WARN_MS) return { kind: "fresh", unit: "minute", value: minutes };
-	if (elapsed < 60 * MINUTE_MS) return { kind: "delayed", unit: "minute", value: minutes };
-	if (elapsed < 24 * 60 * MINUTE_MS) return { kind: "delayed", unit: "hour", value: Math.floor(elapsed / (60 * MINUTE_MS)) };
-	return { kind: "delayed", unit: "day", value: Math.floor(elapsed / (24 * 60 * MINUTE_MS)) };
-}
 
 type Props = ThingSettingsProps<typeof Inbox>;
 type Manage = NonNullable<Props["held"]["can"]["manage"]>;
@@ -500,13 +478,6 @@ const isOpen = (overview: Overview) => overview.device !== "";
 /** 没有任何会话获得过授权。已有固定会话或主题绑定时，改动须在“高级设置”中逐项确认。 */
 const isUnused = ({ route, topics }: Overview) =>
 	route.topics !== true && route.session === "" && topics.every((topic) => topic.session === "");
-
-/**
- * 设备名单是否可以当作实时状态。名单取自最近一次与服务端的通信，出错或延迟后可能已过时。
- * 本机未显示在线时也无法判断，因为实时连接在首次同步完成后才建立。
- */
-const isLive = ({ devices, device, lastSync, status }: Overview, now: number) =>
-	status !== "error" && lagOf(lastSync, now).kind === "fresh" && devices?.find((item) => item.device === device)?.online === true;
 
 /** 首次启用确认所依据的设置。已有会话获得授权时为 `undefined`。 */
 const startBasis = (overview: Overview) =>
@@ -530,11 +501,11 @@ type Change = {
 	readonly cancel: () => void;
 };
 /**
- * 唯一的授权写入途径。写入前重新读取状态，与确认时不一致就只更新页面，读取失败也不写入。
- * 同一时间只进行一次写入。返回要显示的失败原因。
+ * 路由和主题绑定在写入前重新读取状态，与确认时不一致就只更新页面，读取失败也不写入。
+ * 设备授权按各自的版本核对设置，所有写入共用同一个 run，避免并发修改。
  */
 type Write = (change: Change) => Promise<string | undefined>;
-type Writer = { readonly write: Write; readonly pending: boolean };
+type Writer = Pick<ReturnType<typeof useAction>, "run" | "pending"> & { readonly write: Write };
 
 type ManagerProps = { readonly manage: Manage; readonly use: Use; readonly readOnly: boolean };
 
@@ -644,47 +615,8 @@ function Manager({ manage, use, readOnly }: ManagerProps) {
 			inFlight.current -= 1;
 		}
 	};
-	const writer: Writer = { write, pending: writing.pending };
-	const isHomes = overview?.transport === "homes";
-	const fastPolling = overview?.status === "syncing";
-	const pollInterval = fastPolling ? POLL_MS : isHomes ? HOMES_POLL_MS : undefined;
-	useEffect(() => {
-		if (pollInterval === undefined) return;
-		let cancelled = false;
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		const visible = () => typeof document === "undefined" || document.visibilityState === "visible";
-		const clear = () => {
-			if (timer !== undefined) {
-				clearTimeout(timer);
-				timer = undefined;
-			}
-		};
-		const schedule = () => {
-			clear();
-			if (cancelled || !visible()) return;
-			timer = setTimeout(() => {
-				timer = undefined;
-				if (cancelled || !visible()) return;
-				void poll();
-			}, pollInterval);
-		};
-		const poll = async () => {
-			if (inFlight.current === 0) await refresh(false);
-			schedule();
-		};
-		const onVisibility = () => {
-			if (!visible()) return clear();
-			clear();
-			void poll();
-		};
-		schedule();
-		document.addEventListener("visibilitychange", onVisibility);
-		return () => {
-			cancelled = true;
-			clear();
-			document.removeEventListener("visibilitychange", onVisibility);
-		};
-	}, [pollInterval, refresh]);
+	const writer: Writer = { write, run: writing.run, pending: writing.pending };
+	useSyncPolling(pollInterval(overview), inFlight, refresh);
 	const opened = overview !== undefined && isOpen(overview) ? overview : undefined;
 	const startable = opened === undefined || readOnly ? undefined : startBasis(opened);
 	if (starting !== undefined && starting !== startable) {
@@ -752,23 +684,13 @@ function useHeadline(overview: Overview | undefined, now: number, failed: boolea
 	if (overview.status === "disabled") return { tone: "muted", status: t("disabled"), when: "" };
 	if (!isOpen(overview)) return { tone: "error", status: t("closed"), when: "" };
 	const isHomes = overview.transport === "homes";
-	const lag = lagOf(overview.lastSync, now);
-	const synced = () => {
-		if (lag.kind === "none") return t("never");
-		// 旧模式的页面不定期刷新，显示相对时间会逐渐失准。
-		if (!isHomes) return t("syncedAt", overview.lastSync);
-		if (lag.unit === "underMinute") return t("syncedNow");
-		return t(lag.unit === "minute" ? "syncedMinutes" : lag.unit === "hour" ? "syncedHours" : "syncedDays", lag.value);
-	};
-	const when = overview.pending === 0 ? synced() : `${synced()} · ${t("backlog", overview.pending)}`;
+	const synced = lagText(t, overview, now);
+	const when = overview.pending === 0 ? synced : `${synced} · ${t("backlog", overview.pending)}`;
 	if (overview.status === "syncing") return { tone: "busy", status: t("syncing"), when };
 	const failing = overview.status === "error";
 	if (!isHomes) return failing ? { tone: "error", status: t("attention"), when } : { tone: "good", status: t("ready"), when };
-	if (failing) return { tone: "warning", status: t("homesAttention"), when };
-	if (lag.kind === "delayed") return { tone: "warning", status: t("homesDelayed"), when };
-	return isLive(overview, now)
-		? { tone: "good", status: t("homesOnline"), when }
-		: { tone: "muted", status: t("homesUnknown"), when };
+	const { key, tone } = homesIndicator(overview, now);
+	return { tone, status: t(key), when };
 }
 
 type StartProps = {
@@ -1183,7 +1105,8 @@ function Access({ manage, readOnly, overview, writer }: AccessProps) {
 				/>
 			) : null}
 			<ErrorLine text={failure} />
-			<TaskSettings manage={manage} overview={overview} readOnly={readOnly} shown={open} />
+			<PeerSettings purpose="handoff" manage={manage} overview={overview} readOnly={readOnly} shown={open} writing={writer} />
+			<PeerSettings purpose="task" manage={manage} overview={overview} readOnly={readOnly} shown={open} writing={writer} />
 		</Fold>
 	);
 }

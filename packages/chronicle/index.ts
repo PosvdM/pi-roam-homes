@@ -1,5 +1,8 @@
 import { Buffer } from "node:buffer";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
+import type { BranchPoint } from "../core/homes.ts";
+import type { PathResults } from "./contract.ts";
+import { type Lineage, lineageOf, type Segment } from "./lineage.ts";
 import type { MessageCursor, PageMessage, SessionCursor, SessionSummary } from "./page-kind.ts";
 
 export type Row = {
@@ -12,8 +15,8 @@ export type Row = {
 	text: string;
 };
 
-/** 写入索引时的消息，可附带已过滤的会话标题。 */
-export type IndexedRow = Row & { title?: string };
+/** 写入索引时的消息，可附带已过滤的会话标题，以及所在对话的分叉点。 */
+export type IndexedRow = Row & { title?: string; parent?: BranchPoint };
 
 export type SessionsResult = {
 	devices: string[];
@@ -34,6 +37,7 @@ const defaultSessionsLimit = 30;
 const defaultMessagesLimit = 50;
 const maxBrowseLimit = 50;
 const maxMessagesBytes = 320 * 1024;
+const defaultPathLimit = 20;
 const defaultRadius = 2;
 const maxRadius = 6;
 /** 片段长度上限，按 UTF-16 码元计，包含两端的省略号。 */
@@ -45,9 +49,15 @@ const columns = "device, session, conversation, entry, at, role, text";
 const messageColumns = "conversation, entry, at, role, text";
 const sameConversation = "device = :device AND session = :session AND conversation = :conversation";
 const sameSession = "device = :device AND session = :session";
+/** `:segments` 是 [对话, 起始编号（不含）, 截止编号] 的 JSON 数组。 */
+const onPath = `EXISTS (
+	SELECT 1 FROM json_each(:segments) AS part
+	WHERE part.value ->> 0 = rows.conversation AND rows.entry > part.value ->> 1 AND rows.entry <= part.value ->> 2
+)`;
 
 // rows.folded 供短词逐行匹配。grams 只存 trigram 索引，rowid 与 rows.id 对应。
 // 大小写由 fold 统一处理，因此分词器区分大小写，两条匹配路径的规则保持一致。
+// 分叉点随消息保存，消息撤回或删除后一并失效。
 // sessions 维护每个 (device, session) 的增量摘要，避免浏览会话列表时全表扫描。
 const schema = `
 PRAGMA temp_store = MEMORY;
@@ -62,8 +72,11 @@ CREATE TABLE rows (
 	text TEXT NOT NULL,
 	folded TEXT NOT NULL,
 	title TEXT,
+	parent TEXT,
+	parent_entry INTEGER,
 	UNIQUE (device, session, conversation, entry)
 ) STRICT;
+CREATE INDEX rows_parent ON rows (device, session, conversation, parent, parent_entry) WHERE parent IS NOT NULL;
 CREATE INDEX rows_at ON rows (at DESC);
 CREATE INDEX rows_session_order ON rows (device, session, entry, conversation);
 CREATE INDEX rows_session_at ON rows (device, session, at DESC, entry DESC, conversation DESC);
@@ -119,28 +132,28 @@ export class SearchIndex {
 	readonly #dropSessionSummary: StatementSync;
 	readonly #devices: StatementSync;
 	readonly #getSessionTitle: StatementSync;
-	readonly #hasBefore: StatementSync;
-	readonly #hasAfter: StatementSync;
-	readonly #hasAtOrBefore: StatementSync;
-	readonly #hasAtOrAfter: StatementSync;
+	readonly #parents: StatementSync;
 
 	constructor() {
 		this.#db = new DatabaseSync(":memory:");
 		this.#db.exec(schema);
-		// 内容和标题都未变时不返回 id，重复导入可以跳过索引和摘要更新。
+		// 内容、标题和分叉点都未变时不返回 id，重复导入可以跳过索引和摘要更新。
 		this.#upsert = this.#db.prepare(`
-			INSERT INTO rows (${columns}, folded, title)
-			VALUES (:device, :session, :conversation, :entry, :at, :role, :text, :folded, :title)
+			INSERT INTO rows (${columns}, folded, title, parent, parent_entry)
+			VALUES (:device, :session, :conversation, :entry, :at, :role, :text, :folded, :title, :parent, :parent_entry)
 			ON CONFLICT (device, session, conversation, entry) DO UPDATE
 			SET at = excluded.at,
 				role = excluded.role,
 				text = excluded.text,
 				folded = excluded.folded,
-				title = COALESCE(excluded.title, title)
+				title = COALESCE(excluded.title, title),
+				parent = COALESCE(excluded.parent, parent),
+				parent_entry = COALESCE(excluded.parent_entry, parent_entry)
 			WHERE at <> excluded.at
 				OR role <> excluded.role
 				OR text <> excluded.text
 				OR (excluded.title IS NOT NULL AND title IS NOT excluded.title)
+				OR (excluded.parent IS NOT NULL AND (parent, parent_entry) IS NOT (excluded.parent, excluded.parent_entry))
 			RETURNING id`);
 		this.#same = this.#db.prepare(
 			`SELECT id FROM rows WHERE ${sameConversation} AND entry = :entry AND at = :at AND role = :role AND text = :text`,
@@ -171,17 +184,8 @@ export class SearchIndex {
 		this.#dropSessionSummary = this.#db.prepare("DELETE FROM sessions WHERE device = ? AND session = ?");
 		this.#devices = this.#db.prepare("SELECT DISTINCT device FROM sessions ORDER BY device ASC");
 		this.#getSessionTitle = this.#db.prepare("SELECT title FROM sessions WHERE device = ? AND session = ?");
-		this.#hasBefore = this.#db.prepare(
-			`SELECT 1 FROM rows WHERE ${sameSession} AND (entry, conversation) < (:entry, :conversation) LIMIT 1`,
-		);
-		this.#hasAfter = this.#db.prepare(
-			`SELECT 1 FROM rows WHERE ${sameSession} AND (entry, conversation) > (:entry, :conversation) LIMIT 1`,
-		);
-		this.#hasAtOrBefore = this.#db.prepare(
-			`SELECT 1 FROM rows WHERE ${sameSession} AND (entry, conversation) <= (:entry, :conversation) LIMIT 1`,
-		);
-		this.#hasAtOrAfter = this.#db.prepare(
-			`SELECT 1 FROM rows WHERE ${sameSession} AND (entry, conversation) >= (:entry, :conversation) LIMIT 1`,
+		this.#parents = this.#db.prepare(
+			`SELECT DISTINCT parent AS conversation, parent_entry AS entry FROM rows WHERE ${sameConversation} AND parent IS NOT NULL LIMIT 2`,
 		);
 		// FTS5 写入内部表后，run() 返回的 lastInsertRowid 可能超过 2^53，按 number 读取会抛出错误并回滚删除。
 		for (const statement of [
@@ -200,7 +204,7 @@ export class SearchIndex {
 	add(rows: readonly IndexedRow[]): void {
 		this.#transaction(() => {
 			const touched = new Map<string, readonly [string, string]>();
-			for (const { device, session, conversation, entry, at, role, text, title } of rows) {
+			for (const { device, session, conversation, entry, at, role, text, title, parent } of rows) {
 				const folded = fold(text);
 				const changed = this.#upsert.get({
 					device,
@@ -212,6 +216,8 @@ export class SearchIndex {
 					text,
 					folded,
 					title: normalizeTitle(title),
+					parent: parent?.conversation ?? null,
+					parent_entry: parent?.entry ?? null,
 				});
 				if (!changed) continue;
 				const id = changed.id as number;
@@ -424,15 +430,60 @@ export class SearchIndex {
 		};
 	}
 
-	/** 按 (entry, conversation) 升序分页读取单个会话的原文，受条目数和约 320 KB 字节预算限制。 */
+	/** 对话的分叉点。同一对话的各条消息给出不同来源时无法判断，视为没有。 */
+	#parentOf(device: string, session: string, conversation: string): BranchPoint | undefined {
+		const found = this.#parents.all({ device, session, conversation }) as BranchPoint[];
+		return found.length === 1 ? { ...found[0] } : undefined;
+	}
+
+	/** 从指定位置追溯分支路径，只依据已收录消息附带的分叉点。 */
+	lineage(device: string, session: string, start: BranchPoint): Lineage {
+		return lineageOf((conversation) => this.#parentOf(device, session, conversation), start);
+	}
+
+	/** 指定位置所在的对话已收录，且分支路径上在该位置及之前有消息。 */
+	reaches({ device, session, conversation, entry }: { device: string; session: string } & BranchPoint): boolean {
+		const own = this.#db.prepare(`SELECT 1 FROM rows WHERE ${sameConversation} LIMIT 1`).get({ device, session, conversation });
+		if (own === undefined) return false;
+		const { segments } = this.lineage(device, session, { conversation, entry });
+		return this.messages({ device, session, direction: "older", limit: 1, segments }).messages.length > 0;
+	}
+
+	/** 分支上截止编号及之前的原文，新的优先，按编号升序返回。条目数和字节预算与 `messages` 相同。 */
+	path(options: { device: string; session: string; conversation: string; entry: number; limit?: number }): PathResults {
+		const { device, session, conversation, entry } = options;
+		const { segments, complete } = this.lineage(device, session, { conversation, entry });
+		const limit = clamp(options.limit ?? defaultPathLimit, maxLimit);
+		const { messages, hasBefore } = this.messages({ device, session, direction: "older", limit, segments });
+		const first = messages[0]?.entry ?? 0;
+		return {
+			messages: messages.map((message) => ({ device, session, ...message })),
+			...(hasBefore && first > 1 ? { earlier: { conversation, entry: first - 1 } } : {}),
+			complete: complete && messages.length > 0,
+		};
+	}
+
+	/**
+	 * 按 (entry, conversation) 升序分页读取单个会话的原文，受条目数和约 320 KB 字节预算限制。
+	 * 传入 `segments` 时只读取其中的范围。
+	 */
 	messages(options: {
 		device: string;
 		session: string;
 		direction: "older" | "newer" | "around";
 		cursor?: MessageCursor;
 		limit?: number;
+		segments?: readonly Segment[];
 	}): MessagesResult {
-		const { device, session, direction, cursor } = options;
+		const { device, session, direction, cursor, segments } = options;
+		const scope = segments === undefined ? sameSession : `${sameSession} AND ${onPath}`;
+		const where = {
+			device,
+			session,
+			...(segments === undefined
+				? {}
+				: { segments: JSON.stringify(segments.map(({ conversation, after, through }) => [conversation, after, through])) }),
+		};
 		const titleRow = this.#getSessionTitle.get(device, session) as { title: string | null } | undefined;
 		const title = titleRow?.title ?? undefined;
 		const limit = clamp(options.limit ?? defaultMessagesLimit, maxBrowseLimit);
@@ -447,49 +498,47 @@ export class SearchIndex {
 			const rows = (
 				cursor === undefined
 					? this.#db
-							.prepare(
-								`SELECT ${messageColumns} FROM rows WHERE ${sameSession} ORDER BY entry DESC, conversation DESC LIMIT :limit`,
-							)
-							.all({ device, session, limit })
+							.prepare(`SELECT ${messageColumns} FROM rows WHERE ${scope} ORDER BY entry DESC, conversation DESC LIMIT :limit`)
+							.all({ ...where, limit })
 					: this.#db
 							.prepare(`
 								SELECT ${messageColumns} FROM rows
-								WHERE ${sameSession} AND (entry, conversation) < (:entry, :conversation)
+								WHERE ${scope} AND (entry, conversation) < (:entry, :conversation)
 								ORDER BY entry DESC, conversation DESC
 								LIMIT :limit`)
-							.all({ device, session, entry: cursor.entry, conversation: cursor.conversation, limit })
+							.all({ ...where, entry: cursor.entry, conversation: cursor.conversation, limit })
 			) as PageMessage[];
 			selected = takeWithinBudget(rows, baseBytes).reverse();
 		} else if (direction === "newer") {
 			const rows = (
 				cursor === undefined
 					? this.#db
-							.prepare(`SELECT ${messageColumns} FROM rows WHERE ${sameSession} ORDER BY entry ASC, conversation ASC LIMIT :limit`)
-							.all({ device, session, limit })
+							.prepare(`SELECT ${messageColumns} FROM rows WHERE ${scope} ORDER BY entry ASC, conversation ASC LIMIT :limit`)
+							.all({ ...where, limit })
 					: this.#db
 							.prepare(`
 								SELECT ${messageColumns} FROM rows
-								WHERE ${sameSession} AND (entry, conversation) > (:entry, :conversation)
+								WHERE ${scope} AND (entry, conversation) > (:entry, :conversation)
 								ORDER BY entry ASC, conversation ASC
 								LIMIT :limit`)
-							.all({ device, session, entry: cursor.entry, conversation: cursor.conversation, limit })
+							.all({ ...where, entry: cursor.entry, conversation: cursor.conversation, limit })
 			) as PageMessage[];
 			selected = takeWithinBudget(rows, baseBytes);
 		} else {
 			if (cursor === undefined) throw new Error("around 查询必须提供消息游标");
 			const anchor = this.#db
-				.prepare(`SELECT ${messageColumns} FROM rows WHERE ${sameSession} AND entry = :entry AND conversation = :conversation`)
-				.get({ device, session, entry: cursor.entry, conversation: cursor.conversation }) as PageMessage | undefined;
+				.prepare(`SELECT ${messageColumns} FROM rows WHERE ${scope} AND entry = :entry AND conversation = :conversation`)
+				.get({ ...where, entry: cursor.entry, conversation: cursor.conversation }) as PageMessage | undefined;
 			const span = Math.max(0, limit - (anchor ? 1 : 0));
 			const before = (
 				span > 0
 					? this.#db
 							.prepare(`
 								SELECT ${messageColumns} FROM rows
-								WHERE ${sameSession} AND (entry, conversation) < (:entry, :conversation)
+								WHERE ${scope} AND (entry, conversation) < (:entry, :conversation)
 								ORDER BY entry DESC, conversation DESC
 								LIMIT :span`)
-							.all({ device, session, entry: cursor.entry, conversation: cursor.conversation, span })
+							.all({ ...where, entry: cursor.entry, conversation: cursor.conversation, span })
 					: []
 			) as PageMessage[];
 			const after = (
@@ -497,38 +546,30 @@ export class SearchIndex {
 					? this.#db
 							.prepare(`
 								SELECT ${messageColumns} FROM rows
-								WHERE ${sameSession} AND (entry, conversation) > (:entry, :conversation)
+								WHERE ${scope} AND (entry, conversation) > (:entry, :conversation)
 								ORDER BY entry ASC, conversation ASC
 								LIMIT :span`)
-							.all({ device, session, entry: cursor.entry, conversation: cursor.conversation, span })
+							.all({ ...where, entry: cursor.entry, conversation: cursor.conversation, span })
 					: []
 			) as PageMessage[];
 			selected = takeAroundWithinBudget(anchor, before, after, limit, baseBytes);
 		}
 
 		const messages = selected.map((row) => ({ ...row }));
-		let hasBefore = false;
-		let hasAfter = false;
-		if (messages.length > 0) {
-			const first = messages[0];
-			const last = messages[messages.length - 1];
-			hasBefore = this.#hasBefore.get({ device, session, entry: first.entry, conversation: first.conversation }) !== undefined;
-			hasAfter = this.#hasAfter.get({ device, session, entry: last.entry, conversation: last.conversation }) !== undefined;
-		} else if (cursor !== undefined) {
-			if (direction === "older") {
-				hasAfter =
-					this.#hasAtOrAfter.get({ device, session, entry: cursor.entry, conversation: cursor.conversation }) !== undefined;
-			} else if (direction === "newer") {
-				hasBefore =
-					this.#hasAtOrBefore.get({ device, session, entry: cursor.entry, conversation: cursor.conversation }) !== undefined;
-			}
-		}
+		const has = (compare: "<" | "<=" | ">" | ">=", { entry, conversation }: MessageCursor) =>
+			this.#db
+				.prepare(`SELECT 1 FROM rows WHERE ${scope} AND (entry, conversation) ${compare} (:entry, :conversation) LIMIT 1`)
+				.get({ ...where, entry, conversation }) !== undefined;
+		const first = messages[0] ?? (direction === "newer" ? cursor : undefined);
+		const last = messages.at(-1) ?? (direction === "older" ? cursor : undefined);
+		// 没有读到消息时，游标处的消息本身也在另一侧。
+		const empty = messages.length === 0;
 
 		return {
 			...(title !== undefined ? { title } : {}),
 			messages,
-			hasBefore,
-			hasAfter,
+			hasBefore: first !== undefined && has(empty ? "<=" : "<", first),
+			hasAfter: last !== undefined && has(empty ? ">=" : ">", last),
 		};
 	}
 

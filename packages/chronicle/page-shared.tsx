@@ -75,6 +75,23 @@ export const words = chronicle.messages(
 			confirmSource: (device: string, session: string) => `Source: this device (${device}) · Session ${session}`,
 			stale: "The archive changed after this page was loaded, so nothing was done. Check the latest content and try again.",
 			expired: "The archive has changed, so the confirmation was cancelled. Check the latest content.",
+			locale: "en",
+			allShort: "All",
+			showRetention: "Show retention",
+			matchedCount: (count: number, more: boolean) =>
+				more
+					? `Showing ${formatNumber(count)}+ matching sessions`
+					: `${formatNumber(count)} ${count === 1 ? "matching session" : "matching sessions"}`,
+			resetFilters: "Reset filters",
+			titleMatch: "Title match",
+			continuedFrom: (device: string) => `From ${device}`,
+			countShort: (count: number) => `${formatNumber(count)} ${count === 1 ? "msg" : "msgs"}`,
+			today: "Today",
+			yesterday: "Yesterday",
+			rowLabel: (title: string, device: string, when: string, count: number, status: string, linked: string) =>
+				[title, device, when, `${formatNumber(count)} ${count === 1 ? "message" : "messages"}`, status, linked]
+					.filter(Boolean)
+					.join(", "),
 		},
 		"zh-Hans": {
 			ownerOnly: "仅所有者可以阅读档案。",
@@ -139,6 +156,19 @@ export const words = chronicle.messages(
 			confirmSource: (device: string, session: string) => `来源：本机（${device}） · 会话 ${session}`,
 			stale: "读取页面后档案有变化，未执行操作。请核对最新内容后重试。",
 			expired: "档案有变化，原确认已取消。请核对最新内容。",
+			locale: "zh-Hans",
+			allShort: "全部",
+			showRetention: "显示收录状态",
+			matchedCount: (count: number, more: boolean) =>
+				more ? `已加载 ${formatNumber(count)}+ 个匹配会话` : `${formatNumber(count)} 个匹配会话`,
+			resetFilters: "重置筛选",
+			titleMatch: "标题命中",
+			continuedFrom: (device: string) => `接自 ${device}`,
+			countShort: (count: number) => `${formatNumber(count)} 条`,
+			today: "今天",
+			yesterday: "昨天",
+			rowLabel: (title: string, device: string, when: string, count: number, status: string, linked: string) =>
+				[title, device, when, `${formatNumber(count)} 条消息`, status, linked].filter(Boolean).join("，"),
 		},
 	},
 	"reader",
@@ -170,6 +200,8 @@ export const Listing = web.pageSlot<Listed | undefined>("browse-listing", { init
 
 /** 在本页删除的会话。删除不可撤销，迟到的读取结果据此排除，页面关闭后清空。 */
 export const Removed = web.pageSlot<readonly string[]>("browse-removed", { initial: [] });
+/** 列表是否展示收录状态。默认关闭，仅保存在当前页面会话中。 */
+export const ShowRetention = web.pageSlot<boolean>("browse-show-retention", { initial: false });
 export const archiveKey = ({ device, session }: { readonly device: string; readonly session: string }) => `${device}~${session}`;
 /** 只有 Homes 会确认永久状态，旧传输没有永久标记。 */
 export const isConfirmed = (info: RetentionInfo) => info.sync === "confirmed" && info.transport === "homes";

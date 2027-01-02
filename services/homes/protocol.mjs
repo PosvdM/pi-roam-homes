@@ -9,6 +9,7 @@ const uuid = "[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}";
 const sessionPattern = new RegExp(`^${uuid}$`);
 const topicPattern = new RegExp(`^([a-z0-9][a-z0-9_-]{0,39})/${uuid}$`);
 const idPattern = /^[a-z0-9][a-z0-9_-]{0,39}\/[A-Za-z0-9_-]{1,64}$/;
+const revisionPattern = /^[a-f0-9]{32}\.[a-f0-9]{32}$/;
 const actions = new Set(["received", "reply", "decline", "ready", "release", "take", "return", "cancel"]);
 
 const codes = {
@@ -66,27 +67,42 @@ function time(value) {
 	return value;
 }
 
+/** 对话编号和其中的条目位置。 */
+function parseBranch({ conversation, entry }) {
+	need(Number.isSafeInteger(entry) && entry >= 0, "对话位置格式错误");
+	return { conversation: text(conversation, 100, "对话编号格式错误"), entry };
+}
+function parsePoint(input) {
+	const value = fields(input, ["session", "conversation", "entry"]);
+	need(typeof value.session === "string" && sessionPattern.test(value.session), "会话 ID 格式错误");
+	need(value.entry !== 0, "对话位置格式错误");
+	return { session: value.session, ...parseBranch(value) };
+}
+
 function parseArchive(input) {
 	if (input?.kind === "forget") {
 		const { session } = fields(input, ["kind", "session"]);
 		need(typeof session === "string" && sessionPattern.test(session), "会话 ID 格式错误");
 		return { kind: "forget", session };
 	}
-	const { kind, session, conversation, title, messages } = fields(
+	const { kind, session, conversation, parent, title, messages } = fields(
 		input,
 		["kind", "session", "conversation", "messages"],
-		["title"],
+		["parent", "title"],
 	);
 	need(kind === "page", "归档类型错误");
 	need(typeof session === "string" && sessionPattern.test(session), "会话 ID 格式错误");
 	need(title === undefined || typeof title === "string", "会话题名格式错误");
 	const named = title?.replace(/[\p{Cc}\s]+/gu, " ").trim();
 	need(named === undefined || (named.length >= 1 && named.length <= 1000), "会话题名为空或过长");
+	const branch = parent === undefined ? undefined : parseBranch(fields(parent, ["conversation", "entry"]));
+	need(branch?.conversation !== conversation, "父对话不能是对话自身");
 	need(Array.isArray(messages) && messages.length >= 1 && messages.length <= 64, "每批应有 1 至 64 条消息");
 	return {
 		kind,
 		session,
 		conversation: text(conversation, 100, "对话编号格式错误"),
+		...(branch ? { parent: branch } : {}),
 		...(named === undefined ? {} : { title: named }),
 		messages: messages.map((message) => {
 			const { entry, at, role, text } = fields(message, ["entry", "at", "role", "text"]);
@@ -104,15 +120,40 @@ function parseChecklist(input) {
 	return Object.fromEntries(names.map((name) => [name, text(value[name], 512, "交接核对项为空或过长")]));
 }
 
+function parsePermit(input) {
+	const { consent, grant } = fields(input, ["consent", "grant"]);
+	need(
+		[consent, grant].every((id) => typeof id === "string" && idPattern.test(id)),
+		"授权策略编号格式错误",
+	);
+	return { consent, grant };
+}
+
 function parseMail(input) {
 	const step = input?.kind === "step";
-	const value = step
-		? fields(input, ["kind", "at", "to", "text", "letter", "parent", "action"], ["checklist"])
-		: fields(input, ["kind", "at", "to", "text"], ["checklist", "topic", "title"]);
+	const policy = input?.kind === "handoffPolicy";
+	const value = policy
+		? fields(input, ["kind", "at", "to", "send", "receive"], ["revision"])
+		: step
+			? fields(input, ["kind", "at", "to", "text", "letter", "parent", "action"], ["checklist", "point"])
+			: fields(input, ["kind", "at", "to", "text"], ["checklist", "topic", "title", "permit", "point"]);
 	try {
 		checkDevice(value.to);
 	} catch {
 		throw new Refusal(400, "收件设备名格式错误");
+	}
+	if (policy) {
+		const { send, receive, revision } = value;
+		need(typeof send === "boolean" && typeof receive === "boolean", "策略开关必须为布尔值");
+		need(revision === undefined || (typeof revision === "string" && revisionPattern.test(revision)), "登记版本格式错误");
+		return {
+			kind: "handoffPolicy",
+			at: time(value.at),
+			to: value.to,
+			send,
+			receive,
+			...(revision === undefined ? {} : { revision }),
+		};
 	}
 	const common = { kind: value.kind, at: time(value.at), to: value.to };
 	const checklist = value.checklist === undefined ? {} : { checklist: parseChecklist(value.checklist) };
@@ -124,9 +165,11 @@ function parseMail(input) {
 			"信件编号格式错误",
 		);
 		need(!["ready", "release", "take"].includes(action) || value.checklist, "交接步骤缺少核对项");
+		need(value.point === undefined || action === "take", "只有接手步骤可以带对话位置");
+		const point = value.point === undefined ? {} : { point: parsePoint(value.point) };
 		if (action === "received") need(typeof value.text === "string" && value.text.length <= 6000, "正文过长或格式错误");
 		else text(value.text, 6000, "正文为空或过长");
-		return { ...common, letter, parent, action, text: value.text, ...checklist };
+		return { ...common, letter, parent, action, text: value.text, ...checklist, ...point };
 	}
 	const { kind, topic, title } = value;
 	need(kind === "message" || kind === "help" || kind === "handoff", "信件类型错误");
@@ -136,11 +179,15 @@ function parseMail(input) {
 		need(typeof topic === "string" && topicPattern.test(topic), "主题编号格式错误");
 		text(title, 80, "主题名为空或过长");
 	}
+	const { permit, point } = value;
+	need((permit === undefined) === (point === undefined), "授权和对话位置必须同时提供");
+	need(permit === undefined || (kind === "handoff" && topic !== undefined), "自动交接必须是带主题的交接信");
 	return {
 		...common,
 		text: text(value.text, 6000, "正文为空或过长"),
 		...checklist,
 		...(topic === undefined ? {} : { topic, title }),
+		...(permit === undefined ? {} : { permit: parsePermit(permit), point: parsePoint(point) }),
 	};
 }
 

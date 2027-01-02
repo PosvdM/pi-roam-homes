@@ -117,6 +117,7 @@ test("正式服务端：手动永久收录，取消删除不改动，确认删�
 
 	await p.list();
 	await p.setLocale("zh-Hans");
+	await p.setShowStatus(true);
 	await p.has(p.rowOf(OWN, session), "尚未永久收录");
 	await p.read(OWN, session);
 	await p.has("[data-chronicle-messages]", reply);
@@ -141,6 +142,7 @@ test("正式服务端：手动永久收录，取消删除不改动，确认删�
 	await p.has('[data-chronicle-retention="permanent"]', "永久收录 · 仅在本机记录");
 	assert.equal((await detail()).retention.phase, "permanent");
 	await p.list();
+	await p.setShowStatus(true);
 	await p.has(p.rowOf(OWN, session), "· 永久收录");
 	await p.read(OWN, session);
 	await p.shown('[data-chronicle-retention="permanent"]');
@@ -250,6 +252,7 @@ test("正式服务端：已激活的 Homes 确认后，来源设备和其他设�
 	}, "等待另一设备取得永久标记");
 	await other.list();
 	await other.setLocale("zh-Hans");
+	await other.setShowStatus(true);
 	await other.has(other.rowOf(OWN, SHARED_SESSION_ID), "· 永久收录");
 	assert.match(await other.textOf(other.rowOf(PEER, SHARED_SESSION_ID)), /· 尚未永久收录/);
 	await other.read(OWN, SHARED_SESSION_ID);
@@ -287,6 +290,7 @@ test("正式服务端：重启前已决定移除的档案显示为等待移除�
 	assert.deepEqual([retention.phase, retention.local, retention.sync], ["removing", true, "unknown"]);
 	await p.list();
 	await p.setLocale("zh-Hans");
+	await p.setShowStatus(true);
 	await p.has(p.rowOf(OWN, session), "· 等待移除");
 	await p.read(OWN, session);
 	await p.has("[data-chronicle-messages]", text);

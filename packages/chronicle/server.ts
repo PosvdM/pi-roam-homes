@@ -156,6 +156,7 @@ export default defineFacet((host) => {
 			};
 		},
 		{
+			accepts: { 2: { methods: { append: { args: (batch) => batch } } } },
 			admit: (_, principal) =>
 				constant(principal.kind === "worker" ? allow({ session: principal.session }) : deny("只接受本会话工作进程的消息")),
 		},
@@ -183,7 +184,7 @@ export default defineFacet((host) => {
 		},
 	);
 	thingServer(host, Archive, {
-		accepts: { 2: {} },
+		accepts: { 2: {}, 3: {} },
 		implement: ({ caller, self }) => {
 			const check = gate(caller, self);
 			const runtime = self.registry(ServerRuntime);
@@ -317,11 +318,17 @@ export default defineFacet((host) => {
 					const allowed = await reader(ctx);
 					return current().read(args, agent, allowed);
 				},
+				path: async (args, ctx) => {
+					await check(ctx, true);
+					const allowed = await reader(ctx);
+					return current().path(args, agent, allowed);
+				},
 			};
 		},
 	});
 	// 浏览与收录管理各有独立权限，仅允许实例所有者访问，与代理检索权限无关。
 	thingServer(host, Browse, {
+		accepts: { 1: {} },
 		implement: ({ caller, self }) => {
 			const check = gate(caller, self);
 			const persons = self.get(RolePersons, { workspace: PI_WORKSPACE }).persons;
@@ -351,6 +358,16 @@ export default defineFacet((host) => {
 					if (args.direction === "around" && args.cursor === undefined) throw invalid("args", "定位消息时必须提供游标");
 					if (!library) return { ready: false, messages: [], hasBefore: false, hasAfter: false };
 					return active().owner.messages(args, by);
+				},
+				branch: async (args, ctx) => {
+					const by = await access(ctx);
+					if (args.direction === "around" && args.cursor === undefined) throw invalid("args", "定位消息时必须提供游标");
+					if (!library) return { ready: false, messages: [], hasBefore: false, hasAfter: false, path: [], complete: false };
+					return active().owner.branch(args, by);
+				},
+				connections: async (args, ctx) => {
+					await access(ctx);
+					return library ? active().owner.connections(args) : { links: [] };
 				},
 			};
 		},

@@ -2,7 +2,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { forbidden, invalid } from "@earendil-works/pi-roam/v1";
 import type { RetentionSettings, Transport } from "./contract.ts";
 import type { Library } from "./library.ts";
-import type { CurateResult, CurateTarget, MessagesQuery, RetentionInfo, SessionsQuery } from "./page-kind.ts";
+import type {
+	BranchQuery,
+	ConnectionsQuery,
+	CurateResult,
+	CurateTarget,
+	MessagesQuery,
+	RetentionInfo,
+	SessionsQuery,
+} from "./page-kind.ts";
 import type { RetentionLink } from "./retention-link.ts";
 import type { Retention } from "./retention-store.ts";
 
@@ -79,6 +87,16 @@ export class RetentionOwner {
 		const page = this.#library.messages(args);
 		if (page.messages.length) page.retention = this.#detail(args.device, args.session, access);
 		return page;
+	}
+
+	branch(args: BranchQuery, access: Access) {
+		const page = this.#library.branch(args);
+		if (page.messages.length) page.retention = this.#detail(args.device, args.session, access);
+		return page;
+	}
+
+	connections(args: ConnectionsQuery) {
+		return this.#library.connections(args);
 	}
 
 	/** 本机库只由当前实例写入。从读详情版本到完成本机事务之间不能让出线程。 */

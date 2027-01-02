@@ -332,12 +332,22 @@ export async function attachBrowseHelper(page, { viewport = DESKTOP } = {}) {
 		}
 	};
 
-	/** 通过设备下拉框筛选设备（空串表示全部设备）。 */
+	/** 通过设备直选按钮筛选设备（空串表示全部设备）。 */
 	const pickDevice = async (device) => {
-		await b.click("[data-chronicle-browse-device] button");
-		const opt = `[data-pick-option="${device}"]`;
-		await b.wait(`document.querySelector(${JSON.stringify(opt)})?.checkVisibility()`);
-		await b.click(opt);
+		const chip = `[data-chronicle-browse-device] [data-chronicle-device=${JSON.stringify(device)}]`;
+		await b.wait(`document.querySelector(${JSON.stringify(chip)})?.checkVisibility()`);
+		await b.click(chip);
+	};
+
+	/** 切换列表顶部的“显示收录状态”开关。 */
+	const setShowStatus = async (wanted) => {
+		const selector = "[data-chronicle-status-toggle]";
+		await b.wait(`document.querySelector(${JSON.stringify(selector)})?.checkVisibility()`);
+		const current = await b.evaluate(`Boolean(document.querySelector(${JSON.stringify(selector)})?.checked)`);
+		if (current !== wanted) {
+			await b.click(selector);
+			await b.wait(`Boolean(document.querySelector(${JSON.stringify(selector)})?.checked) === ${Boolean(wanted)}`);
+		}
 	};
 
 	let initialLocale;
@@ -414,6 +424,7 @@ export async function attachBrowseHelper(page, { viewport = DESKTOP } = {}) {
 		clickBrowseEntry,
 		replaceInput,
 		pickDevice,
+		setShowStatus,
 		setLocale,
 		fitsViewport,
 		noUnexpectedModal,

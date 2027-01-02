@@ -62,11 +62,14 @@ async function readJson(request) {
 		throw new Refusal(400, "请求体不是有效的 JSON");
 	}
 }
-function afterOf(query) {
-	const value = /^after=(\d{1,16})$/.exec(query)?.[1];
-	const after = Number(value);
-	if (value === undefined || !Number.isSafeInteger(after)) throw new Refusal(400, "同步游标格式错误");
-	return after;
+/** continuity 放在查询参数中。旧版服务会以 400 拒绝，不会忽略它而让客户端漏收。 */
+function cursorOf(query, channel) {
+	const found = /^after=(\d{1,16})(?:&continuity=(\d{1,16}))?$/.exec(query);
+	const after = Number(found?.[1]);
+	const continuity = found?.[2] === undefined ? undefined : Number(found[2]);
+	const supported = continuity === undefined || ((channel === "chronicle" || channel === "courier") && continuity <= after);
+	if (!found || !Number.isSafeInteger(after) || !supported) throw new Refusal(400, "同步游标格式错误");
+	return { after, continuity };
 }
 /** 日志只记录错误代码。错误消息和堆栈可能带有请求内容。 */
 function report(error) {
@@ -134,6 +137,8 @@ class Homes {
 		const checkpoint = channel && (method === "GET" || method === "POST") ? parseCheckpoint(proof) : undefined;
 		// 成功和出错时都原样返回，客户端据此确认反向代理没有丢弃或改写该请求头。
 		if (checkpoint) response.setHeader("x-homes-checkpoint", String(proof));
+		// 客户端据此区分旧版服务不认识新字段和当前服务拒绝内容。
+		if (channel === "chronicle" || channel === "courier") response.setHeader("x-homes-continuity", "1");
 		this.#spend(grant);
 		this.#saw(device);
 		if (method !== "GET" && !(channel && method === "POST")) throw new Refusal(405, "请求方法不受支持");
@@ -143,18 +148,21 @@ class Homes {
 		}
 		if (channel && method === "GET") {
 			if (rest.length) throw new Refusal(400, "同步游标格式错误");
-			return this.#store.changes(device, channel, afterOf(query ?? "after=0"), checkpoint);
+			const { after, continuity } = cursorOf(query ?? "after=0", channel);
+			return this.#store.changes(device, channel, after, checkpoint, continuity);
 		}
 		if (query !== undefined) throw new Refusal(400, "该接口不接受查询参数");
 		if (!channel) {
 			const presence = this.#presence(device);
 			response.setHeader("x-homes-tasks", "1");
+			response.setHeader("x-homes-continuity", "1");
 			if (this.#store.retention) response.setHeader("x-homes-retention", "1");
 			return presence;
 		}
 		const submission = parseSubmission(channel, await readJson(request));
-		const { receipt, audience } = this.#store.submit(grant, channel, submission, checkpoint);
+		const { receipt, audience, linked } = this.#store.submit(grant, channel, submission, checkpoint);
 		if (audience) this.#wake(channel, audience);
+		if (linked) this.#wake("chronicle", linked);
 		return receipt;
 	}
 	#presence(self) {
@@ -162,10 +170,11 @@ class Homes {
 		const now = Date.now();
 		return this.#store
 			.devices()
-			.map(({ name, seen }) => ({
+			.map(({ name, seen, version }) => ({
 				device: name,
 				online: online.has(name),
 				lastSeen: online.has(name) ? now : Math.max(seen, this.#seen.get(name)?.at ?? 0),
+				registration: version,
 			}))
 			.sort((a, b) => Number(b.device === self) - Number(a.device === self));
 	}

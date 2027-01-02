@@ -56,7 +56,17 @@ export const SPECIAL_ZH_TERM = "星港校验";
 export const SPECIAL_SEARCH_ENTRY_1 = `启动参数：--port 8080，字面量 ${SPECIAL_META_TERM}（干扰项 aabccdd），中文验证：${SPECIAL_ZH_TERM}。`;
 export const SPECIAL_SEARCH_ENTRY_2 = "已确认 2026-12-31 版本 pi-roam 的 --port 参数无误。";
 
-/** 额外分页样本数：7 + 48 = 55 个会话，大于列表单页上限 50 条。 */
+/** 通用附件前缀 + Markdown 预览样本、有意义附件名样本、纯附件标题样本。 */
+export const ATTACHMENT_GENERIC_SESSION_ID = "77777777-7777-4777-8777-777777777701";
+export const ATTACHMENT_GENERIC_TITLE = "@image.png 截图排查记录";
+export const ATTACHMENT_GENERIC_RAW_PREVIEW = "**已核对** `sync.ts` 中的 [配置文档](https://example.invalid/doc)，无遗漏。";
+export const ATTACHMENT_GENERIC_CLEAN_PREVIEW = "已核对 sync.ts 中的 配置文档，无遗漏。";
+export const ATTACHMENT_MEANINGFUL_SESSION_ID = "77777777-7777-4777-8777-777777777702";
+export const ATTACHMENT_MEANINGFUL_TITLE = "@architecture.png 系统边界评审";
+export const ATTACHMENT_ONLY_SESSION_ID = "77777777-7777-4777-8777-777777777703";
+export const ATTACHMENT_ONLY_TITLE = "@image.png";
+
+/** 额外分页样本数：10 + 48 = 58 个会话，大于列表单页上限 50 条。 */
 export const EXTRA_SESSIONS_COUNT = 48;
 export const OLDEST_SESSION_ID = `88888888-8888-4888-8888-8888888888${String(EXTRA_SESSIONS_COUNT).padStart(2, "0")}`;
 export const OLDEST_SESSION_TITLE = `历史归档会话-${String(EXTRA_SESSIONS_COUNT).padStart(2, "0")}`;
@@ -301,23 +311,47 @@ export async function startSeededHomes(rootDir, trapOrigin, { retention = false 
 		],
 	});
 
-	// 7. 补充 48 个历史会话，使总会话数达到 55（超过单页 50 条上限）以验证列表分页
+	// 6.5 附件前缀与 Markdown 预览净化样本
+	await submitPage(server.url, tokens["desk-alpha"], "attachment-generic-1", {
+		kind: "page",
+		session: ATTACHMENT_GENERIC_SESSION_ID,
+		conversation: "conv-att-1",
+		title: ATTACHMENT_GENERIC_TITLE,
+		messages: [{ entry: 1, at: BASE_TIME + 54_000, role: "assistant", text: ATTACHMENT_GENERIC_RAW_PREVIEW }],
+	});
+	await submitPage(server.url, tokens["laptop-beta"], "attachment-meaningful-1", {
+		kind: "page",
+		session: ATTACHMENT_MEANINGFUL_SESSION_ID,
+		conversation: "conv-att-2",
+		title: ATTACHMENT_MEANINGFUL_TITLE,
+		messages: [{ entry: 1, at: BASE_TIME + 53_000, role: "user", text: "架构边界评审结论已归档。" }],
+	});
+	await submitPage(server.url, tokens["studio-gamma"], "attachment-only-1", {
+		kind: "page",
+		session: ATTACHMENT_ONLY_SESSION_ID,
+		conversation: "conv-att-3",
+		title: ATTACHMENT_ONLY_TITLE,
+		messages: [{ entry: 1, at: BASE_TIME + 52_000, role: "user", text: "仅含图片附件标题的回归样本。" }],
+	});
+
+	// 7. 补充 48 个历史会话（跨两天分布），使总会话数达到 58（超过单页 50 条上限）以验证日期分组与列表分页
 	for (let i = 1; i <= EXTRA_SESSIONS_COUNT; i++) {
 		const device = FICTIONAL_DEVICES[(i - 1) % FICTIONAL_DEVICES.length];
 		const suffix = String(i).padStart(2, "0");
+		const dayShift = i <= 5 ? 0 : 24 * 60 * 60 * 1000;
 		await submitPage(server.url, tokens[device], `extra-${suffix}`, {
 			kind: "page",
 			session: `88888888-8888-4888-8888-8888888888${suffix}`,
 			conversation: "conv-hist",
 			title: `历史归档会话-${suffix}`,
-			messages: [{ entry: 1, at: BASE_TIME - i * 10_000, role: "user", text: `历史归档条目 #${suffix}` }],
+			messages: [{ entry: 1, at: BASE_TIME - dayShift - i * 10_000, role: "user", text: `历史归档条目 #${suffix}` }],
 		});
 	}
 
 	return {
 		url: server.url,
 		tokens,
-		totalSessions: 7 + EXTRA_SESSIONS_COUNT,
+		totalSessions: 10 + EXTRA_SESSIONS_COUNT,
 		close: () => server.close(),
 	};
 }

@@ -1,6 +1,7 @@
 import {
 	arr,
 	bool,
+	evolve,
 	int,
 	method,
 	nul,
@@ -30,25 +31,29 @@ export const Message = obj({
 // 主对话第一条输入的开头。没有 `author` 的输入不收录，如插件和其他代理的消息。只用于检查会话名称的来源，不写入档案。
 export const Opening = obj({ text: str({ min: 1, max: 200 }), author: opt(PersonId) });
 export type Opening = Static<typeof Opening>;
-export const Batch = obj({
+const batch = {
 	conversation,
 	after: counter,
 	through: counter,
 	messages: arr(Message, { max: 64 }),
 	openings: opt(arr(Opening, { max: 2 })),
-});
+};
+/** `parent` 是此对话的分叉点，只含编号。父对话中编号更大的条目不属于此分支。 */
+export const Batch = obj({ ...batch, parent: opt(obj({ conversation, entry: counter })) });
 export type Batch = Static<typeof Batch>;
 /** 与 Roam 用第一条输入命名会话的规则一致：控制字符和连续空白替换为一个空格。 */
 export const oneLine = (text: string) => text.replace(/[\s\p{Cc}]+/gu, " ").trim();
 const cursor = union([counter, nul()]);
 // 会话 ID 取自服务端校验的工作进程身份，不能由上报方指定。
-export const Feed = chronicle.remote("feed", {
+const FeedV2 = chronicle.remote("feed", {
 	version: 2,
 	params: {},
 	hostAddress: () => Server(),
 	admission: obj({ session: SessionId }),
-	methods: { cursor: method(obj({ conversation }), cursor), append: method(Batch, cursor) },
+	methods: { cursor: method(obj({ conversation }), cursor), append: method(obj(batch), cursor) },
 });
+/** 第 3 版的批次附带分支来源。服务端注册时须写明接受第 2 版，升级前启动的工作进程才能继续上报。 */
+export const Feed = evolve(FeedV2, (e) => e.args("append", Batch));
 
 const surveyFrom = obj({ after: counter, since: counter });
 /**

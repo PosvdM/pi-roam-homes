@@ -3,6 +3,14 @@ import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { checkDevice } from "../../packages/core/device.ts";
+import {
+	closePolicies,
+	continuationsOf,
+	ensureContinuity,
+	refusePolicy,
+	requireHandoff,
+	withoutContinuity,
+} from "./continuity.mjs";
 import { originOf, Refusal } from "./protocol.mjs";
 import { readRetentionSnapshot, retentionVersion } from "./retention-backup.mjs";
 import { readCutover, requireArchived } from "./retention-store.mjs";
@@ -38,6 +46,17 @@ const stored = (row) => ({
 	seq: row.seq,
 });
 
+/**
+ * 来源设备可能在服务端升级前后各提交一次，只有一次带 parent。两次正文相同时视为同一页。
+ * @param {string|null} prior
+ */
+function samePage(prior, data) {
+	if (data.kind !== "page" || prior === null) return false;
+	const { parent, ...rest } = JSON.parse(prior);
+	const { parent: next, ...page } = data;
+	return (!parent || !next) && JSON.stringify(rest) === JSON.stringify(page);
+}
+
 /** 每个进程可各开一个连接。登记和撤销写入同一个库，运行中的服务在下次认证时即按新状态处理。 */
 export class Store {
 	#db;
@@ -62,6 +81,7 @@ export class Store {
 						this.retention = true;
 					}
 					ensureTaskIndexes(db);
+					ensureContinuity(db);
 					return;
 				}
 				if (found !== 0) throw new Error("数据库版本不受支持");
@@ -77,6 +97,7 @@ export class Store {
    CREATE TABLE forgotten (device TEXT,session TEXT,PRIMARY KEY(device,session)) STRICT;
    PRAGMA user_version=${version};`);
 				ensureTaskIndexes(db);
+				ensureContinuity(db);
 			});
 		} catch (error) {
 			db.close();
@@ -90,13 +111,17 @@ export class Store {
 		transaction(this.#db, "BEGIN IMMEDIATE", () => {
 			if (this.active(device)) throw new Error("设备已登记，更换令牌前请先撤销");
 			this.#db.prepare("INSERT OR REPLACE INTO devices VALUES (?,?,0)").run(device, tokenHash(token));
+			closePolicies(this.#db);
 		});
 		return token;
 	}
-	/** 历史记录和禁录标记仍保留。重复撤销没有影响。 @param {string} device */
+	/** 历史记录和禁录标记仍保留，与该设备有关的自动交接授权一并关闭。重复撤销没有影响。 @param {string} device */
 	revoke(device) {
 		checkDevice(device);
-		if (!this.#db.prepare("UPDATE devices SET token=NULL WHERE name=?").run(device).changes) throw new Error("找不到该设备");
+		transaction(this.#db, "BEGIN IMMEDIATE", () => {
+			if (!this.#db.prepare("UPDATE devices SET token=NULL WHERE name=?").run(device).changes) throw new Error("找不到该设备");
+			closePolicies(this.#db);
+		});
 	}
 	/** @param {string} device */
 	active(device) {
@@ -123,7 +148,11 @@ export class Store {
 		this.#db.prepare("UPDATE devices SET seen=max(seen,?) WHERE name=?").run(at, device);
 	}
 	devices() {
-		return this.#db.prepare("SELECT name,seen FROM devices WHERE token IS NOT NULL ORDER BY name").all();
+		return this.#db
+			.prepare(
+				"SELECT name,seen,version FROM devices JOIN registrations ON registrations.device=name WHERE token IS NOT NULL ORDER BY name",
+			)
+			.all();
 	}
 
 	/** @param {number} seq @returns {string} 没有该位置时为空，seq 为 0 时也是如此。 */
@@ -139,7 +168,7 @@ export class Store {
 	 * 身份在写入事务内重新核对，请求体上传期间撤销的设备不能写入。
 	 * 水位先于其他条件核对：恢复旧库后可能缺少原信等记录，据此拒绝会使客户端误删待发内容。
 	 * @param {string} grant @param {Channel} channel @param {{key:string,data:any}} submission @param {Checkpoint} checkpoint
-	 * @returns {{receipt:{id:string,seq:number,anchor:string},audience?:string[]|"all"}} 幂等重试没有 audience。
+	 * @returns {{receipt:{id:string,seq:number,anchor:string},audience?:string[]|"all",linked?:string[]}} 幂等重试没有 audience。linked 是接续关系有变化的设备。
 	 */
 	submit(grant, channel, { key, data }, checkpoint) {
 		const json = JSON.stringify(data);
@@ -153,11 +182,14 @@ export class Store {
 				.prepare("SELECT seq,anchor,data FROM updates WHERE channel=? AND device=? AND key=?")
 				.get(channel, device, key);
 			if (prior) {
-				if (prior.data !== json) throw new Refusal(409, "幂等键已用于其他内容");
+				if (prior.data !== json && !samePage(prior.data, data)) throw new Refusal(409, "幂等键已用于其他内容");
 				return { receipt: { id, seq: prior.seq, anchor: prior.anchor } };
 			}
-			if (channel === "courier") this.#mail(device, data);
-			else if (channel === "tasks")
+			if (channel === "courier") {
+				this.#mail(device, data);
+				const refusal = data.kind === "handoffPolicy" && refusePolicy(this.#db, device, data);
+				if (refusal) return { refusal };
+			} else if (channel === "tasks")
 				validateTaskUpdate({
 					db: this.#db,
 					active: (name) => this.active(name),
@@ -188,8 +220,10 @@ export class Store {
 					refAction,
 				);
 			const audience = channel === "chronicle" || channel === "retention" ? /** @type {const} */ ("all") : [device, data.to];
-			return { receipt: { id, seq: Number(lastInsertRowid), anchor }, audience };
+			const linked = data.action === "take" && data.point ? [device, data.to] : undefined;
+			return { receipt: { id, seq: Number(lastInsertRowid), anchor }, audience, linked };
 		});
+		if (result.refusal) throw result.refusal;
 		if (data.kind === "forget" && result.audience) {
 			this.#scrub = true;
 			this.scrub();
@@ -209,6 +243,11 @@ export class Store {
 			return;
 		}
 		if (data.to === device) throw new Refusal(400, "不能给本设备发信");
+		if (data.kind === "handoffPolicy") {
+			if (data.send || data.receive ? !this.active(data.to) : !this.known(data.to))
+				throw new Refusal(403, "对方设备未登记或已撤销");
+			return;
+		}
 		if (!this.active(data.to)) throw new Refusal(403, "收件设备未登记或已撤销");
 		// 能收到主题来信的设备都由已有成员邀请，因此收件记录就是成员名单。
 		if (
@@ -217,12 +256,15 @@ export class Store {
 			!this.#db.prepare("SELECT 1 FROM updates WHERE channel='courier' AND topic=? AND recipient=?").get(data.topic, device)
 		)
 			throw new Refusal(403, "设备未加入该主题");
+		requireHandoff(this.#db, { sender: device, recipient: data.to, permit: data.permit, topic: data.topic });
 	}
-	#step(device, { letter, parent, action, to }) {
+	#step(device, { letter, parent, action, to, point }) {
 		const slash = letter.indexOf("/");
 		const sender = letter.slice(0, slash);
 		const original = this.#db
-			.prepare("SELECT kind,recipient FROM updates WHERE channel='courier' AND device=? AND key=? AND kind<>'step'")
+			.prepare(
+				"SELECT kind,recipient,data FROM updates WHERE channel='courier' AND device=? AND key=? AND kind NOT IN ('step','handoffPolicy')",
+			)
 			.get(sender, letter.slice(slash + 1));
 		// 信件不存在与无权访问的结果相同，不向第三方透露信件是否存在。
 		if (!original || (device !== sender && device !== original.recipient)) throw new Refusal(403, "找不到原信或无权处理");
@@ -252,10 +294,18 @@ export class Store {
 		};
 		const expected = action === "release" ? ready : action === "take" || action === "return" ? release : letter;
 		if (!allowed[action] || parent !== expected) throw new Refusal(409, "信件状态已变化，不能执行该步骤");
+		// 退回、拒绝和取消不核对授权，撤权后仍可结束交接。
+		if (!handoff || !["ready", "release", "take"].includes(action)) return;
+		const { permit, topic } = JSON.parse(original.data);
+		if (action === "take" && Boolean(permit) !== Boolean(point)) throw new Refusal(400, "接手步骤与原信的交接方式不符");
+		requireHandoff(this.#db, { sender, recipient: original.recipient, permit, topic, letter, action });
 	}
 
-	/** @param {string} device @param {Channel} channel @param {number} after @param {Checkpoint} checkpoint */
-	changes(device, channel, after, checkpoint) {
+	/**
+	 * @param {string} device @param {Channel} channel @param {number} after @param {Checkpoint} checkpoint
+	 * @param {number} [continuity] 客户端声明支持自动交接和接续关系时，为它按新协议处理到的位置。
+	 */
+	changes(device, channel, after, checkpoint, continuity) {
 		if (after > checkpoint.seq) throw new Refusal(400, "同步游标超出已知水位");
 		return transaction(this.#db, "BEGIN", () => {
 			this.#verify(checkpoint);
@@ -263,8 +313,8 @@ export class Store {
 			const page = (items, through, more) => ({ items, through, anchor: this.#anchor(through), more });
 			const rows = this.#db
 				.prepare(
-					`SELECT seq,device,key,data FROM updates WHERE channel=? AND seq>? AND data IS NOT NULL
-     AND (channel IN ('chronicle','retention') OR device=? OR recipient=?) ORDER BY seq`,
+					`SELECT seq,device,key,data FROM updates AS u WHERE channel=? AND seq>? AND data IS NOT NULL
+     AND (channel IN ('chronicle','retention') OR device=? OR recipient=?)${continuity === undefined ? ` AND ${withoutContinuity}` : ""} ORDER BY seq`,
 				)
 				.iterate(channel, after, device, device);
 			const items = [];
@@ -274,7 +324,8 @@ export class Store {
 				if (items.length && (items.length >= pageItems || bytes > pageBytes)) return page(items, items.at(-1).seq, true);
 				items.push(stored(row));
 			}
-			return page(items, last, false);
+			const links = channel === "chronicle" && continuity !== undefined ? continuationsOf(this.#db, device, continuity) : undefined;
+			return { ...page(items, last, false), ...(links ? { links } : {}) };
 		});
 	}
 	/**
