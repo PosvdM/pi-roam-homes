@@ -960,6 +960,7 @@ test("真实 Roam：归档不移除档案，彻底删除后才移除，且不阻
 	await eventually(() => /还原/.test(box.runner.problem));
 	assert.equal(box.library.retention.entry(two).phase, "active");
 	await things((api, root) => api.endRestore({ restore }, root));
+	box.skip(601_000);
 	box.runner.wake();
 	await eventually(() => box.library.retention.entry(two) === undefined);
 	assert.equal(box.runner.problem, "");
