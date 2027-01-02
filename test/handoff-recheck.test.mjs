@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { subscribe } from "node:diagnostics_channel";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -17,6 +18,12 @@ const checklist = { authorization: "演示", progress: "完成", revision: "v1",
 const S = "00000000-0000-4000-8000-000000000001";
 const R = "00000000-0000-4000-8000-000000000002";
 const point = (session, entry) => ({ session, conversation: "1", entry });
+
+/** Hub 只报告无法连接。记下最近一次网络错误的原因，断言失败时一并显示。 */
+let cause = "";
+subscribe("undici:request:error", ({ request, error }) => {
+	cause = `${request.method} ${request.path}：${error.code ?? ""} ${error.message}`;
+});
 
 /** 真实的 Homes 服务和 Hub。laptop 经转发入口连接，down 模拟断线，stripped 模拟反向代理去掉能力响应头。 */
 async function world(t, target = R) {
@@ -71,9 +78,10 @@ async function world(t, target = R) {
 			},
 			/** 同步不抛错，网络可用时须核对结果。 */
 			async sync() {
+				cause = "";
 				await self.hub.sync();
 				if (device === "laptop" && net.down) return;
-				assert.ok(self.hub.live(), self.hub.status().problem);
+				assert.ok(self.hub.live(), `${self.hub.status().problem}${cause}`);
 			},
 			next: (id) => self.box.handoffStatus(id, session).next,
 			/**
