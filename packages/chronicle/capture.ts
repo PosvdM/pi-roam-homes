@@ -392,7 +392,8 @@ async function collect(
 			const transcript = await harness.conversation(id, context);
 			if (transcript === undefined) return true;
 			const range = { after: record.parent?.at ?? 0, last };
-			await upload(feed, transcript, conversation, through, range, opened, context);
+			const parent = record.parent && { conversation: conversationKey(record.parent.conversationId), entry: record.parent.at };
+			await upload(feed, transcript, { conversation, parent }, through, range, opened, context);
 		}
 		if (!lineage || record.parent === undefined) return true;
 		const { conversationId: parent, at } = record.parent;
@@ -444,11 +445,14 @@ async function survey(feed: ActivityReference, harness: Harness, context: Contex
 	await feed.report({ after, since, through, activity: activityOf(times) ?? null }, context);
 }
 
+/** 一个对话及其分叉点。根对话没有分叉点。 */
+type Branch = { readonly conversation: ConversationKey; readonly parent: Batch["parent"] };
+
 /** 从游标 `through` 起逐页上报，每批确认后才继续读取。 */
 async function upload(
 	feed: FeedReference,
 	transcript: Conversation,
-	conversation: ConversationKey,
+	branch: Branch,
 	through: number,
 	range: { readonly after: number; readonly last: EntryId | undefined },
 	opened: () => Promise<Opening[]>,
@@ -466,7 +470,7 @@ async function upload(
 			undefined,
 			context,
 		);
-		if (page.items.length > 0) through = await uploadPage(feed, conversation, through, page.items, await opened(), context);
+		if (page.items.length > 0) through = await uploadPage(feed, branch, through, page.items, await opened(), context);
 		if (page.next === undefined) return;
 	}
 }
@@ -474,7 +478,7 @@ async function upload(
 /** 上报一页并返回新游标。没有可采集消息的页面也上报，使游标越过这些条目。 */
 async function uploadPage(
 	feed: FeedReference,
-	conversation: ConversationKey,
+	{ conversation, parent }: Branch,
 	cursor: number,
 	entries: readonly EntryRecord[],
 	openings: Opening[],
@@ -482,14 +486,15 @@ async function uploadPage(
 ): Promise<number> {
 	// 按编号的最大位数预留批次外层的字节数。
 	const widest = Number.MAX_SAFE_INTEGER;
-	const envelope = jsonBytes({ conversation, after: widest, through: widest, messages: [], openings } satisfies Batch);
+	const fixed = { conversation, ...(parent === undefined ? {} : { parent }), openings };
+	const envelope = jsonBytes({ ...fixed, after: widest, through: widest, messages: [] } satisfies Batch);
 	let after = cursor;
 	let through = cursor;
 	let messages: Message[] = [];
 	let bytes = envelope;
 	const flush = async () => {
 		context.abortSignal?.throwIfAborted();
-		const acknowledged = await feed.append({ conversation, after, through, messages, openings }, context);
+		const acknowledged = await feed.append({ ...fixed, after, through, messages }, context);
 		// 游标冲突或采集被关闭：放弃本页，下次扫描重新取游标。
 		if (acknowledged === null || acknowledged < through) throw STALE;
 		after = acknowledged;

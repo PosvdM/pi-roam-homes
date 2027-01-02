@@ -2,7 +2,7 @@ import { agentTool, defineFacet, withTicks } from "@earendil-works/pi-roam/v1";
 import { chord } from "@earendil-works/pi-roam/v1/worker";
 import { answered, defineTool, thingHarness } from "@earendil-works/pi-roam/v1/worker/harness";
 import { capture } from "./capture.ts";
-import { Archive, Around, Query, Results } from "./contract.ts";
+import { Archive, Around, Path, PathResults, Query, Results } from "./contract.ts";
 
 export default defineFacet((host, self) => {
 	capture(host);
@@ -32,6 +32,16 @@ export default defineFacet((host, self) => {
 					structuredOutputSchema: Results,
 					replay: "safe",
 					execute: async (args, _api, context) => answered(await chord((ctx) => access.read(args, ctx), context)),
+				}),
+				defineTool({
+					name: agentTool(Archive.name, "path"),
+					scope: "main",
+					description:
+						"读取一个分支在截止编号 entry 及之前的原文，新的优先，按先后排列，不含旁支和之后的内容。接手交接时，传入来信给出的设备、会话、对话和编号，可读到交接前的讨论。返回 earlier 时，改用其中的 conversation 和 entry 继续读更早的内容。complete 为 false 表示分支来源不全，不要推测缺少的内容。结果为空表示本机没有对应的档案。",
+					parameters: Path,
+					structuredOutputSchema: PathResults,
+					replay: "safe",
+					execute: async (args, _api, context) => answered(await chord((ctx) => access.path(args, ctx), context)),
 				}),
 			],
 		};

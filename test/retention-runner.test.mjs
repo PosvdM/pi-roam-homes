@@ -960,6 +960,7 @@ test("真实 Roam：归档不移除档案，彻底删除后才移除，且不阻
 	await eventually(() => /还原/.test(box.runner.problem));
 	assert.equal(box.library.retention.entry(two).phase, "active");
 	await things((api, root) => api.endRestore({ restore }, root));
+	box.skip(601_000);
 	box.runner.wake();
 	await eventually(() => box.library.retention.entry(two) === undefined);
 	assert.equal(box.runner.problem, "");
@@ -1059,9 +1060,13 @@ test("真实 Roam：会话先从宿主消失再发出通知，清理重试重复
 	);
 
 	// 到期前再次删除，按新的通知移除。到期后才删除的保留。
+	// 两轮检查的间隔为上一轮用时的 20 倍，宿主或磁盘偶尔停顿时会超过等待上限。
+	// 上一步的结果出现时该轮检查已结束，此时拨快时钟越过间隔，再由通知唤醒运行中的调度器。
+	box.skip(601_000);
 	await change("removeWorkspace", { workspace: live });
 	await eventually(() => entry(live) === undefined);
 	box.now = day(60);
+	box.skip(601_000);
 	await change("removeWorkspace", { workspace: archived });
 	await eventually(() => entry(archived).phase === "unresolved");
 	assert.equal(box.library.search({ query: "灯塔", limit: 30 }).messages.length, 1);

@@ -68,7 +68,7 @@ before(async () => {
 		for (const prefix of ["", "homes-", "homes-fresh-", "homes-edge-", "homes-live-"]) {
 			await cp(built, join(root, `${prefix}${name}`), { recursive: true });
 		}
-		await shortenPoll(join(root, `homes-live-${name}`, "settings.tsx"));
+		await shortenPoll(join(root, `homes-live-${name}`, "core", "sync-status.ts"));
 	}
 	await writeFile(join(root, "homes-chronicle", "server.ts"), mockHomesChronicleServer(traces.homesChronicle, placeFile));
 	await writeFile(join(root, "homes-courier", "server.ts"), mockHomesCourierServer(traces.homesCourier));
@@ -1328,7 +1328,7 @@ test("手机设置页在 Homes 就绪停留期间定期刷新状态，不误报�
 	await waitConfirm('[data-chronicle-global-confirm="archive"]');
 	// 重新聚焦到草稿输入框，验证多轮定期刷新既不关闭行内确认也不抢走焦点。
 	await b.evaluate("document.querySelector('[data-chronicle-session]')?.focus()");
-	// 等待超过 LAG_WARN_MS (700ms)，覆盖多轮 200ms 定期刷新。
+	// 等待超过延迟告警阈值（700 毫秒），覆盖多轮 200 毫秒的定期刷新。
 	await sleep(1000);
 	assert.equal(
 		await b.evaluate("document.querySelector('[data-chronicle-sync-lag]')?.getAttribute('data-chronicle-sync-lag')"),

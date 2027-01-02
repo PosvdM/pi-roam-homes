@@ -11,6 +11,7 @@ import {
 import { type ComponentProps, Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { InlineConfirm } from "../core/settings-ui.tsx";
 import type { Inbox, Overview } from "./contract.ts";
+import { handoffWords } from "./handoff-settings.ts";
 import { courier } from "./plugin.ts";
 import type { TaskAccess, TaskPeer } from "./task-schema.ts";
 import styles from "./web.module.css";
@@ -114,19 +115,24 @@ const basisOf = (access: TaskAccess | undefined, peer: string) => {
 };
 
 type Props = {
+	readonly purpose: "task" | "handoff";
+	readonly writing: Pick<ReturnType<typeof useAction>, "run" | "pending">;
 	readonly manage: NonNullable<ThingSettingsProps<typeof Inbox>["held"]["can"]["manage"]>;
-	/** 每次读到新状态时更换，任务授权随之重新读取。 */
+	/** 每次读到新状态时更换，设备授权随之重新读取。 */
 	readonly overview: Overview;
 	readonly readOnly: boolean;
 	/** 所在的折叠区是否展开。收起时不读取。 */
 	readonly shown: boolean;
 };
 
-/** 按设备设置能否派发和接收任务。开启须确认；关闭立即生效，条件不满足时也可以关闭。 */
-export function TaskSettings({ manage, overview, readOnly, shown }: Props) {
-	const { t } = useMessages(taskWords);
+/** 每种权限使用独立的状态和读写接口。开启须确认；关闭立即生效，条件不满足时也可以关闭。 */
+export function PeerSettings({ purpose, manage, overview, readOnly, shown, writing }: Props) {
+	const task = useMessages(taskWords);
+	const handoff = useMessages(handoffWords);
+	const { t } = purpose === "task" ? task : handoff;
+	const accessMethod = purpose === "task" ? "taskAccess" : "handoffAccess";
+	const policyMethod = purpose === "task" ? "taskPolicy" : "handoffPolicy";
 	const reading = useAction(manage);
-	const writing = useAction(manage);
 	const [access, setAccess] = useState<TaskAccess>();
 	const [readError, setReadError] = useState<string>();
 	const [asked, setAsked] = useState<Asked>();
@@ -143,12 +149,12 @@ export function TaskSettings({ manage, overview, readOnly, shown }: Props) {
 	const read = useCallback(async () => {
 		version.current += 1;
 		const token = version.current;
-		const result = await overlap((ctx) => manage.taskAccess({}, ctx));
+		const result = await overlap((ctx) => manage[accessMethod]({}, ctx));
 		if (version.current !== token) return;
 		if (result.kind === "done") accept(result.value);
 		else setReadError(result.error);
-	}, [manage, overlap, accept]);
-	// overview 更换表示状态已刷新，任务授权也须重新读取。
+	}, [manage, accessMethod, overlap, accept]);
+	// overview 更换表示状态已刷新，设备授权也须重新读取。
 	useEffect(() => {
 		if (homes && shown) void read();
 	}, [homes, shown, overview, read]);
@@ -161,7 +167,7 @@ export function TaskSettings({ manage, overview, readOnly, shown }: Props) {
 		};
 	}, [readOnly]);
 
-	if (asked !== undefined && (readOnly || !shown || basisOf(access, asked.peer) !== asked.basis)) {
+	if (asked !== undefined && (readOnly || !shown || !homes || basisOf(access, asked.peer) !== asked.basis)) {
 		setAsked(undefined);
 		if (!readOnly && shown) setFailure(t("expired"));
 	}
@@ -175,15 +181,19 @@ export function TaskSettings({ manage, overview, readOnly, shown }: Props) {
 			accept(next);
 		};
 		const result = await writing.run(async (ctx) => {
-			const latest = await manage.taskAccess({}, ctx);
+			const latest = await manage[accessMethod]({}, ctx);
 			const found = peerOf(latest, peer);
-			// 开启须与用户确认时的设置一致。关闭只会收紧权限，直接以最新设置为准。
-			if (found === undefined || (on && (!writable.current || basisOf(latest, peer) !== basis))) {
+			// 交接只关一个方向时，保留另一方向的同意也不能转给同名重新登记的设备。全关则直接撤销。
+			const keeping = purpose === "handoff" && found?.send && found.receive;
+			const expected = basis ?? basisOf(access, peer);
+			if (found === undefined || ((on || keeping) && (!writable.current || basisOf(latest, peer) !== expected))) {
 				settle(latest);
 				return false;
 			}
 			const { send, receive, revision } = found;
-			settle(found[direction] === on ? latest : await manage.taskPolicy({ peer, send, receive, revision, [direction]: on }, ctx));
+			settle(
+				found[direction] === on ? latest : await manage[policyMethod]({ peer, send, receive, revision, [direction]: on }, ctx),
+			);
 			return true;
 		});
 		if (result.kind === "busy") return;
@@ -205,7 +215,7 @@ export function TaskSettings({ manage, overview, readOnly, shown }: Props) {
 		const on = item[direction];
 		return (
 			<SwitchRow
-				data={{ [`data-courier-task-${direction}`]: item.peer }}
+				data={{ [`data-courier-${purpose}-${direction}`]: item.peer }}
 				checked={on}
 				disabled={writing.pending || (!on && !available)}
 				label={<span className={styles.wrap}>{t(direction, item.peer)}</span>}
@@ -222,14 +232,26 @@ export function TaskSettings({ manage, overview, readOnly, shown }: Props) {
 			/>
 		);
 	};
-	const points = ({ peer, send, receive }: TaskPeer, direction: Direction) => [
-		...(direction === "send"
-			? [t("sendAccess"), t("sendRemote", peer), t("sendLimits"), t("sendWake")]
-			: [t("receiveAccess", peer), t("receiveModel", peer), t("receiveLimits")]),
-		...(send || receive ? [t("restart", peer)] : []),
-	];
+	const points = ({ peer, send, receive }: TaskPeer, direction: Direction) => {
+		if (purpose === "handoff") {
+			const { t } = handoff;
+			return [
+				...(direction === "send" ? [t("sendAccess"), t("sendRemote", peer)] : [t("receiveAccess", peer)]),
+				t("quota"),
+				t("limits"),
+				...(send || receive ? [t("about")] : []),
+			];
+		}
+		const { t } = task;
+		return [
+			...(direction === "send"
+				? [t("sendAccess"), t("sendRemote", peer), t("sendLimits"), t("sendWake")]
+				: [t("receiveAccess", peer), t("receiveModel", peer), t("receiveLimits")]),
+			...(send || receive ? [t("restart", peer)] : []),
+		];
+	};
 
-	// 服务不支持任务时，只列出仍有授权的设备，供所有者撤销。
+	// 服务不支持此功能时，只列出仍有授权的设备，供所有者撤销。
 	const peers = access?.peers.filter((item) => access.supported || item.send || item.receive) ?? [];
 	const note = () => {
 		if (!homes) return t("legacy");
@@ -243,7 +265,7 @@ export function TaskSettings({ manage, overview, readOnly, shown }: Props) {
 		<>
 			<RowHeading>{t("heading")}</RowHeading>
 			{homes && peers.length > 0 ? <RowNote>{t("about")}</RowNote> : null}
-			{notice === undefined ? null : <RowNote data={{ "data-courier-task-note": "" }}>{notice}</RowNote>}
+			{notice === undefined ? null : <RowNote data={{ [`data-courier-${purpose}-note`]: "" }}>{notice}</RowNote>}
 			{homes ? (
 				<>
 					<ErrorLine text={readError} />
@@ -256,7 +278,7 @@ export function TaskSettings({ manage, overview, readOnly, shown }: Props) {
 							{asked?.peer === item.peer ? (
 								<Ask
 									key={asked.direction}
-									data={{ "data-courier-task-confirm": asked.direction }}
+									data={{ [`data-courier-${purpose}-confirm`]: asked.direction }}
 									title={t(asked.direction === "send" ? "sendTitle" : "receiveTitle", item.peer)}
 									text={points(item, asked.direction).map((point) => (
 										<span className={styles.point} key={point}>

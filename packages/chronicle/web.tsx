@@ -1,5 +1,6 @@
 import { defineFacet, Translations } from "@earendil-works/pi-roam/v1";
 import { HistoryIcon, MenuBookIcon, thingPage } from "@earendil-works/pi-roam/v1/web";
+import { connectionWords } from "./connections-view.tsx";
 import { Archive, messages } from "./contract.ts";
 import { BrowsePage, BrowseView, placeRoute } from "./page.tsx";
 import { Browse, browseMessages } from "./page-kind.ts";
@@ -28,5 +29,6 @@ export default defineFacet((_host, self) => {
 		...browseMessages.translations,
 		...words.translations,
 		...pageWords.translations,
+		...connectionWords.translations,
 	]);
 });

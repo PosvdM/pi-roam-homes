@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
-import type { ArchiveUpdate, Hub, StoredUpdate } from "../core/homes.ts";
+import type { ArchiveUpdate, Continuation, Hub, StoredUpdate } from "../core/homes.ts";
 import type { Journal } from "../core/journal.ts";
 import type { Overview } from "./contract.ts";
 
@@ -50,6 +50,8 @@ export interface Store {
 	forget(session: string, clear: () => void): void;
 	sync(): Promise<void>;
 	close(): Promise<void>;
+	/** 服务端已确认的接续关系。本机不一定有双方的档案。 */
+	continuations(): readonly Continuation[];
 }
 
 /** GitHub 私库或本地文件夹模式，内容加密后保存和传输。 */
@@ -63,6 +65,7 @@ export function journalStore(journal: Journal): Store {
 		atomic: (fn) => journal.atomic(fn),
 		sync: () => journal.sync(),
 		close: () => journal.close(),
+		continuations: () => [],
 		// 把同一对话尚未发送的相邻短消息合为一块，避免一轮问答产生多次 Git 提交。
 		page(page, save) {
 			const prior = db
@@ -136,6 +139,7 @@ export function hubStore(hub: Hub<"chronicle">, views: Views): Store {
 		atomic: (fn) => hub.atomic(fn),
 		sync: () => hub.sync(),
 		close: () => hub.close(),
+		continuations: () => hub.continuations?.() ?? [],
 		page(page, save) {
 			const key = randomUUID();
 			hub.publish({ key, data: page }, () => save(`${hub.device}/${key}`));

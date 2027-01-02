@@ -416,6 +416,10 @@ test("旧模式、未升级 Homes 服务、无受信设备与读取/写入失败
 	await b.wait("document.querySelector('[data-courier-task-note]')?.checkVisibility()");
 	await clickRefresh(traceCourier);
 	assert.equal((await readTrace(traceCourier)).filter((e) => e.method === "taskAccess").length, 0, "旧模式不应调用 taskAccess");
+	assert.equal(
+		(await readTrace(traceCourier)).some((e) => e.method === "handoffAccess"),
+		false,
+	);
 	assert.match(await b.evaluate("document.querySelector('[data-courier-task-note]')?.innerText ?? ''"), /Homes/);
 	assert.equal(await b.evaluate("document.querySelectorAll('[data-courier-task-send], [data-courier-task-receive]').length"), 0);
 	assert.equal(await visibleErrors(b), "");
@@ -588,6 +592,9 @@ test("首次读取 taskAccess 失败不误显示开关，只读继承视图禁�
 	await b.wait(`document.querySelector(${JSON.stringify(taskSwitch("send", PEER))})?.checkVisibility()`);
 	assert.equal(await isDisabled(taskSwitch("send", PEER)), true, "只读视图派发开关应禁用");
 	assert.equal(await isDisabled(taskSwitch("receive", PEER)), true, "只读视图接收开关应禁用");
+	await waitChecked(b, `[data-courier-handoff-send="${PEER}"]`, false);
+	for (const direction of ["send", "receive"])
+		assert.equal(await isDisabled(`[data-courier-handoff-${direction}="${PEER}"]`), true);
 	await noModal();
 	await fits();
 
@@ -616,4 +623,119 @@ test("首次读取 taskAccess 失败不误显示开关，只读继承视图禁�
 	assert.deepEqual(server.errors, []);
 	assert.deepEqual(otherPage.server.errors, []);
 	assert.deepEqual(guestPage.server.errors, []);
+});
+
+test("自动交接的双向授权与跨设备任务相互独立，旧服务和停用路由不能扩大授权", async (t) => {
+	await writeFile(modeChronicle, "fresh");
+	const initial = "r".repeat(65);
+	const renewed = "s".repeat(65);
+	await setCourier({
+		peers: [PEER, LONG_PEER],
+		route: { topics: true, session: "", notify: true },
+		_handoff: { reset: true, policies: { [PEER]: { send: false, receive: false, revision: initial } } },
+	});
+	const { b, server, helper, courierEntry } = await openOwnerCourier(t, "自动交接的授权须与任务分开存储");
+	const {
+		list,
+		waitStatus,
+		clickRefresh,
+		fits,
+		noModal,
+		unchecked,
+		checked,
+		isDisabled,
+		openFold,
+		waitConfirm,
+		cancelConfirm,
+		acceptConfirm,
+	} = helper;
+	const send = `[data-courier-handoff-send="${PEER}"]`;
+	const receive = `[data-courier-handoff-receive="${PEER}"]`;
+	const confirm = (direction) => `[data-courier-handoff-confirm="${direction}"]`;
+	const calls = async () => (await readTrace(traceCourier)).filter((e) => e.method === "handoffPolicy").map((e) => e.args);
+	await clearTrace(traceCourier);
+	await list();
+	await b.click(courierEntry.row);
+	await waitStatus("courier", "ready");
+	assert.equal(
+		(await readTrace(traceCourier)).some((e) => e.method === "handoffAccess"),
+		false,
+	);
+	await openFold("advanced");
+	await waitChecked(b, send, false);
+	await unchecked(receive);
+	await b.click(`[data-courier-handoff-receive="${LONG_PEER}"]`);
+	await assertConfirmCancelFirst(b, await waitConfirm(confirm("receive")));
+	assert.match(await b.text(confirm("receive")), /消耗额度|use quota/i);
+	assert.match(await b.text(confirm("receive")), /明确授权|explicit authorization/i);
+	await fits();
+	await noModal();
+	await cancelConfirm(confirm("receive"));
+	assert.deepEqual(await calls(), []);
+	// 用户仍在阅读风险说明时登记版本变化，刷新后必须重新选择设备。
+	await b.click(send);
+	await waitConfirm(confirm("send"));
+	await setCourier({ _handoff: { policies: { [PEER]: { send: false, receive: false, revision: renewed } } } });
+	await clickRefresh(traceCourier);
+	await waitError(b, /原确认已取消|confirmation was cancelled/i);
+	assert.equal(await b.evaluate(`document.querySelector('${confirm("send")}') === null`), true);
+	assert.deepEqual(await calls(), []);
+	await b.click(send);
+	await waitConfirm(confirm("send"));
+	assert.match(await b.text(confirm("send")), /交接原文|handoff text/i);
+	await acceptConfirm(confirm("send"));
+	await waitChecked(b, send, true);
+	await unchecked(receive);
+	assert.match(await switchRowText(b, send), /等待 Homes|Waiting for Homes/i);
+	assert.deepEqual(await policyCalls(), []);
+	assert.deepEqual(await calls(), [{ peer: PEER, send: true, receive: false, revision: renewed }]);
+	await setCourier({ _handoff: { remote: { [PEER]: { send: true, receive: true } } } });
+	await b.click(receive);
+	await waitConfirm(confirm("receive"));
+	await acceptConfirm(confirm("receive"));
+	await waitChecked(b, receive, true);
+	for (const row of [send, receive]) assert.match(await switchRowText(b, row), /双方已同意|Allowed on both devices/i);
+	await unchecked(taskSwitch("send", PEER));
+	await unchecked(taskSwitch("receive", PEER));
+	await b.click(taskSwitch("send", PEER));
+	await waitConfirm(taskConfirm("send"));
+	await acceptConfirm(taskConfirm("send"));
+	await waitChecked(b, taskSwitch("send", PEER), true);
+	await checked(receive);
+	await checked(send);
+	// 旧页面上关闭一个方向时，不能顺便把另一方向的同意授予同名新设备。
+	await setCourier({ _handoff: { policies: { [PEER]: { send: true, receive: true, revision: renewed } } } });
+	await b.click(send);
+	await waitError(b, /已在别处更改|changed elsewhere/i);
+	assert.equal((await calls()).length, 2);
+	await b.click(send);
+	await waitChecked(b, send, false);
+	assert.deepEqual((await calls()).at(-1), { peer: PEER, send: false, receive: true, revision: renewed });
+	await checked(taskSwitch("send", PEER));
+	await b.click(send);
+	await waitConfirm(confirm("send"));
+	await setCourier({ _handoff: { policies: { [PEER]: { send: false, receive: true, revision: "new" } } } });
+	await acceptConfirm(confirm("send"));
+	await waitError(b, /已在别处更改|changed elsewhere/i);
+	assert.equal((await calls()).length, 3);
+	await setCourier({ _handoff: { supported: false } });
+	await clickRefresh(traceCourier);
+	await b.wait("document.querySelector('[data-courier-handoff-note]')?.checkVisibility()");
+	assert.equal(await isDisabled(send), true);
+	assert.equal(await isDisabled(receive), false);
+	await b.click(receive);
+	await b.wait(`!document.querySelector('${receive}')`);
+	assert.deepEqual((await calls()).at(-1), { peer: PEER, send: false, receive: false, revision: "new" });
+	await setCourier({ _handoff: { supported: true, policies: { [PEER]: { send: true, receive: false } } } });
+	await clickRefresh(traceCourier);
+	await waitChecked(b, send, true);
+	assert.match(await switchRowText(b, "[data-courier-notify]"), /自动交接|automatic handoffs/i);
+	await b.click("[data-courier-notify]");
+	await waitChecked(b, send, false);
+	assert.equal(await isDisabled(send), true);
+	assert.equal(await isDisabled(receive), true);
+	await fits();
+	await noModal();
+	assert.deepEqual(b.errors, []);
+	assert.deepEqual(server.errors, []);
 });

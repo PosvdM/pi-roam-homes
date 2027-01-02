@@ -12,6 +12,51 @@ import {
 import { type ReactNode, useCallback, useEffect, useId, useState } from "react";
 import styles from "./settings-ui.module.css";
 
+/** 页面隐藏时暂停轮询。恢复可见时立即检查，读写尚未结束时跳过本轮。 */
+export function useSyncPolling(
+	pollInterval: number | undefined,
+	inFlight: { readonly current: number },
+	refresh: () => Promise<void>,
+) {
+	useEffect(() => {
+		if (pollInterval === undefined) return;
+		let cancelled = false;
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const visible = () => typeof document === "undefined" || document.visibilityState === "visible";
+		const clear = () => {
+			if (timer !== undefined) {
+				clearTimeout(timer);
+				timer = undefined;
+			}
+		};
+		const schedule = () => {
+			clear();
+			if (cancelled || !visible()) return;
+			timer = setTimeout(() => {
+				timer = undefined;
+				if (cancelled || !visible()) return;
+				void poll();
+			}, pollInterval);
+		};
+		const poll = async () => {
+			if (inFlight.current === 0) await refresh();
+			schedule();
+		};
+		const onVisibility = () => {
+			if (!visible()) return clear();
+			clear();
+			void poll();
+		};
+		schedule();
+		document.addEventListener("visibilitychange", onVisibility);
+		return () => {
+			cancelled = true;
+			clear();
+			document.removeEventListener("visibilitychange", onVisibility);
+		};
+	}, [pollInterval, inFlight, refresh]);
+}
+
 type SyncLineProps = {
 	readonly device: string;
 	readonly status: string;

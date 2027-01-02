@@ -1,0 +1,8 @@
+{
+	"$schema": "https://pi.dev/schemas/pi-roam-plugin.schema.json",
+	"name": "acme.branch-probe",
+	"version": "1.0.0",
+	"title": "Branch probe",
+	"description": "测试用：在会话进程中从指定条目分叉出可作为主对话的对话。",
+	"requires": ["pi.harness", "pi.sessions"]
+}

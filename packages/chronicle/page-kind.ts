@@ -89,7 +89,7 @@ export const MessagesQuery = obj({
 });
 export type MessagesQuery = Static<typeof MessagesQuery>;
 
-export const MessagesPage = obj({
+const messagesPage = {
 	ready: bool(),
 	title: opt(str()),
 	messages: arr(PageMessage),
@@ -97,8 +97,36 @@ export const MessagesPage = obj({
 	hasAfter: bool(),
 	/** 与本页消息取自同一读取快照。 */
 	retention: opt(RetentionInfo),
-});
+};
+export const MessagesPage = obj(messagesPage);
 export type MessagesPage = Static<typeof MessagesPage>;
+
+/** 只读一个分支：`conversation` 及其各级父对话分叉点之前的消息。游标处的条目可以没有收录。 */
+export const BranchQuery = obj({
+	device,
+	session,
+	conversation,
+	direction: oneOf("older", "newer", "around"),
+	cursor: opt(MessageCursor),
+	limit: opt(limit),
+});
+export type BranchQuery = Static<typeof BranchQuery>;
+
+export const BranchPage = obj({
+	...messagesPage,
+	/** 组成此分支的对话，以及各自最后一条属于此分支的编号。 */
+	path: arr(obj({ conversation, through: epoch })),
+	/** 是否追溯到会话开头。 */
+	complete: bool(),
+});
+export type BranchPage = Static<typeof BranchPage>;
+
+const point = obj({ device, session, conversation, entry: epoch });
+/** 与 `Continuation` 相同，只含编号。 */
+export const Link = obj({ id: str({ min: 1, max: 200 }), at: epoch, from: point, to: point });
+export const ConnectionsQuery = obj({ device: opt(device), session: opt(session) });
+export type ConnectionsQuery = Static<typeof ConnectionsQuery>;
+export const Connections = obj({ links: arr(Link) });
 
 export const CurateTarget = obj({ device, session, revision: str({ min: 1, max: 200 }) });
 export type CurateTarget = Static<typeof CurateTarget>;
@@ -107,11 +135,7 @@ export type CurateTarget = Static<typeof CurateTarget>;
 export const CurateResult = obj({ status: oneOf("kept", "removed", "stale", "missing") });
 export type CurateResult = Static<typeof CurateResult>;
 
-/**
- * 编年史浏览对象，独立于 Archive 管理契约，仅向人类所有者开放。
- * `view` 只读。`curate` 只作用于本机来源的会话，`remove` 删除档案并永久禁录，不影响 Pi 中的原会话。
- */
-export const Browse = chronicle.thing("browse", {
+const BrowseV1 = chronicle.thing("browse", {
 	version: 1,
 	seed: { name: "编年史", input: {} },
 	methods: {
@@ -135,3 +159,15 @@ export const Browse = chronicle.thing("browse", {
 		},
 	},
 });
+
+/**
+ * 编年史浏览对象，独立于 Archive 管理契约，仅向人类所有者开放。
+ * `view` 只读。`curate` 只作用于本机来源的会话，`remove` 删除档案并永久禁录，不影响 Pi 中的原会话。
+ * 第 2 版加入单分支阅读和跨设备接续关系。服务端注册时须写明 `accepts: { 1: {} }`，仍持有第 1 版的页面才能继续使用。
+ */
+export const Browse = BrowseV1.evolve((e) =>
+	e
+		.addMethod("branch", BranchQuery, BranchPage)
+		.addMethod("connections", ConnectionsQuery, Connections)
+		.changeTick("view", { gives: ["sessions", "messages", "branch", "connections"] }),
+);

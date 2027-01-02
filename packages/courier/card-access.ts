@@ -12,7 +12,7 @@ import {
 import { admitOwner, ServerRuntime, Things, WorkspaceKindOf } from "@earendil-works/pi-roam/v1/server";
 import { SessionControl, SessionWorkspace } from "@earendil-works/pi-roam/v1/sessions";
 import { personal, soleMember } from "../core/personal.ts";
-import { CardWriter } from "./card-access-contract.ts";
+import { CardWriter, IdleWriter } from "./card-access-contract.ts";
 import { type CardRef, Cards, type CardView, Delivery } from "./cards-contract.ts";
 import { courier } from "./plugin.ts";
 
@@ -44,6 +44,8 @@ export type Card = {
 	text?: string;
 	/** 固定信箱的会话可以不是私人会话。这种会话不能查看卡片，只发送文字提醒。 */
 	mailbox?: boolean;
+	/** 交接进展引用原信，不再显示完整卡片。 */
+	update?: boolean;
 };
 
 /** 会话当前的状态。实例正在还原备份时，找不到会话不代表已删除，返回 unknown。 */
@@ -87,6 +89,18 @@ export async function deliver(host: Host<PiRoamPrincipal>, card: Card, current: 
 			if (!current()) return false;
 			await writer.show({ ref: card.ref, requestId: card.requestId }, root);
 			return true;
+		}
+		if (card.ref.kind === "mail") {
+			const writer = await root.get(IdleWriter, { session }, { readyTimeout: 10_000 });
+			const stamp = await writer.probe({}, root);
+			if (!stamp || !current()) return false;
+			if ((await standing(root, session)) !== "live") throw new Error("会话已归档或删除");
+			const own = await permitted();
+			if (!current()) return false;
+			return writer.remind(
+				{ stamp, requestId: card.requestId, text: card.text, ...(own && card.update ? { update: card.ref.id } : {}) },
+				root,
+			);
 		}
 		const control = await root.get(SessionControl, { session }, { readyTimeout: 10_000 });
 		const own = await permitted();

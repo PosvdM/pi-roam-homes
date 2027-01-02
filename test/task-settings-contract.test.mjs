@@ -1,4 +1,4 @@
-// 校验真实 Inbox 第 3 版契约、第 2 版兼容、Schema 边界、worker 工具暴露与仅所有者权限门禁。
+// 校验真实 Inbox 第 4 版契约、第 2、3 版兼容、Schema 边界、worker 工具暴露与仅所有者权限门禁。
 import assert from "node:assert/strict";
 import { cp, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -10,6 +10,16 @@ import { owner, person, TEST_MODEL_PROVIDER, testHarness, testServer, thingsStor
 import { fauxToolCall, fauxAssistantMessage as reply } from "@earendil-works/pi-roam/v1/worker";
 import { Decision, Inbox, Letter, Link, List, Mail, messages, Overview, Route, Send } from "../packages/courier/contract.ts";
 import { courier } from "../packages/courier/plugin.ts";
+import {
+	Followup,
+	PeerPolicy,
+	Spawn,
+	StopTask,
+	TaskAccess,
+	TaskList,
+	TaskView,
+	TaskViews,
+} from "../packages/courier/task-schema.ts";
 import {
 	MOCK_LIVE_COURIER_SERVER,
 	mockEdgeCourierServer,
@@ -34,6 +44,18 @@ const InboxV2 = courier.thing("inbox", {
 		manage: { label: messages.message("manage"), for: "people", atLeast: admin, gives: ["status", "sync", "route", "link"] },
 	},
 });
+
+const InboxV3 = InboxV2.evolve((e) =>
+	e
+		.addMethod("spawn", Spawn, TaskView)
+		.addMethod("followup", Followup, TaskView)
+		.addMethod("stop", StopTask, TaskView)
+		.addMethod("tasks", TaskList, TaskViews)
+		.addMethod("taskAccess", obj({}), TaskAccess)
+		.addMethod("taskPolicy", PeerPolicy, TaskAccess)
+		.changeTick("use", { gives: ["list", "send", "respond", "spawn", "followup", "stop", "tasks"] })
+		.changeTick("manage", { gives: ["status", "sync", "route", "link", "taskAccess", "taskPolicy"] }),
+);
 
 let root;
 
@@ -75,7 +97,7 @@ async function startMock(t, name, serverSource, extraPlugins = []) {
 	return { dir, server, pi, thing, ownerClient, call };
 }
 
-test("Inbox 第 3 版契约兼容第 2 版持有者，校验参数边界且 worker 不暴露管理方法", async (t) => {
+test("Inbox 第 4 版契约兼容第 2、3 版持有者，校验参数边界且 worker 不暴露管理方法", async (t) => {
 	const freshMode = join(root, "v-fresh-mode.json");
 	const edgeMode = join(root, "v-edge-mode.txt");
 	await writeFile(freshMode, "fresh");
@@ -93,7 +115,10 @@ test("Inbox 第 3 版契约兼容第 2 版持有者，校验参数边界且 work
 		// 第 2 版持有者仍可读取状态和旧信列表。
 		assert.equal((await env.call("manage", "status", {}, env.ownerClient, InboxV2)).device, device);
 		assert.ok(Array.isArray((await env.call("use", "list", {}, env.ownerClient, InboxV2)).letters));
-		// 第 3 版新增查询方法返回结构符合契约。
+		// 第 3 版持有者仍可读取任务和权限。
+		assert.equal((await env.call("manage", "taskAccess", {}, env.ownerClient, InboxV3)).supported, true);
+		assert.deepEqual(await env.call("use", "tasks", {}, env.ownerClient, InboxV3), { tasks: [] });
+		assert.equal((await env.call("manage", "handoffAccess", {})).supported, true);
 		const access = await env.call("manage", "taskAccess", {});
 		assert.equal(access.supported, true);
 		assert.deepEqual(await env.call("use", "tasks", {}), { tasks: [] });
@@ -108,24 +133,31 @@ test("Inbox 第 3 版契约兼容第 2 版持有者，校验参数边界且 work
 				env.call("manage", "taskPolicy", { peer: "laptop-peer", send: true, receive: false, revision: "r".repeat(257) }),
 				(err) => err?.code === "invalid",
 			);
-			// 真实 worker.ts 仅向主会话暴露 use 工具，绝不暴露 taskAccess / taskPolicy。
+			// 真实 worker.ts 仅向主会话暴露 use 工具，不暴露设备授权的读写接口。
 			const harness = await testHarness(env.server, { plugins: [env.dir] }, ctx);
 			t.after(() => harness.close(ctx));
-			harness.respond([
-				reply([fauxToolCall("codemode", { code: 'return await api("posvdm__courier__inbox")' })], { stopReason: "toolUse" }),
-				reply("结束"),
-			]);
+			// 命名空间内容较长时 api 只列工具名。保留目录用来检查管理权限，按全名逐个查询签名。
+			const methods = ["list", "send", "respond", "spawn", "followup", "stop", "tasks", "handoff", "handoff_status"];
+			const code = `
+				const namespace = "posvdm__courier__inbox";
+				text(await api(namespace));
+				for (const method of ${JSON.stringify(methods)}) {
+					const name = namespace + "__" + method;
+					text((await api(name)).split("\\n").filter(line => line.includes(name + "(")).join("\\n"));
+				}
+			`;
+			harness.respond([reply([fauxToolCall("codemode", { code })], { stopReason: "toolUse" }), reply("结束")]);
 			assert.equal((await harness.ask("检查工具列表", ctx)).status, "done");
 			const exposed = harness.results().at(-1).text;
-			for (const fn of ["list", "send", "respond", "spawn", "followup", "stop", "tasks"]) {
+			for (const fn of methods) {
 				assert.match(exposed, new RegExp(`posvdm__courier__inbox__${fn}\\(`));
 			}
-			assert.doesNotMatch(exposed, /taskAccess|taskPolicy/);
+			assert.doesNotMatch(exposed, /(?:task|handoff)_?(?:access|policy)/i);
 		}
 	}
 });
 
-test("权限边界：taskAccess 和 taskPolicy 仅限真人所有者，非所有者管理员与会话代理均被拒绝", async (t) => {
+test("权限边界：任务和自动交接授权仅限真人所有者，非所有者管理员与会话代理均被拒绝", async (t) => {
 	const modeFile = join(root, "auth-mode.json");
 	await writeFile(modeFile, "fresh");
 	const env = await startMock(t, "auth-courier", mockFreshCourierServer(join(root, "trace-auth.jsonl"), modeFile), [
@@ -148,6 +180,8 @@ test("权限边界：taskAccess 和 taskPolicy 仅限真人所有者，非所有
 	const otherClient = await env.server.client(otherAdmin, ctx);
 	t.after(() => otherClient.close(ctx));
 	for (const [tick, fn, args] of [
+		["manage", "handoffAccess", {}],
+		["manage", "handoffPolicy", { peer: "laptop-peer", send: true, receive: false, revision: "" }],
 		["manage", "taskAccess", {}],
 		["manage", "taskPolicy", { peer: "laptop-peer", send: true, receive: false, revision: "" }],
 		["manage", "status", {}],

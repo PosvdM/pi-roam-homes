@@ -8,7 +8,10 @@ import {
 	type ArchiveUpdate,
 	type Changes,
 	type Channel,
+	type Continuation,
+	type DeviceEntry,
 	type DevicePresence,
+	type HandoffPolicy,
 	type Hub,
 	homesPaths,
 	type MailUpdate,
@@ -48,8 +51,11 @@ const rejections: Record<string, string> = {
 };
 const tasksUnsupportedText = "当前 Homes 服务不支持跨设备任务，待发内容仍保留。";
 export const retentionUnsupportedText = "当前 Homes 服务未启用永久收录，永久标记仅保存在本机，尚未同步。";
+const continuityUnsupportedText = "当前 Homes 服务不支持自动交接，相关授权和信件仍保留，尚未同步。";
 const cacheFile = (channel: Channel) =>
 	channel === "tasks" ? "tasks.sqlite" : channel === "retention" ? "retention.sqlite" : "homes.sqlite";
+/** 这两个通道的内容可能含有旧版服务不认识的字段。 */
+const hasContinuity = (channel: Channel) => channel === "courier" || channel === "chronicle";
 /** 与 homes.sqlite 同目录、按需创建的独立缓存。 */
 const extraCaches = ["tasks.sqlite", "retention.sqlite"];
 const gatedTaskKinds = new Set(["dispatch", "followup", "running", "result", "question", "failed"]);
@@ -165,7 +171,7 @@ export async function resumeHub(channel: Channel, dir: string): Promise<void> {
 
 type Row = { id: string; key: string; device: string; seq: number; data: string };
 /** code 只在确认是服务端的答复时才有值。响应中的其他文字一律丢弃，以免显示正文或凭据。 */
-type Reply = { status: number; value?: unknown; code?: string; tasks?: boolean; retention?: boolean };
+type Reply = { status: number; value?: unknown; code?: string; tasks?: boolean; retention?: boolean; continuity?: boolean };
 type State = { through: number; mark: number; anchor: string; paused: number };
 const columns = "id,key,device,seq,data";
 
@@ -181,8 +187,10 @@ class Client<C extends Channel> implements Hub<C> {
 	readonly device: string;
 	afterPull?: () => void;
 	beforePush?: (update: StoredUpdate<C>) => boolean;
+	confirmPush?: (update: StoredUpdate<C>) => Promise<boolean>;
 	canPush?: () => boolean;
 	onRejected?: (item: StoredUpdate<C>, status: number) => void;
+	readonly continuations?: () => readonly Continuation[];
 	readonly #url: string;
 	readonly #token: string;
 	readonly #stop = new AbortController();
@@ -191,6 +199,7 @@ class Client<C extends Channel> implements Hub<C> {
 	#online = false;
 	#supportsTasks = false;
 	#supportsRetention = false;
+	#supportsContinuity = false;
 	#healthy = false;
 	#catchingUp = false;
 	#pulledAt = 0;
@@ -207,6 +216,8 @@ class Client<C extends Channel> implements Hub<C> {
 	#held = new Set<string>();
 	/** 服务端尚无对应归档页的永久标记，以及当时的水位。水位升高说明服务端有新记录，届时再试。 */
 	#awaiting = new Map<string, number>();
+	/** courier 中暂时不能核对或上传的记录，多为服务端不支持的自动交接内容。留在队列中但不阻塞其他内容，下次同步再试。 */
+	#parked = new Set<string>();
 
 	constructor(channel: C, dir: string, config: HubConfig) {
 		this.channel = channel;
@@ -226,6 +237,11 @@ CREATE TABLE IF NOT EXISTS hub_updates(id TEXT PRIMARY KEY,key TEXT NOT NULL,dev
 CREATE INDEX IF NOT EXISTS hub_order ON hub_updates(seq);
 CREATE INDEX IF NOT EXISTS hub_session ON hub_updates(device,session) WHERE session IS NOT NULL;
 CREATE TABLE IF NOT EXISTS hub_rejected(id TEXT PRIMARY KEY,session TEXT,data TEXT NOT NULL,problem TEXT NOT NULL) STRICT;`);
+				// 单独建表，0.3.0 打开同一缓存时不受影响。through 是按新协议拉取到的位置，只推进 hub_state 的旧版不会改动它。
+				if (hasContinuity(channel))
+					this.db.exec(`CREATE TABLE IF NOT EXISTS hub_continuity(slot INTEGER PRIMARY KEY CHECK(slot=1),through INTEGER NOT NULL,links TEXT NOT NULL) STRICT;
+INSERT OR IGNORE INTO hub_continuity VALUES(1,0,'[]');
+CREATE TABLE IF NOT EXISTS hub_registrations(device TEXT PRIMARY KEY,version TEXT NOT NULL) STRICT;`);
 				if (channel === "tasks")
 					this.db.exec(`CREATE INDEX IF NOT EXISTS hub_task_policy ON hub_updates(device,json_extract(data,'$.to'),seq) WHERE kind='policy';
 CREATE INDEX IF NOT EXISTS hub_task_stop ON hub_updates(json_extract(data,'$.task')) WHERE kind='stop';`);
@@ -242,6 +258,7 @@ CREATE INDEX IF NOT EXISTS hub_task_stop ON hub_updates(json_extract(data,'$.tas
 			this.#last = Number(state?.last);
 			const known: DevicePresence[] = JSON.parse(String(state?.devices));
 			this.#devices = known.length ? known : [{ device: this.device, online: false, lastSeen: 0 }];
+			if (channel === "chronicle") this.continuations = () => (this.db.isOpen ? this.#continuity().links : []);
 		} catch (error) {
 			this.db.close();
 			throw error;
@@ -259,6 +276,31 @@ CREATE INDEX IF NOT EXISTS hub_task_stop ON hub_updates(json_extract(data,'$.tas
 	/** 仅在 /v1/devices 成功响应携带 X-Homes-Retention: 1 时为真。 */
 	supportsRetention() {
 		return this.#supportsRetention;
+	}
+	/** 仅在 /v1/devices 成功响应携带 X-Homes-Continuity: 1 时为真。 */
+	supportsContinuity() {
+		return this.#supportsContinuity;
+	}
+	handoffRevision(peer: string) {
+		if (this.channel !== "courier" || !this.db.isOpen || peer === this.device) return undefined;
+		const registrations = this.#registrations();
+		// 按设备名排序，双方得到同一个值，与服务端的算法一致。
+		const versions = [this.device, peer].sort().map((device) => registrations.get(device));
+		return versions.every(Boolean) ? versions.join(".") : undefined;
+	}
+	#registrations() {
+		const rows = this.db.prepare("SELECT device,version FROM hub_registrations").all();
+		return new Map(rows.map(({ device, version }) => [String(device), String(version)]));
+	}
+	/** 旧版服务不提供登记版本，此时保留上次的结果，由服务端在提交时核对。 */
+	#register(list: DeviceEntry[]) {
+		if (this.channel !== "courier" || !list.every(({ registration }) => anchorPattern.test(String(registration)))) return;
+		const next = new Map(list.map(({ device, registration }) => [device, String(registration)]));
+		if (isDeepStrictEqual(next, this.#registrations())) return;
+		this.atomic(() => {
+			this.db.exec("DELETE FROM hub_registrations");
+			for (const entry of next) this.db.prepare("INSERT INTO hub_registrations VALUES(?,?)").run(...entry);
+		});
 	}
 	/** 当前进程已完成至少一次完整拉取（more=false），且最近一轮未失败、未暂停、未关闭、距上次完整拉取不超过 90 秒时为真。 */
 	live() {
@@ -284,6 +326,8 @@ CREATE INDEX IF NOT EXISTS hub_task_stop ON hub_updates(json_extract(data,'$.tas
 		const held = [...this.#held].filter((id) => this.#find(id)?.seq === 0).length;
 		if (held)
 			text += `有 ${held} 项${this.channel === "retention" ? "永久标记" : "禁录"}未被 Homes 服务接受，本机已生效，将自动重试。`;
+		if ([...this.#parked].some((id) => this.#find(id)?.seq === 0))
+			text += this.#supportsContinuity ? "部分信件或授权尚未同步，仍保留在本机，将自动重试。" : continuityUnsupportedText;
 		const rejected = this.db.prepare("SELECT count(*) AS total,problem,max(rowid) FROM hub_rejected").get();
 		if (rejected?.total)
 			text += `有 ${rejected.total} 项内容被 Homes 服务拒绝，未送达。最近一项：${rejected.problem}。点击“立即同步”可清除此提示。`;
@@ -293,6 +337,10 @@ CREATE INDEX IF NOT EXISTS hub_task_stop ON hub_updates(json_extract(data,'$.tas
 
 	#state() {
 		return this.db.prepare("SELECT through,mark,anchor,paused FROM hub_state").get() as State;
+	}
+	#continuity(): { through: number; links: Continuation[] } {
+		const row = this.db.prepare("SELECT through,links FROM hub_continuity").get();
+		return { through: Number(row?.through), links: JSON.parse(String(row?.links)) };
 	}
 	/** 水位不低于游标和任何已确认的记录，并且带有标识。 */
 	#consistent() {
@@ -382,6 +430,13 @@ CREATE INDEX IF NOT EXISTS hub_task_stop ON hub_updates(json_extract(data,'$.tas
 			if (!same(prior.data, data)) throw new Error("该幂等键已用于其他内容");
 			return prior;
 		}
+		// 只在入队时核对。已入队的策略保留原版本，由服务端判断是否仍然有效。
+		if (
+			data.kind === "handoffPolicy" &&
+			(data.send || data.receive) &&
+			(!data.revision || data.revision !== this.handoffRevision(data.to))
+		)
+			throw new Error("设备登记已变化或尚未同步，请刷新后重新确认自动交接授权");
 		const session = sessionOf(data);
 		const forgotten = this.#forgotten(this.device, session);
 		if (forgotten) {
@@ -446,6 +501,7 @@ CREATE INDEX IF NOT EXISTS hub_task_stop ON hub_updates(json_extract(data,'$.tas
 		this.#online = false;
 		this.#supportsTasks = false;
 		this.#supportsRetention = false;
+		this.#supportsContinuity = false;
 		this.#healthy = false;
 		this.#catchingUp = false;
 		this.#pulledAt = 0;
@@ -510,9 +566,15 @@ CREATE INDEX IF NOT EXISTS hub_task_stop ON hub_updates(json_extract(data,'$.tas
 		const list = this.#expect(reply);
 		if (!Array.isArray(list) || !list.every(validPresence)) throw new HubIssue("Homes 服务的响应格式不正确。");
 		if (list[0]?.device !== this.device) throw new HubIssue("Homes 令牌属于另一台设备，未收发任何内容。请重新配置。");
+		this.#register(list);
 		this.#devices = list.map(({ device, online, lastSeen }) => ({ device, online, lastSeen }));
 		this.#supportsTasks = Boolean(reply.tasks);
 		this.#supportsRetention = Boolean(reply.retention);
+		this.#supportsContinuity = Boolean(reply.continuity);
+		this.#parked.clear();
+		// 补拉完成前，本机的授权可能不是最新。
+		if (this.channel === "courier" && this.#supportsContinuity && this.#continuity().through < this.#state().through)
+			this.#catchingUp = true;
 		this.#online = true;
 	}
 
@@ -522,16 +584,21 @@ CREATE INDEX IF NOT EXISTS hub_task_stop ON hub_updates(json_extract(data,'$.tas
 		if (this.channel === "retention" && !this.#supportsRetention) throw new HubIssue(retentionUnsupportedText, true);
 	}
 
-	async #changes(after: number): Promise<Changes<C>> {
-		const page = this.#expect(await this.#request(`${homesPaths[this.channel]}?after=${after}`, maxChangesBytes)) as Changes<C>;
-		if (!validChanges(page, after)) throw new HubIssue("Homes 服务的响应格式不正确。");
+	/** continuity 是按新协议处理到的位置。旧版服务以 400 拒绝该参数，不会漏发新内容而推进游标。 */
+	async #changes(after: number, continuity?: number): Promise<Changes<C>> {
+		const query = `?after=${after}${continuity === undefined ? "" : `&continuity=${continuity}`}`;
+		const page = this.#expect(await this.#request(homesPaths[this.channel] + query, maxChangesBytes)) as Changes<C>;
+		if (!validChanges(page, after) || !validLinks(page.links)) throw new HubIssue("Homes 服务的响应格式不正确。");
 		this.#compare(page.through, page.anchor);
 		return page;
 	}
 
 	async #pull() {
 		for (;;) {
-			const page = await this.#changes(this.#state().through);
+			const known = this.#supportsContinuity && hasContinuity(this.channel) ? this.#continuity().through : undefined;
+			// 服务端不向未声明支持的请求发送自动交接。升级前或服务端回退期间越过的部分，从上次按新协议处理到的位置补拉。
+			const after = known !== undefined && this.channel === "courier" ? known : this.#state().through;
+			const page = await this.#changes(after, known);
 			const fresh: StoredUpdate<C>[] = [];
 			const replaced: StoredUpdate<C>[] = [];
 			this.atomic(() => {
@@ -548,7 +615,8 @@ CREATE INDEX IF NOT EXISTS hub_task_stop ON hub_updates(json_extract(data,'$.tas
 					this.#store(update);
 					fresh.push(update);
 				}
-				this.db.prepare("UPDATE hub_state SET through=?").run(page.through);
+				this.db.prepare("UPDATE hub_state SET through=max(through,?)").run(page.through);
+				if (known !== undefined) this.#follow(page);
 				this.#raise(page.through, page.anchor);
 			});
 			if (page.more) this.#catchingUp = true;
@@ -566,9 +634,19 @@ CREATE INDEX IF NOT EXISTS hub_task_stop ON hub_updates(json_extract(data,'$.tas
 		}
 	}
 
+	/** 须在事务中调用。编年史的接续关系只随最后一页返回，省略表示没有变化。 */
+	#follow({ through, more, links }: Changes<C>) {
+		if (this.channel === "courier" || !more) this.db.prepare("UPDATE hub_continuity SET through=max(through,?)").run(through);
+		// 本机的禁录可能尚未送达服务端。
+		if (links) this.#saveLinks(links.filter(({ from, to }) => ![from, to].some((end) => this.#forgotten(end.device, end.session))));
+	}
+	#saveLinks(links: Continuation[]) {
+		this.db.prepare("UPDATE hub_continuity SET links=?").run(JSON.stringify(links));
+	}
+
 	#next(urgent: boolean) {
-		const priority = this.channel === "tasks" ? "policy" : "forget";
-		const limit = this.#held.size + this.#awaiting.size + 1;
+		const priority = this.channel === "tasks" ? "policy" : this.channel === "courier" ? "handoffPolicy" : "forget";
+		const limit = this.#held.size + this.#awaiting.size + this.#parked.size + 1;
 		const rows = this.db
 			.prepare(
 				`SELECT rowid AS position,${columns} FROM hub_updates WHERE seq=0 ${urgent ? "AND kind=?" : ""} ORDER BY kind<>?,rowid LIMIT ?`,
@@ -576,7 +654,7 @@ CREATE INDEX IF NOT EXISTS hub_task_stop ON hub_updates(json_extract(data,'$.tas
 			.all(...(urgent ? [priority, priority, limit] : [priority, limit])) as (Row & {
 			position: number;
 		})[];
-		const row = rows.find((row) => !this.#held.has(row.id) && !this.#awaiting.has(row.id));
+		const row = rows.find((row) => !this.#held.has(row.id) && !this.#awaiting.has(row.id) && !this.#parked.has(row.id));
 		// 暂缓时视为没有可发送的内容，本轮正常结束。
 		return row && this.#deferred() ? undefined : row;
 	}
@@ -593,9 +671,37 @@ CREATE INDEX IF NOT EXISTS hub_task_stop ON hub_updates(json_extract(data,'$.tas
 		for (;;) {
 			const row = this.#next(urgent);
 			if (!row) return;
-			const { id, key } = row;
-			if ((this.channel === "tasks" || this.channel === "retention") && this.#dropBeforePush(row)) continue;
-			const reply = await this.#request(homesPaths[this.channel], maxReplyBytes, body(key, row.data));
+			const { id } = row;
+			const mail = this.channel === "courier" ? (this.#decode(row).data as MailUpdate | HandoffPolicy) : undefined;
+			const gated = mail !== undefined && this.#needsContinuity(mail);
+			// 须先于 beforePush 判断。服务暂时不支持时回调无法核对授权，返回 false 不表示所有者已撤权，不能据此丢弃。
+			// 原信仍留在队列时，引用它的步骤也要等待，否则会因找不到原信被拒绝。
+			if ((gated && !this.#supportsContinuity) || (mail?.kind === "step" && this.#parked.has(mail.letter))) {
+				this.#parked.add(id);
+				continue;
+			}
+			// 前面的内容上传较久时，拉取结果可能已过期。结束本轮，由下一轮重新拉取后再核对。
+			if (gated && mail.kind !== "handoffPolicy") {
+				if (!this.live()) return;
+				const confirmed = await this.#confirm(row);
+				if (confirmed === undefined) {
+					this.#parked.add(id);
+					continue;
+				}
+				// 等待期间，拉取结果可能已过期。此后到发出请求不再让出执行权。
+				if (!this.live()) return;
+				if (!confirmed) {
+					this.#discard(row);
+					continue;
+				}
+			}
+			if (this.channel !== "chronicle" && this.#withheld(row)) continue;
+			const reply = await this.#post(row);
+			// 服务端可能在本轮中途换回旧版。旧版因不认识新字段而拒绝时，不能据此丢弃内容。
+			if (gated && reply.code && rejections[reply.code] && !reply.continuity) {
+				this.#parked.add(id);
+				continue;
+			}
 			if (reply.code === "page_missing" && this.channel === "retention") {
 				this.#awaiting.set(id, this.#state().mark);
 				continue;
@@ -627,26 +733,98 @@ CREATE INDEX IF NOT EXISTS hub_task_stop ON hub_updates(json_extract(data,'$.tas
 		}
 	}
 
+	/** 父对话位置只用于显示分支，服务端不接受时去掉它重发，保留正文。 */
+	async #post({ key, data }: Row): Promise<Reply> {
+		const path = homesPaths[this.channel];
+		const { parent, ...plain } = this.channel === "chronicle" ? JSON.parse(data) : {};
+		if (!parent) return this.#request(path, maxReplyBytes, body(key, data));
+		if (this.#supportsContinuity) {
+			const reply = await this.#request(path, maxReplyBytes, body(key, data));
+			if (reply.code !== "invalid") return reply;
+		}
+		return this.#request(path, maxReplyBytes, body(key, JSON.stringify(plain)));
+	}
+
+	/** 旧版服务会拒绝策略和自动信，也不核对推进步骤的授权。引用尚未送达的自动信时，任何步骤都要等原信先送达。 */
+	#needsContinuity(data: MailUpdate | HandoffPolicy): boolean {
+		if (data.kind === "handoffPolicy" || data.point) return true;
+		if (data.kind !== "step") return Boolean(data.permit);
+		const letter = this.#find(data.letter);
+		const original = letter?.data as MailUpdate | undefined;
+		if (!original || original.kind === "step" || !original.permit) return false;
+		return letter?.seq === 0 || ["ready", "release", "take"].includes(data.action);
+	}
+
+	/** undefined 表示暂时无法判断。关闭时不等待查询结束。 */
+	async #confirm(row: Row): Promise<boolean | undefined> {
+		if (!this.confirmPush) return true;
+		const { signal } = this.#stop;
+		const wait = AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]);
+		const expired = new Promise<never>((_, reject) => {
+			wait.addEventListener("abort", () => reject(wait.reason), { once: true });
+		});
+		let confirmed: boolean | undefined;
+		try {
+			confirmed = (await Promise.race([this.confirmPush(this.#decode(row)), expired])) === true;
+		} catch {
+			confirmed = undefined;
+		}
+		signal.throwIfAborted();
+		return confirmed;
+	}
+
+	#discard(row: Row) {
+		this.db.prepare("DELETE FROM hub_updates WHERE id=? AND seq=0").run(row.id);
+		this.#retract(this.#decode(row), 0);
+	}
+
 	/**
-	 * 仅用于 tasks 和 retention 通道：在真正上传前拦截已被本地策略取代或被 beforePush 拒绝的待发项。
-	 * tasks 的 stop、stopped、refused 与全关 policy 始终放行，保证撤权与收尾不被阻断。
+	 * 在真正上传前拦截已被本地策略取代或被 beforePush 拒绝的待发项，返回 true 表示本轮不上传。不用于 chronicle 通道。
+	 * tasks 的 stop、stopped、refused 与全关策略始终放行，保证撤权与收尾不被阻断。courier 的全关策略也交给 beforePush，但忽略其结果。
 	 */
-	#dropBeforePush(row: Row & { position: number }): boolean {
+	#withheld(row: Row & { position: number }): boolean {
 		const candidate = this.#decode(row);
-		const data = candidate.data as TaskUpdate | PermanentUpdate;
-		if (data.kind === "stop" || data.kind === "stopped" || data.kind === "refused") return false;
-		if (data.kind === "policy") {
+		const data = candidate.data as MailUpdate | HandoffPolicy | TaskUpdate | PermanentUpdate;
+		if (this.channel === "courier") {
+			let allowed = false;
+			let failed = false;
+			try {
+				allowed = !this.beforePush || this.beforePush(candidate) === true;
+			} catch {
+				failed = true;
+			}
+			if (data.kind === "handoffPolicy" && !data.send && !data.receive) return false;
+			const superseded = data.kind === "handoffPolicy" && this.#policySuperseded(row.position, data.to, data.kind);
+			if (allowed && !superseded) return false;
+			// 启动初期成员名单等依据尚未就绪，回调会抛错。此时不能判断授权，留到下一轮。
+			if (failed && !superseded) {
+				this.#parked.add(row.id);
+				return true;
+			}
+		} else if (data.kind === "stop" || data.kind === "stopped" || data.kind === "refused") return false;
+		else if (data.kind === "policy") {
 			if (!data.send && !data.receive) return false;
-			if (!this.#policySuperseded(row.position, data.to) && this.#allowPush(candidate)) return false;
+			if (!this.#policySuperseded(row.position, data.to, data.kind) && this.#allowPush(candidate)) return false;
 		} else if (data.kind === "permanent") {
 			if (this.#allowPush(candidate)) return false;
 		} else if (gatedTaskKinds.has(data.kind)) {
-			if (!this.#taskStale(data) && this.#allowPush(candidate)) return false;
+			if (!this.#taskStale(data as TaskUpdate) && this.#allowPush(candidate)) return false;
 		} else {
 			return false;
 		}
-		this.db.prepare("DELETE FROM hub_updates WHERE id=? AND seq=0").run(row.id);
-		this.#retract(candidate, 0);
+		if (data.kind !== "handoffPolicy") {
+			this.#discard(row);
+			return true;
+		}
+		// 丢弃策略时，onRejected 可能改为提交全关策略。两者同时生效，中途退出或失败都不会只丢弃。
+		try {
+			this.atomic(() => {
+				this.db.prepare("DELETE FROM hub_updates WHERE id=? AND seq=0").run(row.id);
+				this.onRejected?.(candidate, 0);
+			});
+		} catch {
+			this.#parked.add(row.id);
+		}
 		return true;
 	}
 
@@ -660,11 +838,11 @@ CREATE INDEX IF NOT EXISTS hub_task_stop ON hub_updates(json_extract(data,'$.tas
 	}
 
 	/** 同一对端存在更晚的待发 policy 时，早先的离线开启策略不再上传，避免短暂赋权。 */
-	#policySuperseded(position: number, peer: string): boolean {
+	#policySuperseded(position: number, peer: string, kind: "policy" | "handoffPolicy"): boolean {
 		return Boolean(
 			this.db
 				.prepare(
-					"SELECT 1 FROM hub_updates WHERE kind='policy' AND device=? AND json_extract(data,'$.to')=? AND seq=0 AND rowid>? LIMIT 1",
+					`SELECT 1 FROM hub_updates WHERE kind='${kind}' AND device=? AND json_extract(data,'$.to')=? AND seq=0 AND rowid>? LIMIT 1`,
 				)
 				.get(this.device, peer, position),
 		);
@@ -743,6 +921,9 @@ CREATE INDEX IF NOT EXISTS hub_task_stop ON hub_updates(json_extract(data,'$.tas
 		if (data.kind === "forget") {
 			this.db.prepare("DELETE FROM hub_updates WHERE device=? AND session=?").run(device, session);
 			if (device === this.device) this.db.prepare("DELETE FROM hub_rejected WHERE session=?").run(session);
+			const { links } = this.#continuity();
+			const rest = links.filter(({ from, to }) => ![from, to].some((end) => end.device === device && end.session === session));
+			if (rest.length < links.length) this.#saveLinks(rest);
 		}
 		this.db
 			.prepare("INSERT OR REPLACE INTO hub_updates VALUES(?,?,?,?,?,?,?)")
@@ -777,6 +958,7 @@ CREATE INDEX IF NOT EXISTS hub_task_stop ON hub_updates(json_extract(data,'$.tas
 		if (code === "unauthorized") {
 			this.#supportsTasks = false;
 			this.#supportsRetention = false;
+			this.#supportsContinuity = false;
 			throw new HubIssue("Homes 令牌无效或已撤销，请重新配置。");
 		}
 		if (status === 429) throw new HubIssue("Homes 请求过于频繁，将自动重试。");
@@ -800,6 +982,7 @@ CREATE INDEX IF NOT EXISTS hub_task_stop ON hub_updates(json_extract(data,'$.tas
 		let acknowledged: boolean;
 		let tasks = false;
 		let retention = false;
+		let continuity = false;
 		try {
 			const response = await fetch(this.#url + path, {
 				method: content === undefined ? "GET" : "POST",
@@ -813,6 +996,7 @@ CREATE INDEX IF NOT EXISTS hub_task_stop ON hub_updates(json_extract(data,'$.tas
 				await response.body?.cancel();
 				return { status };
 			}
+			continuity = response.headers.get("x-homes-continuity") === "1";
 			// 服务端收到水位后原样回传，成功和拒绝都是如此。回传不一致时，无法确认这次结果已核对历史。
 			acknowledged = !checkpoint || response.headers.get("x-homes-checkpoint") === checkpoint;
 			if (status === 200 && !acknowledged) {
@@ -843,12 +1027,12 @@ CREATE INDEX IF NOT EXISTS hub_task_stop ON hub_updates(json_extract(data,'$.tas
 			if (status !== 200) return { status };
 			throw new HubIssue("Homes 服务的响应格式不正确。");
 		}
-		if (status === 200) return { status, value, tasks, retention };
+		if (status === 200) return { status, value, tasks, retention, continuity };
 		const { error } = (value ?? {}) as { error?: unknown };
 		const code = codes[status]?.find((code) => code === error);
 		// 未核对历史时，不能据此移除待发内容或暂停。认证先于水位核对，因此 401 不回传。
 		if ((code && code !== "unauthorized" && !acknowledged) || code === "checkpoint_required") throw new HubIssue(unacknowledged);
-		return { status, code };
+		return { status, code, continuity };
 	}
 
 	/** 推送只触发拉取。连不上时不影响定时同步，下一轮成功后再尝试。 */
@@ -883,10 +1067,13 @@ CREATE INDEX IF NOT EXISTS hub_task_stop ON hub_updates(json_extract(data,'$.tas
 	}
 }
 
-type AnyUpdate = ArchiveUpdate | MailUpdate | TaskUpdate | PermanentUpdate;
+type AnyUpdate = HandoffPolicy | ArchiveUpdate | MailUpdate | TaskUpdate | PermanentUpdate;
 /** 服务端会整理归档题名中的空白，拉回的题名可能与本机不同，因此归档只比较其余字段。 */
 function same(first: AnyUpdate, second: AnyUpdate) {
-	const plain = (data: typeof first) => (data.kind === "page" ? { ...data, title: undefined } : data);
+	// 服务端不支持 parent 时，已送达的页没有这一项。
+	const branched = first.kind === "page" && second.kind === "page" && first.parent && second.parent;
+	const plain = (data: typeof first) =>
+		data.kind === "page" ? { ...data, title: undefined, parent: branched ? data.parent : undefined } : data;
 	return isDeepStrictEqual(plain(first), plain(second));
 }
 
@@ -921,6 +1108,18 @@ function validChanges(page: Changes<Channel>, after: number) {
 		last = item.seq;
 	}
 	return true;
+}
+
+function validLinks(links: unknown) {
+	const end = (value: unknown) => {
+		const { device, session, conversation, entry } = (value ?? {}) as Continuation["from"];
+		return [device, session, conversation].every((name) => typeof name === "string") && Number.isSafeInteger(entry);
+	};
+	if (links === undefined) return true;
+	return (
+		Array.isArray(links) &&
+		links.every((link) => typeof link?.id === "string" && Number.isSafeInteger(link.at) && end(link.from) && end(link.to))
+	);
 }
 
 function wakes(message: unknown, channel: Channel) {

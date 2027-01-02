@@ -1287,7 +1287,7 @@ test("tasks 队列撤权优先上传、发送前拦截过时正文与开启策�
 	assert.deepEqual(checkedKeys.sort(), ["boot-enable-only", "boot-result"]);
 });
 
-test("对端已发 stop 时拉取后本地拦截待发 result，旧 courier 通道不受 beforePush 影响", async (t) => {
+test("对端已发 stop 时拉取后本地拦截待发 result，courier 通道各自核对 beforePush", async (t) => {
 	const token = Buffer.alloc(32, 12).toString("base64url");
 	const server = await fakeControlledHomes(t, {
 		device: "desk",
@@ -1328,10 +1328,10 @@ test("对端已发 stop 时拉取后本地拦截待发 result，旧 courier 通�
 
 	const retracted = [];
 	tasksHub.onRejected = (item, status) => retracted.push([item.key, status]);
-	let courierBeforePushCalls = 0;
-	courierHub.beforePush = () => {
-		courierBeforePushCalls++;
-		return false;
+	const courierChecked = [];
+	courierHub.beforePush = ({ key }) => {
+		courierChecked.push(key);
+		return true;
 	};
 
 	await tasksHub.start(() => {});
@@ -1350,7 +1350,7 @@ test("对端已发 stop 时拉取后本地拦截待发 result，旧 courier 通�
 	});
 	origSeed("tasks", "laptop", "remote-stop", { kind: "stop", to: "desk", at: Date.now(), task: task.id });
 
-	// courier 正常发送信件，验证旧通道不触发 beforePush。
+	// courier 正常发送信件，只核对本通道的内容。
 	server.failing = false;
 	courierHub.publish({ key: "m-normal", data: { kind: "message", to: "laptop", at: Date.now(), text: "普通信件照常" } });
 	await tasksHub.sync();
@@ -1363,7 +1363,7 @@ test("对端已发 stop 时拉取后本地拦截待发 result，旧 courier 通�
 	);
 	assert.ok(!JSON.stringify(posted).includes("STOPPED_RESULT_MUST_NOT_LEAK"));
 	assert.deepEqual(retracted, [["late-result", 0]]);
-	assert.equal(courierBeforePushCalls, 0, "旧 courier 通道不得受 beforePush 影响");
+	assert.deepEqual(courierChecked, ["m-normal"]);
 	assert.deepEqual(
 		posted.filter((p) => p.channel === "courier").map((p) => p.key),
 		["m-normal"],

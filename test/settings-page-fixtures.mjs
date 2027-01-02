@@ -65,7 +65,7 @@ const locateStub = {
 };
 `;
 
-// 信使设置页模拟服务端共用的任务权限桩：只提供页面所需的权限校验、假响应、快照/失败注入与开关撤销。
+// 信使设置页模拟服务端为任务和自动交接分别创建权限桩：只提供页面所需的权限校验、假响应、快照/失败注入与开关撤销。
 const TASK_STUB_HELPER = `import { type Context, forbidden } from "@earendil-works/pi-roam/v1";
 import { gate } from "./core/policy.ts";
 import type { Overview } from "./contract.ts";
@@ -89,6 +89,8 @@ function unusedMethods(check: (ctx: Context, allowAgent?: boolean) => Promise<vo
 	};
 	return {
 		send: unused,
+		handoff: unused,
+		handoffStatus: unused,
 		respond: unused,
 		spawn: unused,
 		followup: unused,
@@ -100,7 +102,7 @@ function unusedMethods(check: (ctx: Context, allowAgent?: boolean) => Promise<vo
 	};
 }
 
-function createTaskStub() {
+function createPolicyStub() {
 	let supported = true;
 	let seq = 0;
 	let accessError = "";
@@ -244,7 +246,7 @@ export default defineFacet((host) => {
 		progress: { total: 1, done: 0, failed: 1, running: false },
 	};
 	thingServer(host, Archive, {
-		accepts: { 2: {} },
+		accepts: { 2: {}, 3: {} },
 		implement: () => ({
 			...retentionStub,
 			...locateStub,
@@ -292,6 +294,7 @@ export default defineFacet((host) => {
 				};
 				return structuredClone(state);
 			},
+			path: async () => ({ messages: [], complete: false }),
 			search: async (args) => {
 				record(trace, "search", args);
 				return { messages: [message(5, ${JSON.stringify(PRIVATE_CHRONICLE_HIT)})] };
@@ -355,9 +358,10 @@ export default defineFacet((host) => {
 			state: "received",
 		},
 	];
-	const tasks = createTaskStub();
+	const tasks = createPolicyStub();
+	const handoffs = createPolicyStub();
 	thingServer(host, Inbox, {
-		accepts: { 2: {} },
+		accepts: { 2: {}, 3: {} },
 		implement: ({ self, caller }) => {
 			const check = gate(caller, self);
 			return {
@@ -388,6 +392,7 @@ export default defineFacet((host) => {
 					record(trace, "route", args);
 					state = { ...state, route: args };
 					tasks.revokeIfDisabled(state);
+					handoffs.revokeIfDisabled(state);
 					return structuredClone(state);
 				},
 				link: async ({ topic, session }, ctx) => {
@@ -413,6 +418,16 @@ export default defineFacet((host) => {
 					await check(ctx);
 					record(trace, "taskPolicy", args);
 					return tasks.setPolicy(state, args);
+				},
+				handoffAccess: async (_, ctx) => {
+					await check(ctx);
+					record(trace, "handoffAccess");
+					return handoffs.access(state);
+				},
+				handoffPolicy: async (args, ctx) => {
+					await check(ctx);
+					record(trace, "handoffPolicy", args);
+					return handoffs.setPolicy(state, args);
 				},
 			};
 		},
@@ -456,7 +471,7 @@ export default defineFacet((host) => {
 		else state = { ...blank(), ...JSON.parse(raw) };
 	};
 	thingServer(host, Archive, {
-		accepts: { 2: {} },
+		accepts: { 2: {}, 3: {} },
 		implement: () => ({
 			...retentionStub,
 			status: async () => {
@@ -498,6 +513,7 @@ export default defineFacet((host) => {
 				record(trace, "sync");
 				return structuredClone(state);
 			},
+			path: async () => ({ messages: [], complete: false }),
 			search: async () => ({ messages: [] }),
 			read: async () => ({ messages: [] }),
 		}),
@@ -535,7 +551,8 @@ export default defineFacet((host) => {
 		topics: [],
 	});
 	let state: Overview = blank();
-	const tasks = createTaskStub();
+	const tasks = createPolicyStub();
+	const handoffs = createPolicyStub();
 	const syncOverride = () => {
 		const raw = existsSync(overrideFile) ? readFileSync(overrideFile, "utf8").trim() : "";
 		if (raw === lastMarker) return;
@@ -543,17 +560,20 @@ export default defineFacet((host) => {
 		if (raw === "" || raw === "fresh") {
 			state = blank();
 			tasks.reset();
+			handoffs.reset();
 			return;
 		}
-		const { _task, ...overviewPatch } = JSON.parse(raw) as Partial<Overview> & { _task?: TaskPatch };
+		const { _task, _handoff, ...overviewPatch } = JSON.parse(raw) as Partial<Overview> & { _task?: TaskPatch; _handoff?: TaskPatch };
 		if (Object.keys(overviewPatch).length > 0) {
 			state = { ...blank(), ...overviewPatch };
 			tasks.revokeIfDisabled(state);
+			handoffs.revokeIfDisabled(state);
 		}
 		if (_task !== undefined) tasks.applyPatch(_task);
+		if (_handoff !== undefined) handoffs.applyPatch(_handoff);
 	};
 	thingServer(host, Inbox, {
-		accepts: { 2: {} },
+		accepts: { 2: {}, 3: {} },
 		implement: ({ self, caller }) => {
 			const check = gate(caller, self);
 			return {
@@ -576,6 +596,7 @@ export default defineFacet((host) => {
 					record(trace, "route", args);
 					state = { ...state, route: args };
 					tasks.revokeIfDisabled(state);
+					handoffs.revokeIfDisabled(state);
 					return structuredClone(state);
 				},
 				link: async ({ topic, session }, ctx) => {
@@ -604,6 +625,18 @@ export default defineFacet((host) => {
 					syncOverride();
 					record(trace, "taskPolicy", args);
 					return tasks.setPolicy(state, args);
+				},
+				handoffAccess: async (_, ctx) => {
+					await check(ctx);
+					syncOverride();
+					record(trace, "handoffAccess");
+					return handoffs.access(state);
+				},
+				handoffPolicy: async (args, ctx) => {
+					await check(ctx);
+					syncOverride();
+					record(trace, "handoffPolicy", args);
+					return handoffs.setPolicy(state, args);
 				},
 			};
 		},
@@ -663,7 +696,7 @@ export default defineFacet((host) => {
 		progress: { total: 0, done: 0, failed: 0, running: false },
 	});
 	thingServer(host, Archive, {
-		accepts: { 2: {} },
+		accepts: { 2: {}, 3: {} },
 		implement: () => ({
 			...retentionStub,
 			status: async () => {
@@ -678,6 +711,7 @@ export default defineFacet((host) => {
 			rescan: async () => ready(),
 			forget: async () => ready(),
 			sync: async () => ready(),
+			path: async () => ({ messages: [], complete: false }),
 			search: async () => ({ messages: [] }),
 			read: async () => ({ messages: [] }),
 		}),
@@ -712,7 +746,8 @@ export default defineFacet((host) => {
 		route: { topics: false, session: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", notify: false },
 		topics: [],
 	};
-	const tasks = createTaskStub();
+	const tasks = createPolicyStub();
+	const handoffs = createPolicyStub();
 	const attention = (): Overview => ({
 		...state,
 		status: "error",
@@ -739,7 +774,7 @@ export default defineFacet((host) => {
 	const currentState = (current: string) =>
 		current === "attention" ? attention() : current === "fatal" ? fatal() : { ...state, lastSync: Date.now() };
 	thingServer(host, Inbox, {
-		accepts: { 2: {} },
+		accepts: { 2: {}, 3: {} },
 		implement: ({ self, caller }) => {
 			const check = gate(caller, self);
 			return {
@@ -758,6 +793,7 @@ export default defineFacet((host) => {
 					await check(ctx);
 					state = { ...state, route: args };
 					tasks.revokeIfDisabled(state);
+					handoffs.revokeIfDisabled(state);
 					return structuredClone(state);
 				},
 				link: async (_, ctx) => {
@@ -779,6 +815,18 @@ export default defineFacet((host) => {
 					const current = readMode();
 					if (current === "throw") throw new Error("模拟信箱状态读取失败");
 					return tasks.setPolicy(currentState(current), args);
+				},
+				handoffAccess: async (_, ctx) => {
+					await check(ctx);
+					const current = readMode();
+					if (current === "throw") throw new Error("模拟信箱状态读取失败");
+					return handoffs.access(currentState(current));
+				},
+				handoffPolicy: async (args, ctx) => {
+					await check(ctx);
+					const current = readMode();
+					if (current === "throw") throw new Error("模拟信箱状态读取失败");
+					return handoffs.setPolicy(currentState(current), args);
 				},
 			};
 		},
@@ -821,7 +869,7 @@ export default defineFacet((host) => {
 		progress: { total: 0, done: 0, failed: 0, running: false },
 	};
 	thingServer(host, Archive, {
-		accepts: { 2: {} },
+		accepts: { 2: {}, 3: {} },
 		implement: () => ({
 			...retentionStub,
 			status: async () => {
@@ -872,6 +920,7 @@ export default defineFacet((host) => {
 			sync: async () => {
 				throw new Error("定期刷新不应调用 sync()");
 			},
+			path: async () => ({ messages: [], complete: false }),
 			search: async () => ({ messages: [] }),
 			read: async () => ({ messages: [] }),
 		}),
@@ -909,9 +958,10 @@ export default defineFacet((host) => {
 			},
 		],
 	};
-	const tasks = createTaskStub();
+	const tasks = createPolicyStub();
+	const handoffs = createPolicyStub();
 	thingServer(host, Inbox, {
-		accepts: { 2: {} },
+		accepts: { 2: {}, 3: {} },
 		implement: ({ self, caller }) => {
 			const check = gate(caller, self);
 			return {
@@ -942,6 +992,7 @@ export default defineFacet((host) => {
 					await check(ctx);
 					state = { ...state, route: args };
 					tasks.revokeIfDisabled(state);
+					handoffs.revokeIfDisabled(state);
 					return structuredClone(state);
 				},
 				link: async ({ topic, session }, ctx) => {
@@ -980,6 +1031,14 @@ export default defineFacet((host) => {
 				taskPolicy: async (args, ctx) => {
 					await check(ctx);
 					return tasks.setPolicy(state, args);
+				},
+				handoffAccess: async (_, ctx) => {
+					await check(ctx);
+					return handoffs.access(state);
+				},
+				handoffPolicy: async (args, ctx) => {
+					await check(ctx);
+					return handoffs.setPolicy(state, args);
 				},
 			};
 		},

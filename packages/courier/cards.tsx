@@ -1,6 +1,7 @@
-import { FileCard } from "@earendil-works/elanor-react";
+import { Button, Collapsible, FileCard } from "@earendil-works/elanor-react";
 import { checkValue, formatTime, type SessionId, withAbortSignal } from "@earendil-works/pi-roam/v1";
 import {
+	ExpandMoreIcon,
 	type Held,
 	InboxIcon,
 	PageConnection,
@@ -11,11 +12,12 @@ import {
 	useRegistry,
 } from "@earendil-works/pi-roam/v1/web";
 import type { EntryRendererProps, ToolCard } from "@earendil-works/pi-roam/v1/web/transcript";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import styles from "./cards.module.css";
-import { type CardRef, Cards, type CardView, cardRef } from "./cards-contract.ts";
-import type { Step } from "./contract.ts";
+import { CancelHandoff, type CardRef, Cards, type CardView, cardRef } from "./cards-contract.ts";
+import type { Letter, Step } from "./contract.ts";
 import { courier } from "./plugin.ts";
+import { Ask } from "./task-settings.tsx";
 import { WorkRound } from "./work-contract.ts";
 
 export const cardWords = courier.messages(
@@ -48,6 +50,18 @@ export const cardWords = courier.messages(
 			message: "Message",
 			help: "Help request",
 			handoff: "Handoff",
+			started: "Handoff requested",
+			handoffUpdate: "Handoff update",
+			original: "Handoff text",
+			checklist: "Checklist",
+			details: "View details",
+			cancelHandoff: "Cancel handoff",
+			cancelTitle: (peer: string) => `Cancel this handoff to “${peer}”?`,
+			cancelWarning:
+				"The other device won’t take over if Homes confirms the cancellation. Until then, don’t resume work. This does not change future permissions.",
+			keepHandoff: "Keep handoff",
+			cancelPending: "Cancellation awaiting confirmation from Homes. Don’t resume work yet.",
+			cancelFailed: "Cancellation not confirmed. Check the latest handoff status before trying again.",
 			pendingReceipt: "Pending receipt",
 			received: "Received",
 			replied: "Replied",
@@ -97,6 +111,17 @@ export const cardWords = courier.messages(
 			message: "传话",
 			help: "求助",
 			handoff: "交接",
+			started: "发起交接",
+			handoffUpdate: "交接进度更新",
+			original: "交接原文",
+			checklist: "核对清单",
+			details: "查看详情",
+			cancelHandoff: "取消交接",
+			cancelTitle: (peer: string) => `取消向“${peer}”的这次交接？`,
+			cancelWarning: "Homes 确认取消后，对方不能接手这次交接。确认前请勿恢复工作。此操作不改变以后的交接授权。",
+			keepHandoff: "保留交接",
+			cancelPending: "取消请求正等待 Homes 确认，请勿恢复工作。",
+			cancelFailed: "未能确认取消结果，请核对最新交接状态后再试。",
 			pendingReceipt: "待回执",
 			received: "已收到",
 			replied: "已回复",
@@ -122,10 +147,10 @@ export const cardWords = courier.messages(
 	"cards",
 );
 
-export const cardTools = ["send", "respond", "spawn", "followup", "stop"] as const;
+export const cardTools = ["send", "handoff", "respond", "spawn", "followup", "stop"] as const;
 
 export function courierTool(action: (typeof cardTools)[number]): ToolCard {
-	const kind = action === "send" || action === "respond" ? "mail" : "task";
+	const kind = action === "send" || action === "handoff" || action === "respond" ? "mail" : "task";
 	return {
 		standalone: true,
 		describe: () => ({ kind: kind === "task" ? "agent" : "tool", verb: cardWords.message(action) }),
@@ -137,7 +162,16 @@ export function courierTool(action: (typeof cardTools)[number]): ToolCard {
 			// 旧版收发工具只供脚本调用。宿主用 null 表示已结束的脚本调用没有保留引用，不提供工具版本。
 			if (kind === "mail" && call.subject === null && call.details === undefined) return <Notice state="unlinked" />;
 			const ref = cardRef(call.subject === undefined ? call.details : call.subject);
-			return ref?.kind === kind ? <Card session={call.session} target={ref} /> : <Notice state="unavailable" />;
+			return ref?.kind === kind ? (
+				<Card
+					session={call.session}
+					target={ref}
+					response={action === "respond"}
+					initiator={action === "handoff" ? call.session : undefined}
+				/>
+			) : (
+				<Notice state="unavailable" />
+			);
 		},
 	};
 }
@@ -146,6 +180,7 @@ export function DeliveryBody({ entry, session, committed }: EntryRendererProps<C
 	const ref = cardRef(entry.data);
 	if (!ref) return <Notice state="unavailable" />;
 	if (!committed) return <Notice state="pending" />;
+	if ("update" in ref) return <Notice state="handoffUpdate" />;
 	return <Card session={session} target={ref} />;
 }
 
@@ -158,7 +193,7 @@ export function WorkBody({ entry, session, committed }: EntryRendererProps<{ tas
 	return <Card session={session} target={{ kind: "task", id: task }} round={round} />;
 }
 
-function Notice({ state }: { state: "unavailable" | "unlinked" | "offline" | "loading" | "pending" }) {
+function Notice({ state }: { state: "handoffUpdate" | "unavailable" | "unlinked" | "offline" | "loading" | "pending" }) {
 	const { t } = useMessages(cardWords);
 	return (
 		<span className={styles.meta} data-courier-card={state}>
@@ -167,23 +202,32 @@ function Notice({ state }: { state: "unavailable" | "unlinked" | "offline" | "lo
 	);
 }
 
-type CardTarget = { target: CardRef; round?: string | undefined };
+type CardTarget = { target: CardRef; initiator?: SessionId | undefined; response?: boolean; round?: string | undefined };
 
-function Card({ session, target, round }: CardTarget & { session: SessionId }) {
+function Card({ session, target, round, initiator, response = false }: CardTarget & { session: SessionId }) {
 	const connection = useRegistry(PageConnection);
 	const hold = useHeld(Cards, { session }, []);
 	// 断线时 hold 仍可能是上一次的 ready。卸载旧内容，等重连后重新校验权限。
 	if (connection !== "connected") return <Notice state="offline" />;
 	if (hold.kind !== "ready") return <Notice state={hold.kind === "loading" ? "loading" : "unavailable"} />;
-	return <ReadCard key={JSON.stringify([session, target.kind, target.id, round])} held={hold.held} target={target} round={round} />;
+	return (
+		<ReadCard
+			key={JSON.stringify([session, target.kind, target.id, round])}
+			response={response}
+			initiator={initiator}
+			held={hold.held}
+			target={target}
+			round={round}
+		/>
+	);
 }
 
 const REFRESH_MS = 3000;
 const TIMEOUT_MS = 5000;
 
-function ReadCard({ held, target: { id, kind }, round }: CardTarget & { held: Held<typeof Cards> }) {
+function ReadCard({ held, target: { id, kind }, round, response, initiator }: CardTarget & { held: Held<typeof Cards> }) {
 	const { overlap } = useAction(held);
-	const [snapshot, setSnapshot] = useState<{ held: Held<typeof Cards>; view: CardView | null }>();
+	const [snapshot, setSnapshot] = useState<{ held: Held<typeof Cards>; view: CardView | "update" | null }>();
 	const view = snapshot?.held === held ? snapshot.view : undefined;
 	useEffect(() => {
 		let timer: ReturnType<typeof setTimeout> | undefined;
@@ -196,6 +240,11 @@ function ReadCard({ held, target: { id, kind }, round }: CardTarget & { held: He
 			if (request.signal.aborted) return;
 			const next = !signal.aborted && result.kind === "done" ? result.value : null;
 			const matches = next?.kind === kind && (next.kind === "mail" ? next.letter.id : next.task.id) === id;
+			// 回应工具也用于普通信件，只能根据获准读取的原信判断。交接回应不保留信件内容，也不轮询。
+			if (matches && response && next.kind === "mail" && next.letter.kind === "handoff") {
+				setSnapshot({ held, view: "update" });
+				return;
+			}
 			setSnapshot({ held, view: matches ? next : null });
 			timer = setTimeout(refresh, REFRESH_MS);
 		};
@@ -214,8 +263,11 @@ function ReadCard({ held, target: { id, kind }, round }: CardTarget & { held: He
 			stop();
 			document.removeEventListener("visibilitychange", changed);
 		};
-	}, [held, kind, id, overlap]);
+	}, [held, kind, id, overlap, response]);
+	if (view === "update") return <Notice state="handoffUpdate" />;
 	if (!view) return <Notice state={view === null ? "unavailable" : "loading"} />;
+	if (round === undefined && view.kind === "mail" && view.letter.kind === "handoff")
+		return <Handoff letter={view.letter} initiator={initiator} />;
 	if (round === undefined) return <History view={view} />;
 	// 执行对话里一轮只对应一条请求。找不到或编号有歧义时不拿其他轮次的内容代替。
 	if (view.kind !== "task") return <Notice state="unavailable" />;
@@ -260,21 +312,29 @@ function History({ view }: { view: CardView }) {
 
 const CHECKS = ["authorization", "progress", "revision", "changes", "files"] as const;
 
-function EventLine({ label, event }: { label: string; event: Omit<Step, "action"> }) {
+type Line = { label: string; event: Omit<Step, "action"> };
+
+function EventLabel({ label, event: { from, at } }: Line) {
+	return (
+		<div className={styles.meta}>
+			{label} · <bdi>{from}</bdi>
+			{Number.isFinite(new Date(at).getTime()) ? ` · ${formatTime(at, { dateStyle: "medium", timeStyle: "short" })}` : null}
+		</div>
+	);
+}
+
+function EventLine({ label, event, only }: Line & { only?: "text" | "checklist" }) {
 	const { t } = useMessages(cardWords);
-	const { from, at, text, checklist } = event;
+	const { text, checklist } = event;
 	return (
 		<div className={styles.event}>
-			<div className={styles.meta}>
-				{label} · <bdi>{from}</bdi>
-				{Number.isFinite(new Date(at).getTime()) ? ` · ${formatTime(at, { dateStyle: "medium", timeStyle: "short" })}` : null}
-			</div>
-			{text ? (
+			<EventLabel label={label} event={event} />
+			{text && only !== "checklist" ? (
 				<p className={styles.body} data-courier-body="" dir="auto">
 					{text}
 				</p>
 			) : null}
-			{checklist ? (
+			{checklist && only !== "text" ? (
 				<dl className={styles.checklist}>
 					{CHECKS.map((field) => (
 						<div key={field}>
@@ -287,5 +347,158 @@ function EventLine({ label, event }: { label: string; event: Omit<Step, "action"
 				</dl>
 			) : null}
 		</div>
+	);
+}
+
+function Handoff({ letter, initiator }: { letter: Letter; initiator: SessionId | undefined }) {
+	const { t } = useMessages(cardWords);
+	const closed = ["taken", "returned", "declined", "cancelled", "replied"].includes(letter.state);
+	// 不同设备的时钟可能不一致，时间线与原文都按确认顺序展示。
+	const lines = [
+		{ label: t("started"), event: letter, key: "handoff" },
+		...letter.steps.map((event) => ({ label: t(event.action), event, key: event.action })),
+	];
+	const history = (
+		<div className={styles.history}>
+			<ol className={styles.timeline}>
+				{lines.map(({ label, event, key }) => (
+					<li key={key}>
+						<EventLabel label={label} event={event} />
+					</li>
+				))}
+			</ol>
+			{(["text", "checklist"] as const).map((field) => {
+				const entries = lines.filter(({ event }) => event[field]);
+				return entries.length === 0 ? null : (
+					<Collapsible.Root key={field}>
+						<Collapsible.Trigger className={styles.toggle} data-courier-expand={field}>
+							{t(field === "text" ? "original" : "checklist")}
+							<ExpandMoreIcon />
+						</Collapsible.Trigger>
+						<Collapsible.Panel>
+							{entries.map(({ label, event, key }) => (
+								<EventLine key={key} label={label} event={event} only={field} />
+							))}
+						</Collapsible.Panel>
+					</Collapsible.Root>
+				);
+			})}
+		</div>
+	);
+	return (
+		<FileCard.Root data-courier-card="mail" data-state={letter.state}>
+			<FileCard.Icon>
+				<InboxIcon />
+			</FileCard.Icon>
+			<FileCard.Title dir="auto">{letter.title || t("handoff")}</FileCard.Title>
+			<FileCard.Description>{t(letter.state === "sent" ? "pendingReceipt" : letter.state)}</FileCard.Description>
+			<div className={styles.handoff}>
+				<div className={styles.meta}>
+					<bdi>{letter.from}</bdi> → <bdi>{letter.to}</bdi>
+				</div>
+				{closed ? (
+					<Collapsible.Root>
+						<Collapsible.Trigger className={styles.toggle} data-courier-expand="details">
+							{t("details")}
+							<ExpandMoreIcon />
+						</Collapsible.Trigger>
+						<Collapsible.Panel>{history}</Collapsible.Panel>
+					</Collapsible.Root>
+				) : (
+					history
+				)}
+				{initiator && (letter.state === "sent" || letter.state === "received" || letter.state === "ready") ? (
+					<Cancel key={letter.state} session={initiator} letter={letter} state={letter.state} />
+				) : null}
+			</div>
+		</FileCard.Root>
+	);
+}
+
+type Candidate = { letter: Letter; state: "sent" | "received" | "ready" };
+
+/** 只有发起工具的主卡尝试获取专用入口，旧服务或无权时保持只读。 */
+function Cancel({ session, ...candidate }: Candidate & { session: SessionId }) {
+	const [absent, setAbsent] = useState(false);
+	const hold = useHeld(CancelHandoff, absent ? undefined : { session }, []);
+	// 升级期间旧端可能未注册取消入口，不让可选操作一直占用连接。
+	useEffect(() => {
+		if (absent || hold.kind !== "loading") return;
+		const timer = setTimeout(() => setAbsent(true), 3000);
+		return () => clearTimeout(timer);
+	}, [absent, hold.kind]);
+	return hold.kind === "ready" ? <CancelAction held={hold.held} {...candidate} /> : null;
+}
+
+type Cancellation = null | "pending" | "failed" | { revision: string; asked?: boolean; failed?: boolean };
+
+function CancelAction({ held, letter, state }: Candidate & { held: Held<typeof CancelHandoff> }) {
+	const { t } = useMessages(cardWords);
+	const { overlap } = useAction(held);
+	const writing = useAction(held);
+	const [status, setStatus] = useState<Cancellation>(null);
+	const checking = useRef<AbortController | undefined>(undefined);
+	// 跟随主卡的每次刷新核对本机待确认步骤。已放行或失去权限时立即收起确认。
+	useEffect(() => {
+		const request = new AbortController();
+		checking.current = request;
+		const signal = AbortSignal.any([request.signal, AbortSignal.timeout(TIMEOUT_MS)]);
+		void overlap((ctx) => held.plain.check({ id: letter.id, state }, withAbortSignal(signal, ctx))).then((result) => {
+			if (request.signal.aborted) return;
+			const next = !signal.aborted && result.kind === "done" ? result.value : null;
+			setStatus((prev) => {
+				if (next === "pending") return next;
+				if (!next) return prev === "pending" || prev === "failed" ? "failed" : null;
+				if (prev && typeof prev === "object" && prev.revision === next.revision) return prev;
+				return { ...next, failed: prev === "pending" || prev === "failed" };
+			});
+		});
+		return () => request.abort();
+	}, [held, letter, state, overlap]);
+	const cancel = async (revision: string) => {
+		// 以写入响应为准，提交前和提交期间发出的检查不能覆盖结果。下一次核对等主卡读回最新状态。
+		const result = await writing.run((ctx) => {
+			checking.current?.abort();
+			return held.plain.cancel({ id: letter.id, state, revision }, withAbortSignal(AbortSignal.timeout(TIMEOUT_MS), ctx));
+		});
+		if (result.kind === "busy") return;
+		checking.current?.abort();
+		setStatus(result.kind === "done" ? "pending" : "failed");
+	};
+	if (!status) return null;
+	if (status === "pending" || status === "failed")
+		return (
+			<output className={styles.meta} data-courier-cancel={status}>
+				{t(status === "pending" ? "cancelPending" : "cancelFailed")}
+			</output>
+		);
+	return status.asked ? (
+		<Ask
+			data={{ "data-courier-cancel": "confirm" }}
+			title={t("cancelTitle", letter.to)}
+			text={t("cancelWarning")}
+			danger
+			confirmLabel={t("cancelHandoff")}
+			cancelLabel={t("keepHandoff")}
+			disabled={writing.pending}
+			onConfirm={() => void cancel(status.revision)}
+			onCancel={() => setStatus({ revision: status.revision })}
+		/>
+	) : (
+		<>
+			{status.failed ? (
+				<output className={styles.meta} data-courier-cancel="failed">
+					{t("cancelFailed")}
+				</output>
+			) : null}
+			<Button
+				density="compact"
+				hierarchy="secondary"
+				data-courier-cancel="ask"
+				onClick={() => setStatus({ revision: status.revision, asked: true })}
+			>
+				{t("cancelHandoff")}
+			</Button>
+		</>
 	);
 }
